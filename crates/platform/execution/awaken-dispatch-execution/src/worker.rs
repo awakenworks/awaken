@@ -381,58 +381,67 @@ impl<S: Dispatch + 'static> DispatchWorker<S> {
 
         let claim = RunClaim::from(&claimed.lease);
         let prefix = if let Some(projection) = &self.recovery_projection {
-            let cached = self
-                .recovery_history
-                .as_ref()
-                .and_then(|history| history.get(history_key?));
-            let cached_prefix = cached.as_ref().map(|entry| entry.prefix);
-            let session = claimed.request.session_thread_id();
-            let loaded = match &self.recovery_source {
-                Some(source) => source
-                    .read_source()
-                    .load_recovery(session, thread_id, &claim.run_id, cached_prefix)
-                    .await
-                    .map_err(|error| crate::DispatchError::Rejected(error.to_string()))?,
-                None => {
-                    match &self.ports {
-                        ExecutionAuthority::Remote { checkpoints, .. } => checkpoints,
-                        ExecutionAuthority::Local { .. } => {
-                            return Err(crate::Error::Dispatch(crate::DispatchError::Rejected(
+            let (snapshot, prefix) = if let Some(piggybacked) =
+                claimed.initial_recovery_snapshot.as_ref()
+                && piggybacked_recovery_matches_claim(
+                    &piggybacked.snapshot.thread_id == thread_id,
+                    piggybacked.snapshot.claimed_run_id == claim.run_id,
+                ) {
+                ((*piggybacked.snapshot).clone(), piggybacked.prefix)
+            } else {
+                let cached = self
+                    .recovery_history
+                    .as_ref()
+                    .and_then(|history| history.get(history_key?));
+                let cached_prefix = cached.as_ref().map(|entry| entry.prefix);
+                let session = claimed.request.session_thread_id();
+                let loaded =
+                    match &self.recovery_source {
+                        Some(source) => source
+                            .read_source()
+                            .load_recovery(session, thread_id, &claim.run_id, cached_prefix)
+                            .await
+                            .map_err(|error| crate::DispatchError::Rejected(error.to_string()))?,
+                        None => match &self.ports {
+                            ExecutionAuthority::Remote { checkpoints, .. } => checkpoints,
+                            ExecutionAuthority::Local { .. } => {
+                                return Err(crate::Error::Dispatch(crate::DispatchError::Rejected(
                                 "local recovery projection requires its committed recovery source"
                                     .into(),
                             )));
+                            }
                         }
+                        .load_recovery(
+                            &claim,
+                            claimed.session_work_authority.as_ref(),
+                            cached_prefix,
+                        )
+                        .await?,
+                    };
+                match loaded {
+                    LoadedRunRecovery::Full { snapshot, prefix } => (*snapshot, prefix),
+                    LoadedRunRecovery::Reuse { reused } => {
+                        let cached = cached
+                            .filter(|entry| {
+                                entry.prefix == reused.prefix
+                                    && &entry.snapshot.thread_id == thread_id
+                                    && &reused.thread_id == thread_id
+                                    && reused.run_id == claim.run_id
+                                    && reused.store_cursor >= entry.prefix.last_commit
+                            })
+                            .ok_or_else(|| {
+                                crate::DispatchError::Rejected(
+                                    "recovery response does not match the offered Thread prefix"
+                                        .into(),
+                                )
+                            })?;
+                        let mut snapshot = cached.snapshot.clone();
+                        snapshot.claimed_run_id = reused.run_id;
+                        snapshot.store_cursor = reused.store_cursor;
+                        snapshot.next_commit_ordinal = reused.next_commit_ordinal;
+                        snapshot.resume_tickets = reused.resume_tickets;
+                        (snapshot, Some(reused.prefix))
                     }
-                    .load_recovery(
-                        &claim,
-                        claimed.session_work_authority.as_ref(),
-                        cached_prefix,
-                    )
-                    .await?
-                }
-            };
-            let (snapshot, prefix) = match loaded {
-                LoadedRunRecovery::Full { snapshot, prefix } => (*snapshot, prefix),
-                LoadedRunRecovery::Reuse { reused } => {
-                    let cached = cached
-                        .filter(|entry| {
-                            entry.prefix == reused.prefix
-                                && &entry.snapshot.thread_id == thread_id
-                                && &reused.thread_id == thread_id
-                                && reused.run_id == claim.run_id
-                                && reused.store_cursor >= entry.prefix.last_commit
-                        })
-                        .ok_or_else(|| {
-                            crate::DispatchError::Rejected(
-                                "recovery response does not match the offered Thread prefix".into(),
-                            )
-                        })?;
-                    let mut snapshot = cached.snapshot.clone();
-                    snapshot.claimed_run_id = reused.run_id;
-                    snapshot.store_cursor = reused.store_cursor;
-                    snapshot.next_commit_ordinal = reused.next_commit_ordinal;
-                    snapshot.resume_tickets = reused.resume_tickets;
-                    (snapshot, Some(reused.prefix))
                 }
             };
             projection
@@ -1325,6 +1334,13 @@ impl<S: Dispatch + 'static> DispatchWorker<S> {
         // through the injected provider — which owns how the model is reached (local
         // credentials or a gateway offering). `None` leaves the runtime's bound (host
         // default) executor, so a single-model deployment is unaffected.
+        let fresh_remote_checkpoint = claimed_snapshot.prefix().ok().is_some_and(|prefix| {
+            crate::fenced_checkpoint::fresh_remote_checkpoint_is_safe(
+                claimed.recovered,
+                claimed.lease.epoch(),
+                prefix.next_commit_ordinal,
+            )
+        });
         let mut execution_context = self.execution_context_with(
             &claim,
             claimed.request.execution_scope.as_ref(),
@@ -1333,6 +1349,21 @@ impl<S: Dispatch + 'static> DispatchWorker<S> {
             &claimed.credential_deliveries,
             Some(&attempt_cancellation),
         )?;
+        if fresh_remote_checkpoint
+            && self
+                .persistence
+                .as_ref()
+                .and_then(|authority| authority.bind_run_checkpoint(&claim))
+                .is_none()
+            && let ExecutionAuthority::Remote { checkpoints, .. } = &self.ports
+        {
+            execution_context = execution_context.with_stream_checkpoint(Arc::new(
+                crate::FencedStreamCheckpointStore::remote_fresh(
+                    checkpoints.clone(),
+                    claim.clone(),
+                ),
+            ));
+        }
         let model_executor = self
             .exec
             .materialize_inference(&claimed.request.activation, &execution_context)?;
@@ -2089,6 +2120,52 @@ mod exhaustive {
                 ),
                 run_matches && thread_matches && epoch_matches && installed
             );
+        }
+    }
+
+    #[test]
+    fn piggybacked_recovery_requires_exact_thread_and_run_table() {
+        for thread_matches in [false, true] {
+            for run_matches in [false, true] {
+                assert_eq!(
+                    piggybacked_recovery_matches_claim(thread_matches, run_matches),
+                    thread_matches && run_matches
+                );
+            }
+        }
+    }
+}
+
+/// Pure identity guard for consuming a Coordinator-piggybacked recovery snapshot
+/// without an extra `/v1/worker/recovery/snapshot` RPC.
+#[must_use]
+pub(crate) const fn piggybacked_recovery_matches_claim(
+    thread_matches: bool,
+    run_matches: bool,
+) -> bool {
+    thread_matches && run_matches
+}
+
+#[cfg(kani)]
+mod piggyback_recovery_proofs {
+    use super::*;
+
+    /// @obligation remote_worker.execution_requires_claimed_snapshot
+    #[kani::proof]
+    fn piggybacked_recovery_requires_exact_thread_and_run_identity() {
+        let snapshot_thread: u8 = kani::any();
+        let claim_thread: u8 = kani::any();
+        let snapshot_run: u8 = kani::any();
+        let claim_run: u8 = kani::any();
+        let thread_matches = snapshot_thread == claim_thread;
+        let run_matches = snapshot_run == claim_run;
+        let admitted = piggybacked_recovery_matches_claim(
+            snapshot_thread == claim_thread,
+            snapshot_run == claim_run,
+        );
+        assert_eq!(admitted, thread_matches && run_matches);
+        if !thread_matches || !run_matches {
+            assert!(!admitted);
         }
     }
 }

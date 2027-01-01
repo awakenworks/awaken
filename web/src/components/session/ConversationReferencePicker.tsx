@@ -2,7 +2,7 @@
 // @formal reason: Conversation reference selection reads prior Session inputs for reuse.
 import { useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { Button, InlineNotice } from "@awaken/ui";
+import { Button, InlineNotice } from "@awaken/ui/core";
 import { api } from "../../lib/api/client";
 import type { Session, SessionEvent } from "../../lib/api/types";
 import { conversationSnapshot, quotableMessages, CONVERSATION_REFERENCE_MESSAGE_LIMIT } from "../../lib/conversation-inputs";

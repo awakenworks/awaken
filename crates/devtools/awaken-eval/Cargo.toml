@@ -33,6 +33,9 @@ awaken-store-inmem.workspace = true
 awaken-ext-goal = { workspace = true }
 awaken-ext-compact = { workspace = true }
 awaken-ext-memory = { workspace = true }
+awaken-ext-permission = { workspace = true }
+awaken-ext-permission-evaluator = { workspace = true }
+awaken-provider-systemone = { workspace = true }
 awaken-run-executor-acp = { workspace = true, features = ["real-acp"] }
 async-trait.workspace = true
 awaken-time.workspace = true
@@ -46,6 +49,9 @@ awaken-outbound-http = { workspace = true }
 
 [dev-dependencies]
 awaken-admin-assistant.workspace = true
+awaken-agent-config.workspace = true
+awaken-ext-background-task.workspace = true
+awaken-ext-builtin-tools.workspace = true
 jsonschema.workspace = true
 tempfile = "3"
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

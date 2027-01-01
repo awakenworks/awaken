@@ -48,6 +48,8 @@ export const NAV = [
 
   { key: "access", labelKey: "Access keys", get label() { return uiText(this.labelKey); }, get labelZh() { return textForLocale("zh", this.labelKey); }, group: "governance", path: "/w/:ws/access", surface: "access_management" },
   { key: "vaults", labelKey: "Runtime secrets", get label() { return uiText(this.labelKey); }, get labelZh() { return textForLocale("zh", this.labelKey); }, group: "governance", path: "/w/:ws/vaults", surface: "managed_runtime" },
+  { key: "permissions", labelKey: "Permissions", get label() { return uiText(this.labelKey); }, get labelZh() { return textForLocale("zh", this.labelKey); }, group: "governance", path: "/w/:ws/permissions", surface: "managed_runtime", searchTerms: ["auto", "guardrails", "checks", "policy", "classifier"] },
+  { key: "telemetry", labelKey: "Telemetry & privacy", get label() { return uiText(this.labelKey); }, get labelZh() { return textForLocale("zh", this.labelKey); }, group: "governance", path: "/w/:ws/telemetry", surface: "managed_runtime", searchTerms: ["privacy", "content capture", "gdpr", "traces", "pii"] },
 ] as const satisfies readonly NavItem[];
 
 export type NavKey = typeof NAV[number]["key"];

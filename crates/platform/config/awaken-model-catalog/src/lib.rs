@@ -85,6 +85,9 @@ pub enum ApiDialect {
     /// Gemini on Vertex AI: native Gemini payloads with OAuth Bearer auth and
     /// a project/location endpoint.
     VertexGemini,
+    /// System One decision wire (`POST /v1/systemone`): TypeSafe Jev, NVIDIA
+    /// Nemotron Decision (NIM/vLLM), OpenRouter Decisions, Microsoft-Decision-1.
+    SystemOne,
 }
 
 impl ApiDialect {
@@ -97,6 +100,7 @@ impl ApiDialect {
             Self::OpenAiResponses => "open_ai_responses",
             Self::Gemini => "gemini",
             Self::VertexGemini => "vertex_gemini",
+            Self::SystemOne => "system_one",
         }
     }
 
@@ -109,6 +113,7 @@ impl ApiDialect {
             Self::OpenAiResponses => "openai",
             Self::Gemini => "gemini",
             Self::VertexGemini => "vertex",
+            Self::SystemOne => "system_one",
         }
     }
 }
@@ -412,7 +417,11 @@ pub fn provider_driver_descriptors() -> Vec<ProviderDriverDescriptor> {
         ProviderDriverDescriptor {
             provider_kind: "openrouter".into(),
             display_name: "OpenRouter".into(),
-            supported_dialects: vec![ApiDialect::OpenAiResponses, ApiDialect::OpenAiChat],
+            supported_dialects: vec![
+                ApiDialect::OpenAiResponses,
+                ApiDialect::OpenAiChat,
+                ApiDialect::SystemOne,
+            ],
             auth_methods: vec![ProviderAuthMethod::ApiKey],
             configuration_fields: vec![api_key(), custom_url()],
             default_endpoints: vec![
@@ -427,6 +436,15 @@ pub fn provider_driver_descriptors() -> Vec<ProviderDriverDescriptor> {
                     base_url: "https://openrouter.ai/api/v1".into(),
                     model_discovery_base_url: Some("https://openrouter.ai/api/v1".into()),
                     supported_model_ids: Vec::new(),
+                },
+                DefaultProtocolEndpoint {
+                    dialect: ApiDialect::SystemOne,
+                    base_url: "https://openrouter.ai/api/v1".into(),
+                    model_discovery_base_url: None,
+                    supported_model_ids: vec![
+                        "typesafe/jev-latest".into(),
+                        "nvidia/nemotron-decision-8b".into(),
+                    ],
                 },
             ],
             supports_model_discovery: true,
@@ -539,6 +557,25 @@ pub fn provider_driver_descriptors() -> Vec<ProviderDriverDescriptor> {
             documentation_url: Some("https://cloud.google.com/vertex-ai/generative-ai/docs".into()),
             auth_setup_guides: vertex_oauth_setup_guides(),
         },
+        ProviderDriverDescriptor {
+            provider_kind: "typesafe".into(),
+            display_name: "TypeSafe AI / System One".into(),
+            supported_dialects: vec![ApiDialect::SystemOne],
+            auth_methods: vec![ProviderAuthMethod::ApiKey],
+            configuration_fields: vec![api_key(), custom_url()],
+            default_endpoints: vec![DefaultProtocolEndpoint {
+                dialect: ApiDialect::SystemOne,
+                base_url: "https://api.typesafe.ai/v1".into(),
+                model_discovery_base_url: None,
+                supported_model_ids: vec!["jev-latest".into()],
+            }],
+            supports_model_discovery: false,
+            documentation_url: Some("https://typesafe.ai".into()),
+            auth_setup_guides: api_key_setup_guides(
+                "TypeSafe AI / System One",
+                "Open TypeSafe AI (https://typesafe.ai) to create an API key (or point Custom URL to a self-hosted NVIDIA Nemotron Decision / OpenRouter `/v1/systemone` endpoint).",
+            ),
+        },
     ]
 }
 
@@ -648,7 +685,7 @@ pub struct Offering {
     /// Whether this route may be selected for a new publication. Provider sync is
     /// non-destructive: a missing discovered model becomes unavailable instead of
     /// being deleted, so existing immutable publications remain explainable.
-    #[serde(default, skip_serializing_if = "OfferingStatus::is_active")]
+    #[serde(default)]
     pub status: OfferingStatus,
     /// Unix timestamp (milliseconds) of the most recent complete provider listing
     /// that contained this route. Manual offerings never carry this observation.
@@ -688,12 +725,6 @@ pub enum OfferingStatus {
     #[default]
     Active,
     Unavailable,
-}
-
-impl OfferingStatus {
-    fn is_active(&self) -> bool {
-        *self == Self::Active
-    }
 }
 
 /// Provider-neutral model observation returned by a discovery adapter. It carries

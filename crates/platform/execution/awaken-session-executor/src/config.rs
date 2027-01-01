@@ -316,19 +316,40 @@ pub(crate) fn effective_tool_authorization(
     extra_allowed: &[String],
     toolsets: &[awaken_agent_contract::ToolsetPolicy],
 ) -> EffectiveToolAuthorization {
+    effective_tool_authorization_with_auto(configuration, extra_allowed, toolsets, None, None)
+}
+
+pub(crate) fn effective_tool_authorization_with_auto(
+    configuration: &awaken_runtime_contract::agent_bindings::ResolvedConfiguration,
+    extra_allowed: &[String],
+    toolsets: &[awaken_agent_contract::ToolsetPolicy],
+    async_evaluator: Option<Arc<dyn awaken_ext_permission::AsyncAutoPermissionEvaluator>>,
+    context_provider: Option<Arc<dyn awaken_ext_permission::AutoContextProvider>>,
+) -> EffectiveToolAuthorization {
     let authored = config_permission_ruleset(configuration.plugins());
     let explicit = authored.is_some() || !toolsets.is_empty() || !extra_allowed.is_empty();
-    let policy: Arc<dyn ToolPermissionPolicy> = Arc::new(effective_policy_with_toolsets(
+    let mut rule_policy = effective_policy_with_toolsets(
         authored,
         extra_allowed,
         toolsets,
         platform_auto_evaluator(),
-    ));
+    );
+    if let Some(evaluator) = async_evaluator {
+        rule_policy = rule_policy.with_async_auto_evaluator(evaluator);
+    }
+    if let Some(provider) = context_provider {
+        rule_policy = rule_policy.with_context_provider(provider);
+    }
+    let policy: Arc<dyn ToolPermissionPolicy> = Arc::new(rule_policy);
     EffectiveToolAuthorization {
         gate: Arc::new(PermissionGate::new(policy.clone())),
         policy,
         explicit,
     }
+}
+
+pub(crate) fn observing_tool_id_list() -> Vec<String> {
+    observing_tool_ids()
 }
 
 /// A client-executed tool descriptor: model-visible, but no `RawTool` is

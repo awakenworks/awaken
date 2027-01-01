@@ -885,4 +885,127 @@ mod tests {
             assert_eq!(sender.calls(), 1, "R4: {code} is not retried");
         }
     }
+
+    #[tokio::test]
+    async fn real_tcp_fault_injection_covers_rst_timeout_ssrf_redirect_and_auto_disable() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let make_sub = |url: String| ResolvedSubscription {
+            id: "wh_tcp".into(),
+            url,
+            secret: "whsec_dGVzdC1zZWNyZXQ=".into(), // awaken-allow(secret): synthetic test fixture
+        };
+
+        // 1. Abrupt TCP RST on attempt 1 -> attempt 2 returns 200 OK -> delivered.
+        let rst_hits = Arc::new(AtomicUsize::new(0));
+        let rst_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let rst_url = format!("http://{}/hook", rst_listener.local_addr().unwrap());
+        let rst_server = tokio::spawn({
+            let rst_hits = rst_hits.clone();
+            async move {
+                loop {
+                    let Ok((mut socket, _)) = rst_listener.accept().await else {
+                        break;
+                    };
+                    let rst_hits = rst_hits.clone();
+                    tokio::spawn(async move {
+                        let mut buf = vec![0_u8; 4096];
+                        let _ = socket.read(&mut buf).await;
+                        if rst_hits.fetch_add(1, Ordering::SeqCst) == 0 {
+                            drop(socket);
+                        } else {
+                            let _ = socket
+                                .write_all(
+                                    b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                )
+                                .await;
+                        }
+                    });
+                }
+            }
+        });
+        let source = TestSource::with(make_sub(rst_url));
+        let sender = Arc::new(ReqwestSender::with_timeout(Duration::from_secs(2)));
+        let dispatcher = WebhookDispatcher::new(source, sender).with_thresholds(3, 5);
+        let report = dispatcher.dispatch(&event(), 1_700_000_000).await.unwrap();
+        assert_eq!(report.delivered, vec!["wh_tcp".to_string()]);
+        assert_eq!(rst_hits.load(Ordering::SeqCst), 2);
+        rst_server.abort();
+
+        // 2. 302 Redirect to another local endpoint MUST NOT be followed (SSRF defense)
+        // and must be treated as a single-attempt permanent rejection.
+        let sink_hits = Arc::new(AtomicUsize::new(0));
+        let sink_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sink_url = format!("http://{}/internal", sink_listener.local_addr().unwrap());
+        let sink_server = tokio::spawn({
+            let sink_hits = sink_hits.clone();
+            async move {
+                while let Ok((_socket, _)) = sink_listener.accept().await {
+                    sink_hits.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        });
+        let redir_hits = Arc::new(AtomicUsize::new(0));
+        let redir_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redir_url = format!("http://{}/redir", redir_listener.local_addr().unwrap());
+        let redir_server = tokio::spawn({
+            let redir_hits = redir_hits.clone();
+            let sink_url = sink_url.clone();
+            async move {
+                while let Ok((mut socket, _)) = redir_listener.accept().await {
+                    redir_hits.fetch_add(1, Ordering::SeqCst);
+                    let mut buf = vec![0_u8; 4096];
+                    let _ = socket.read(&mut buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 302 Found\r\nLocation: {sink_url}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                }
+            }
+        });
+        let source = TestSource::with(make_sub(redir_url));
+        let sender = Arc::new(ReqwestSender::with_timeout(Duration::from_secs(2)));
+        let dispatcher = WebhookDispatcher::new(source, sender).with_thresholds(3, 5);
+        let report = dispatcher.dispatch(&event(), 1_700_000_000).await.unwrap();
+        assert_eq!(report.rejected, vec!["wh_tcp".to_string()]);
+        assert_eq!(redir_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            sink_hits.load(Ordering::SeqCst),
+            0,
+            "redirect target must never be contacted"
+        );
+        redir_server.abort();
+        sink_server.abort();
+
+        // 3. Slow receiver exceeding timeout exhausts retries and triggers exact
+        // auto-disable at threshold=1.
+        let slow_hits = Arc::new(AtomicUsize::new(0));
+        let slow_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let slow_url = format!("http://{}/slow", slow_listener.local_addr().unwrap());
+        let slow_server = tokio::spawn({
+            let slow_hits = slow_hits.clone();
+            async move {
+                while let Ok((mut socket, _)) = slow_listener.accept().await {
+                    slow_hits.fetch_add(1, Ordering::SeqCst);
+                    tokio::spawn(async move {
+                        let mut buf = vec![0_u8; 4096];
+                        let _ = socket.read(&mut buf).await;
+                        std::future::pending::<()>().await;
+                    });
+                }
+            }
+        });
+        let source = TestSource::with(make_sub(slow_url));
+        let sender = Arc::new(ReqwestSender::with_timeout(Duration::from_millis(120)));
+        let dispatcher = WebhookDispatcher::new(source, sender).with_thresholds(2, 1);
+        let report = dispatcher.dispatch(&event(), 1_700_000_000).await.unwrap();
+        assert!(
+            report.failed.is_empty(),
+            "auto-disabled subscription retires the pending obligation into `disabled`"
+        );
+        assert_eq!(report.disabled, vec!["wh_tcp".to_string()]);
+        assert_eq!(slow_hits.load(Ordering::SeqCst), 2);
+        slow_server.abort();
+    }
 }

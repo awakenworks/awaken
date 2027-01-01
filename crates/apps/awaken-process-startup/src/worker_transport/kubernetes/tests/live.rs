@@ -9,10 +9,11 @@ use awaken_lease_testkit::ManualClock;
 use awaken_worker_contract::{WorkerCurrentSource, WorkerIncarnationSource};
 
 use awaken_coordinator_client::{WorkerControlClient, worker_transports_with_upstream};
-use awaken_dispatch::{AttemptAdmission, RunClaim, SqliteDispatchStore, WorkerHeartbeat};
+use awaken_dispatch::{AttemptAdmission, RunClaim, WorkerHeartbeat};
 use awaken_dispatch_http::{
     RegisteredDispatchDependencies, WorkerDispatchService, dispatch_transport_router_with_service,
 };
+use awaken_dispatch_store::SqliteDispatchStore;
 use awaken_dispatch_testkit::worker_dispatch::worker_dispatch_dependencies;
 use awaken_store_sqlite::SqliteCommitCoordinator;
 use awaken_time::WallClockExt;

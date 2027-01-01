@@ -108,12 +108,17 @@ impl ConversationRuns {
                 "conversation Thread must be nonempty",
             ));
         }
-        Ok(self
-            .threads
-            .lock()
-            .entry(thread.into())
-            .or_default()
-            .clone())
+        let mut threads = self.threads.lock();
+        if threads.len() >= 256 {
+            threads.retain(|tid, lock| {
+                tid == thread
+                    || Arc::strong_count(lock) > 1
+                    || lock
+                        .try_lock()
+                        .map_or(true, |g| g.receipts.values().any(|a| a.end.is_none()))
+            });
+        }
+        Ok(threads.entry(thread.into()).or_default().clone())
     }
 
     fn attempt_context(&self, sink: Option<Arc<dyn Sink>>) -> RuntimeRunContext {

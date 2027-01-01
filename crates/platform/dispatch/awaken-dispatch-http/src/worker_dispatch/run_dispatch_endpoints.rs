@@ -177,24 +177,43 @@ pub(super) async fn claim(
 ) -> (StatusCode, Json<Value>) {
     let result = async {
         let authority = claim_authority(&service, &worker, request.identity.as_ref(), true).await?;
-        let workers = service
-            .directory
-            .list()
-            .await
-            .map_err(|error| ApplicationError::internal(error.to_string()))?
-            .into_iter()
-            .map(|record| record.snapshot)
-            .collect();
-        let claimed = service
-            .dispatch
-            .claim_placed(
-                &authority.snapshot,
-                workers,
-                service.placement_policy.clone(),
-                authority.lease_ms,
-            )
-            .await
-            .map_err(|error| ApplicationError::internal(error.to_string()))?;
+        let wait_ms = request.wait_ms.unwrap_or_default().min(2_000);
+        let deadline = (wait_ms > 0)
+            .then(|| awaken_time::mono::now() + std::time::Duration::from_millis(wait_ms));
+        let claimed = loop {
+            let changed = service.ready_shards.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let workers = service
+                .list_worker_snapshots()
+                .await
+                .map_err(ApplicationError::internal)?;
+            let claimed = service
+                .dispatch
+                .claim_placed(
+                    &authority.snapshot,
+                    workers,
+                    service.placement_policy.clone(),
+                    authority.lease_ms,
+                )
+                .await
+                .map_err(|error| ApplicationError::internal(error.to_string()))?;
+            if claimed.is_some() {
+                service.ready_shards.changed.notify_one();
+                break claimed;
+            }
+            let Some(deadline) = deadline else {
+                break None;
+            };
+            let now = awaken_time::mono::now();
+            if now >= deadline {
+                break None;
+            }
+            tokio::select! {
+                () = changed => {}
+                () = tokio::time::sleep_until(deadline.min(now + super::ready_shards::REFRESH)) => {}
+            }
+        };
         let claimed = finalize_claim(&service, &authority, claimed).await?;
         Ok(json!({ "claimed": claimed }))
     }
@@ -244,9 +263,10 @@ pub(super) async fn claim_for_request(
     }
 }
 
-async fn search_claim_request(
+async fn search_claim_request_with_context(
     service: &WorkerDispatchService,
-    worker: &VerifiedWorkerContext,
+    authority: super::ClaimAuthority,
+    workers: Vec<awaken_dispatch::WorkerSnapshot>,
     request: &awaken_dispatch_contract::ClaimWorkRequest,
     search: awaken_dispatch_contract::ClaimSearch,
 ) -> Result<
@@ -257,19 +277,6 @@ async fn search_claim_request(
     ApplicationError,
 > {
     use awaken_dispatch_contract::{ClaimSearch, DispatchError};
-    let authority = claim_authority(service, worker, request.identity.as_ref(), true).await?;
-    let workers = if request.claim.run_id.is_none() && search != ClaimSearch::Replay {
-        service
-            .directory
-            .list()
-            .await
-            .map_err(|error| ApplicationError::unavailable(error.to_string()))?
-            .into_iter()
-            .map(|record| record.snapshot)
-            .collect()
-    } else {
-        Vec::new()
-    };
     let result = if search == ClaimSearch::Any {
         service
             .dispatch
@@ -300,6 +307,31 @@ async fn search_claim_request(
         DispatchError::Unavailable(message) => ApplicationError::unavailable(message),
     })?;
     Ok((authority, outcome))
+}
+
+async fn search_claim_request(
+    service: &WorkerDispatchService,
+    worker: &VerifiedWorkerContext,
+    request: &awaken_dispatch_contract::ClaimWorkRequest,
+    search: awaken_dispatch_contract::ClaimSearch,
+) -> Result<
+    (
+        super::ClaimAuthority,
+        awaken_dispatch_contract::ClaimRequestOutcome,
+    ),
+    ApplicationError,
+> {
+    use awaken_dispatch_contract::ClaimSearch;
+    let authority = claim_authority(service, worker, request.identity.as_ref(), true).await?;
+    let workers = if request.claim.run_id.is_none() && search != ClaimSearch::Replay {
+        service
+            .list_worker_snapshots()
+            .await
+            .map_err(ApplicationError::unavailable)?
+    } else {
+        Vec::new()
+    };
+    search_claim_request_with_context(service, authority, workers, request, search).await
 }
 
 async fn wait_for_claim_request(
@@ -339,20 +371,29 @@ async fn wait_for_claim_request(
         let Some(shards) = hint else {
             return search_claim_request(service, worker, request, ClaimSearch::Any).await;
         };
-        for shard in shards.into_iter().take(4) {
-            if awaken_time::mono::now() >= deadline {
-                break;
-            }
-            let Some(permit) = service.ready_shards.try_claim(shard) else {
-                continue;
-            };
-            let outcome =
-                search_claim_request(service, worker, request, ClaimSearch::Shard(shard)).await?;
-            drop(permit);
+        if !shards.is_empty() {
+            // Verify worker authority and snapshot the directory once per wake.
+            // Submitting `ClaimSearch::Any` lets PostgreSQL's GroupClaimSequencer
+            // coalesce concurrent Workers across all shards into one scan, one
+            // balanced PlacementPolicy assignment, and one WAL fsync — preventing
+            // per-shard serialization and PlacementPolicy tie-break stragglers.
+            let authority =
+                claim_authority(service, worker, request.identity.as_ref(), true).await?;
+            let workers = service
+                .list_worker_snapshots()
+                .await
+                .map_err(ApplicationError::unavailable)?;
+            let outcome = search_claim_request_with_context(
+                service,
+                authority,
+                workers,
+                request,
+                ClaimSearch::Any,
+            )
+            .await?;
             if matches!(outcome.1, ClaimRequestOutcome::Claimed(_)) {
-                // Start the next idle Worker draining the same cached backlog
-                // as soon as this claim frees capacity in the shard.
-                service.ready_shards.changed.notify_one();
+                service.ready_shards.changed.notify_waiters();
+                return Ok(outcome);
             }
             if !matches!(outcome.1, ClaimRequestOutcome::Empty) {
                 return Ok(outcome);

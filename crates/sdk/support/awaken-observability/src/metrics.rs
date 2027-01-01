@@ -8,8 +8,8 @@
 //! traces share one instrumentation point. Export is an OTLP metric pipeline
 //! installed by [`init_meters`], mirroring the tracer wiring in `otel.rs`.
 
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use awaken_runtime_contract::metrics::{InferenceMetric, MetricsRecorder};
@@ -18,12 +18,21 @@ use opentelemetry::global;
 use opentelemetry::metrics::{Counter, Histogram, ObservableGauge, UpDownCounter};
 use opentelemetry_sdk::metrics::SdkMeterProvider;
 
-use crate::config::{OtelConfig, OtelProtocol};
+use crate::config::OtelConfig;
+use crate::exemplars::{
+    ExemplarOtlpMetricExporter, ExemplarStore, OPENMETRICS_CONTENT_TYPE, PROMETHEUS_CONTENT_TYPE,
+};
 
 static METER_PROVIDER: OnceLock<SdkMeterProvider> = OnceLock::new();
 /// The Prometheus registry the global meter provider collects into, so
 /// [`render_prometheus`] can encode a scrape of the whole process's metrics.
 static PROM_REGISTRY: OnceLock<prometheus::Registry> = OnceLock::new();
+/// Bounded process-global exemplar reservoir linking metrics to active traces.
+static EXEMPLAR_STORE: OnceLock<Arc<ExemplarStore>> = OnceLock::new();
+
+fn exemplar_store() -> &'static Arc<ExemplarStore> {
+    EXEMPLAR_STORE.get_or_init(|| Arc::new(ExemplarStore::new()))
+}
 
 struct HandLifecycleMetrics {
     count: Counter<u64>,
@@ -44,6 +53,21 @@ struct WorkerAuthorityMetrics {
 
 static WORKER_AUTHORITY_METRICS: OnceLock<WorkerAuthorityMetrics> = OnceLock::new();
 
+/// Sub-second histogram boundaries (in seconds) for fast control-plane/runtime
+/// latency observations (`heartbeat.duration`, `heartbeat.scheduling_lag`,
+/// `dispatch.commit.duration`) so Prometheus P95/P99 stays accurate from 1ms
+/// to 30s instead of collapsing into OTel's default 5s first bucket.
+const SUBSECOND_DURATION_BUCKETS: [f64; 13] = [
+    0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0,
+];
+
+/// Operation histogram boundaries (in seconds) for mixed fast/long runtime
+/// operations (`hand.lifecycle.duration`, `tool.execution.duration`,
+/// `dispatch.drive.duration`) spanning 5ms to 5min.
+const LONG_OPERATION_DURATION_BUCKETS: [f64; 14] = [
+    0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 300.0,
+];
+
 fn worker_authority_metrics() -> &'static WorkerAuthorityMetrics {
     WORKER_AUTHORITY_METRICS.get_or_init(|| {
         let meter = global::meter("awaken-observability");
@@ -57,11 +81,13 @@ fn worker_authority_metrics() -> &'static WorkerAuthorityMetrics {
             heartbeat_duration: meter
                 .f64_histogram("awaken.worker.authority.heartbeat.duration")
                 .with_unit("s")
+                .with_boundaries(SUBSECOND_DURATION_BUCKETS.to_vec())
                 .with_description("Worker registry heartbeat request duration.")
                 .build(),
             scheduling_lag: meter
                 .f64_histogram("awaken.worker.authority.heartbeat.scheduling_lag")
                 .with_unit("s")
+                .with_boundaries(SUBSECOND_DURATION_BUCKETS.to_vec())
                 .with_description("Delay beyond the scheduled Worker heartbeat attempt.")
                 .build(),
             proof_remaining_ms: proof_remaining_ms.clone(),
@@ -92,6 +118,7 @@ fn hand_lifecycle_metrics() -> &'static HandLifecycleMetrics {
             duration: meter
                 .f64_histogram("awaken.hand.lifecycle.duration")
                 .with_unit("s")
+                .with_boundaries(LONG_OPERATION_DURATION_BUCKETS.to_vec())
                 .with_description("Worker-local Hand lifecycle operation duration.")
                 .build(),
             live: meter
@@ -108,9 +135,18 @@ pub fn record_hand_lifecycle(event: &'static str, outcome: &'static str, duratio
         KeyValue::new("event", event),
         KeyValue::new("outcome", outcome),
     ];
+    let secs = duration.as_secs_f64();
     let metrics = hand_lifecycle_metrics();
     metrics.count.add(1, &labels);
-    metrics.duration.record(duration.as_secs_f64(), &labels);
+    metrics.duration.record(secs, &labels);
+    let exemplars = exemplar_store();
+    exemplars.record_counter("awaken.hand.lifecycle.count", 1, &labels);
+    exemplars.record_histogram(
+        "awaken.hand.lifecycle.duration",
+        secs,
+        &LONG_OPERATION_DURATION_BUCKETS,
+        &labels,
+    );
 }
 
 /// Adjust the process-local count after a Hand launch or proven reap.
@@ -153,15 +189,78 @@ pub fn record_worker_authority_loss(cause: &'static str) {
         .add(1, &[KeyValue::new("cause", cause)]);
 }
 
-/// Records the runtime's structure-only metrics onto OpenTelemetry instruments
-/// bound to the global `Meter`. Construct it at the composition root **after**
-/// [`init_meters`] has installed the provider, so the instruments bind to the
-/// exporting provider rather than the no-op default.
-pub struct OtelMetricsRecorder {
+/// OpenTelemetry HTTP server semantic-convention histogram boundaries (in seconds).
+const HTTP_SERVER_DURATION_BUCKETS: [f64; 11] = [
+    0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0,
+];
+
+struct HttpServerMetrics {
+    request_duration: Histogram<f64>,
+}
+
+static HTTP_SERVER_METRICS: OnceLock<HttpServerMetrics> = OnceLock::new();
+
+fn http_server_metrics() -> &'static HttpServerMetrics {
+    HTTP_SERVER_METRICS.get_or_init(|| {
+        let meter = global::meter("awaken-observability");
+        HttpServerMetrics {
+            request_duration: meter
+                .f64_histogram("http.server.request.duration")
+                .with_unit("s")
+                .with_boundaries(HTTP_SERVER_DURATION_BUCKETS.to_vec())
+                .with_description(
+                    "HTTP server request duration by method, templatized route, and status class.",
+                )
+                .build(),
+        }
+    })
+}
+
+/// Record one low-cardinality HTTP server RED observation with a trace-linked exemplar.
+pub(crate) fn record_http_request(method: &str, route: &str, status_code: u16, duration: Duration) {
+    let status_class = match status_code {
+        100..=199 => "1xx",
+        200..=299 => "2xx",
+        300..=399 => "3xx",
+        400..=499 => "4xx",
+        500..=599 => "5xx",
+        _ => "other",
+    };
+    let labels = [
+        KeyValue::new("http.request.method", method.to_owned()),
+        KeyValue::new("http.route", route.to_owned()),
+        KeyValue::new("http.response.status_class", status_class),
+    ];
+    let secs = duration.as_secs_f64();
+    http_server_metrics().request_duration.record(secs, &labels);
+    exemplar_store().record_histogram(
+        "http.server.request.duration",
+        secs,
+        &HTTP_SERVER_DURATION_BUCKETS,
+        &labels,
+    );
+}
+
+/// OpenTelemetry GenAI semantic-convention histogram boundaries for
+/// `gen_ai.client.operation.duration` (in seconds).
+const GEN_AI_OPERATION_DURATION_BUCKETS: [f64; 14] = [
+    0.01, 0.02, 0.04, 0.08, 0.16, 0.32, 0.64, 1.28, 2.56, 5.12, 10.24, 20.48, 40.96, 81.92,
+];
+
+/// OpenTelemetry GenAI semantic-convention histogram boundaries for
+/// `gen_ai.client.token.usage` (in tokens).
+const GEN_AI_TOKEN_USAGE_BUCKETS: [f64; 14] = [
+    1.0, 4.0, 16.0, 64.0, 256.0, 1024.0, 4096.0, 16384.0, 65536.0, 262144.0, 1048576.0, 4194304.0,
+    16777216.0, 67108864.0,
+];
+
+struct RecorderInstruments {
     op_count: Counter<u64>,
     op_duration: Histogram<f64>,
+    token_usage: Histogram<u64>,
     input_tokens: Counter<u64>,
     output_tokens: Counter<u64>,
+    circuit_transitions: Counter<u64>,
     tool_count: Counter<u64>,
     tool_duration: Histogram<f64>,
     dispatch_claimed: Counter<u64>,
@@ -176,12 +275,10 @@ pub struct OtelMetricsRecorder {
     _dispatch_queue_depth: ObservableGauge<u64>,
 }
 
-impl OtelMetricsRecorder {
-    /// Build the instruments on the global meter. Following the OTel GenAI
-    /// semantic conventions for the inference metrics; tool metrics use an
-    /// `awaken.tool.*` namespace.
-    #[must_use]
-    pub fn new() -> Self {
+static RECORDER_INSTRUMENTS: OnceLock<RecorderInstruments> = OnceLock::new();
+
+fn recorder_instruments() -> &'static RecorderInstruments {
+    RECORDER_INSTRUMENTS.get_or_init(|| {
         let meter = global::meter("awaken-observability");
         let dispatch_queue_depth_value = std::sync::Arc::new(AtomicU64::new(0));
         let observed_queue_depth = dispatch_queue_depth_value.clone();
@@ -192,7 +289,7 @@ impl OtelMetricsRecorder {
                 observer.observe(observed_queue_depth.load(Ordering::Relaxed), &[]);
             })
             .build();
-        Self {
+        RecorderInstruments {
             op_count: meter
                 .u64_counter("gen_ai.client.operation.count")
                 .with_description("Completed model-inference calls, by model and outcome.")
@@ -200,7 +297,16 @@ impl OtelMetricsRecorder {
             op_duration: meter
                 .f64_histogram("gen_ai.client.operation.duration")
                 .with_unit("s")
+                .with_boundaries(GEN_AI_OPERATION_DURATION_BUCKETS.to_vec())
                 .with_description("Wall-clock duration of a model-inference call.")
+                .build(),
+            token_usage: meter
+                .u64_histogram("gen_ai.client.token.usage")
+                .with_unit("{token}")
+                .with_boundaries(GEN_AI_TOKEN_USAGE_BUCKETS.to_vec())
+                .with_description(
+                    "Number of input and output tokens used per model-inference call.",
+                )
                 .build(),
             input_tokens: meter
                 .u64_counter("gen_ai.client.input.tokens")
@@ -210,6 +316,10 @@ impl OtelMetricsRecorder {
                 .u64_counter("gen_ai.client.output.tokens")
                 .with_description("Completion tokens reported by the provider.")
                 .build(),
+            circuit_transitions: meter
+                .u64_counter("awaken.model.circuit_breaker.transitions")
+                .with_description("Per-model circuit-breaker state transitions.")
+                .build(),
             tool_count: meter
                 .u64_counter("awaken.tool.execution.count")
                 .with_description("Completed tool executions, by tool id and outcome.")
@@ -217,6 +327,7 @@ impl OtelMetricsRecorder {
             tool_duration: meter
                 .f64_histogram("awaken.tool.execution.duration")
                 .with_unit("s")
+                .with_boundaries(LONG_OPERATION_DURATION_BUCKETS.to_vec())
                 .with_description("Wall-clock duration of a tool execution.")
                 .build(),
             dispatch_claimed: meter
@@ -230,6 +341,7 @@ impl OtelMetricsRecorder {
             dispatch_drive: meter
                 .f64_histogram("awaken.dispatch.drive.duration")
                 .with_unit("s")
+                .with_boundaries(LONG_OPERATION_DURATION_BUCKETS.to_vec())
                 .with_description("Wall-clock time a worker spent driving one claimed dispatch.")
                 .build(),
             dispatch_recovered: meter
@@ -243,6 +355,7 @@ impl OtelMetricsRecorder {
             dispatch_commit_duration: meter
                 .f64_histogram("awaken.dispatch.commit.duration")
                 .with_unit("s")
+                .with_boundaries(SUBSECOND_DURATION_BUCKETS.to_vec())
                 .with_description("Wall-clock duration of a dispatch settlement commit.")
                 .build(),
             dispatch_fenced: meter
@@ -256,6 +369,30 @@ impl OtelMetricsRecorder {
             dispatch_queue_depth_value,
             _dispatch_queue_depth: dispatch_queue_depth,
         }
+    })
+}
+
+/// Records the runtime's structure-only metrics onto OpenTelemetry instruments
+/// bound to the global `Meter`.
+///
+/// All instances share one process-wide instrument set so constructing a recorder
+/// per session runtime never registers duplicate `awaken.dispatch.queue.depth`
+/// observable-gauge callbacks or overwrites the live queue depth with zero.
+pub struct OtelMetricsRecorder {
+    _private: (),
+}
+
+impl OtelMetricsRecorder {
+    /// Obtain a lightweight handle to the shared OpenTelemetry instruments on the
+    /// global meter. Following the OTel GenAI semantic conventions for the inference
+    /// metrics; tool metrics use an `awaken.tool.*` namespace.
+    ///
+    /// Instruments are initialized lazily on first recording so control-plane roles
+    /// that never execute inference or tools do not eagerly register unused metric
+    /// aggregators.
+    #[must_use]
+    pub fn new() -> Self {
+        Self { _private: () }
     }
 }
 
@@ -267,19 +404,59 @@ impl Default for OtelMetricsRecorder {
 
 impl MetricsRecorder for OtelMetricsRecorder {
     fn record_inference(&self, metric: InferenceMetric<'_>) {
-        // Structure-only labels: model id + outcome class. Never content/PII.
-        let labels = [
+        // Structure-only labels: operation, model id, and outcome/error class.
+        // Never content or PII.
+        let mut labels = vec![
+            KeyValue::new("gen_ai.operation.name", "chat"),
             KeyValue::new("gen_ai.request.model", metric.model.to_owned()),
             KeyValue::new("outcome", metric.outcome.to_owned()),
         ];
-        self.op_count.add(1, &labels);
-        self.op_duration
-            .record(metric.duration.as_secs_f64(), &labels);
+        if metric.outcome != "ok" {
+            labels.push(KeyValue::new("error.type", metric.outcome.to_owned()));
+        }
+        let instruments = recorder_instruments();
+        let exemplars = exemplar_store();
+        let duration_secs = metric.duration.as_secs_f64();
+        instruments.op_count.add(1, &labels);
+        exemplars.record_counter("gen_ai.client.operation.count", 1, &labels);
+        instruments.op_duration.record(duration_secs, &labels);
+        exemplars.record_histogram(
+            "gen_ai.client.operation.duration",
+            duration_secs,
+            &GEN_AI_OPERATION_DURATION_BUCKETS,
+            &labels,
+        );
         if let Some(t) = metric.input_tokens {
-            self.input_tokens.add(t, &labels);
+            instruments.input_tokens.add(t, &labels);
+            exemplars.record_counter("gen_ai.client.input.tokens", t, &labels);
+            let token_labels = [
+                KeyValue::new("gen_ai.operation.name", "chat"),
+                KeyValue::new("gen_ai.request.model", metric.model.to_owned()),
+                KeyValue::new("gen_ai.token.type", "input"),
+            ];
+            instruments.token_usage.record(t, &token_labels);
+            exemplars.record_histogram(
+                "gen_ai.client.token.usage",
+                t as f64,
+                &GEN_AI_TOKEN_USAGE_BUCKETS,
+                &token_labels,
+            );
         }
         if let Some(t) = metric.output_tokens {
-            self.output_tokens.add(t, &labels);
+            instruments.output_tokens.add(t, &labels);
+            exemplars.record_counter("gen_ai.client.output.tokens", t, &labels);
+            let token_labels = [
+                KeyValue::new("gen_ai.operation.name", "chat"),
+                KeyValue::new("gen_ai.request.model", metric.model.to_owned()),
+                KeyValue::new("gen_ai.token.type", "output"),
+            ];
+            instruments.token_usage.record(t, &token_labels);
+            exemplars.record_histogram(
+                "gen_ai.client.token.usage",
+                t as f64,
+                &GEN_AI_TOKEN_USAGE_BUCKETS,
+                &token_labels,
+            );
         }
     }
 
@@ -288,48 +465,97 @@ impl MetricsRecorder for OtelMetricsRecorder {
             KeyValue::new("tool.id", tool.to_owned()),
             KeyValue::new("outcome", outcome.to_owned()),
         ];
-        self.tool_count.add(1, &labels);
-        self.tool_duration.record(duration.as_secs_f64(), &labels);
+        let secs = duration.as_secs_f64();
+        let instruments = recorder_instruments();
+        let exemplars = exemplar_store();
+        instruments.tool_count.add(1, &labels);
+        exemplars.record_counter("awaken.tool.execution.count", 1, &labels);
+        instruments.tool_duration.record(secs, &labels);
+        exemplars.record_histogram(
+            "awaken.tool.execution.duration",
+            secs,
+            &LONG_OPERATION_DURATION_BUCKETS,
+            &labels,
+        );
     }
 
     fn record_dispatch_claimed(&self) {
-        self.dispatch_claimed.add(1, &[]);
+        recorder_instruments().dispatch_claimed.add(1, &[]);
     }
 
     fn record_dispatch_settled(&self, outcome: &str) {
         // Structure-only label: the settle outcome class (`done`/`awaiting`).
         let labels = [KeyValue::new("outcome", outcome.to_owned())];
-        self.dispatch_settled.add(1, &labels);
+        recorder_instruments().dispatch_settled.add(1, &labels);
     }
 
     fn record_dispatch_drive(&self, duration: Duration) {
-        self.dispatch_drive.record(duration.as_secs_f64(), &[]);
+        let secs = duration.as_secs_f64();
+        recorder_instruments().dispatch_drive.record(secs, &[]);
+        exemplar_store().record_histogram(
+            "awaken.dispatch.drive.duration",
+            secs,
+            &LONG_OPERATION_DURATION_BUCKETS,
+            &[],
+        );
     }
 
     fn record_dispatch_queue_depth(&self, depth: u64) {
-        self.dispatch_queue_depth_value
+        recorder_instruments()
+            .dispatch_queue_depth_value
             .store(depth, Ordering::Relaxed);
     }
 
     fn record_dispatch_recovered(&self) {
-        self.dispatch_recovered.add(1, &[]);
+        recorder_instruments().dispatch_recovered.add(1, &[]);
     }
 
     fn record_dispatch_commit(&self, outcome: &str, duration: Duration) {
         let labels = [KeyValue::new("outcome", outcome.to_owned())];
-        self.dispatch_commit.add(1, &labels);
-        self.dispatch_commit_duration
-            .record(duration.as_secs_f64(), &labels);
+        let secs = duration.as_secs_f64();
+        let instruments = recorder_instruments();
+        let exemplars = exemplar_store();
+        instruments.dispatch_commit.add(1, &labels);
+        exemplars.record_counter("awaken.dispatch.commits", 1, &labels);
+        instruments.dispatch_commit_duration.record(secs, &labels);
+        exemplars.record_histogram(
+            "awaken.dispatch.commit.duration",
+            secs,
+            &SUBSECOND_DURATION_BUCKETS,
+            &labels,
+        );
     }
 
     fn record_dispatch_fenced(&self) {
-        self.dispatch_fenced.add(1, &[]);
+        recorder_instruments().dispatch_fenced.add(1, &[]);
     }
 
     fn record_dispatch_in_flight(&self, delta: i64) {
-        self.dispatch_in_flight.add(delta, &[]);
+        recorder_instruments().dispatch_in_flight.add(delta, &[]);
+    }
+
+    fn record_circuit_transition(&self, model: &str, to_state: &str) {
+        recorder_instruments().circuit_transitions.add(
+            1,
+            &[
+                KeyValue::new("gen_ai.request.model", model.to_owned()),
+                KeyValue::new("state", to_state.to_owned()),
+            ],
+        );
     }
 }
+
+fn build_otlp_metric_exporter(
+    config: &OtelConfig,
+) -> Result<Option<ExemplarOtlpMetricExporter>, Box<dyn std::error::Error + Send + Sync>> {
+    ExemplarOtlpMetricExporter::from_config(config, exemplar_store().clone())
+}
+
+/// Default upper bound on distinct label-set series retained per metric
+/// instrument. Protects `/metrics` against accidental high-cardinality label
+/// leaks and avoids OpenTelemetry SDK's 2,000-slot (~160 KiB/instrument)
+/// default `ValueMap` pre-allocation.
+pub(crate) const DEFAULT_METRIC_CARDINALITY_LIMIT: usize = 64;
 
 /// Install the process-global meter provider with BOTH a Prometheus *scrape* reader
 /// (always) and an OTLP *push* reader (when an endpoint is configured). One provider,
@@ -342,7 +568,6 @@ impl MetricsRecorder for OtelMetricsRecorder {
 pub fn init_meters(
     config: &OtelConfig,
 ) -> Result<SdkMeterProvider, Box<dyn std::error::Error + Send + Sync>> {
-    use opentelemetry_otlp::{MetricExporter, WithExportConfig};
     use opentelemetry_sdk::Resource;
     use opentelemetry_sdk::metrics::periodic_reader_with_async_runtime::PeriodicReader;
     use opentelemetry_sdk::runtime;
@@ -367,24 +592,20 @@ pub fn init_meters(
     let prom_reader = opentelemetry_prometheus::exporter()
         .with_registry(registry.clone())
         .build()?;
+    let bounded_cardinality_view = |_instrument: &opentelemetry_sdk::metrics::Instrument| {
+        opentelemetry_sdk::metrics::Stream::builder()
+            .with_cardinality_limit(DEFAULT_METRIC_CARDINALITY_LIMIT)
+            .build()
+            .ok()
+    };
     let mut builder = SdkMeterProvider::builder()
         .with_reader(prom_reader)
+        .with_view(bounded_cardinality_view)
         .with_resource(Resource::builder().with_attributes(resource_attrs).build());
 
-    // The OTLP push reader (only when an endpoint is configured). Only HTTP/protobuf
-    // is compiled in; a grpc request would need tonic, so use HTTP. Surface the
-    // downgrade so a `grpc` misconfiguration is observable instead of silent.
-    if matches!(config.effective_traces_protocol(), OtelProtocol::Grpc) {
-        tracing::warn!(
-            "OTLP protocol 'grpc' requested but only http/protobuf is compiled in; \
-             exporting metrics over HTTP"
-        );
-    }
-    if let Some(endpoint) = config.effective_traces_endpoint() {
-        let exporter = MetricExporter::builder()
-            .with_http()
-            .with_endpoint(endpoint)
-            .build()?;
+    // The OTLP push reader activates ONLY when a base `endpoint` is configured
+    // (never sending metrics to a signal-specific `traces_endpoint`).
+    if let Some(exporter) = build_otlp_metric_exporter(config)? {
         // The async-runtime reader drives the reqwest-based OTLP exporter on the
         // Tokio runtime; the plain std-thread reader cannot run the async export.
         let reader = PeriodicReader::builder(exporter, runtime::Tokio)
@@ -418,6 +639,30 @@ pub fn render_prometheus() -> String {
         return String::new();
     }
     buf
+}
+
+/// Render the whole process's metrics in OpenMetrics 1.0 text exposition format,
+/// including `# {trace_id="...",span_id="..."} <value> <timestamp>` exemplars
+/// captured from active `tracing` spans.
+#[must_use]
+pub fn render_openmetrics() -> String {
+    exemplar_store().render_openmetrics(&render_prometheus())
+}
+
+/// Content-negotiated `/metrics` renderer: returns OpenMetrics 1.0 with
+/// trace-linked exemplars when `Accept` requests `application/openmetrics-text`,
+/// and classic Prometheus 0.0.4 text exposition otherwise.
+#[must_use]
+pub fn render_metrics_for_accept(accept: Option<&str>) -> (&'static str, String) {
+    if accept.is_some_and(|value| {
+        value
+            .to_ascii_lowercase()
+            .contains("application/openmetrics-text")
+    }) {
+        (OPENMETRICS_CONTENT_TYPE, render_openmetrics())
+    } else {
+        (PROMETHEUS_CONTENT_TYPE, render_prometheus())
+    }
 }
 
 /// Flush and shut down the meter provider, if one was installed, so buffered
@@ -480,7 +725,33 @@ mod meter_tests {
         use awaken_runtime_contract::metrics::{InferenceMetric, MetricsRecorder};
         use std::time::Duration;
 
+        // --- TDD Red→Green Check (Bug 4): Lazy registration + Bounded Cardinality ---
+        // Constructing OtelMetricsRecorder::new() must NOT eagerly register unused
+        // worker/inference/tool instruments before a metric is actually recorded.
         let recorder = OtelMetricsRecorder::new();
+        assert!(
+            RECORDER_INSTRUMENTS.get().is_none(),
+            "OtelMetricsRecorder::new() must register instruments lazily, not eagerly across roles"
+        );
+
+        // Injecting 256 dynamic label values must be capped by SdkMeterProvider's
+        // bounded cardinality View (preventing ValueMap 2000-slot over-allocation
+        // and accidental high-cardinality label leaks).
+        let guarded_counter = global::meter("awaken-cardinality-test")
+            .u64_counter("awaken.cardinality.guard.check")
+            .build();
+        for idx in 0..256u32 {
+            guarded_counter.add(1, &[KeyValue::new("dynamic_id", format!("id-{idx}"))]);
+        }
+        let cardinality_scrape = render_prometheus();
+        let emitted_series = cardinality_scrape
+            .lines()
+            .filter(|line| line.starts_with("awaken_cardinality_guard_check_total{"))
+            .count();
+        assert!(
+            emitted_series <= 65,
+            "SdkMeterProvider must enforce bounded cardinality (<= 65 series incl. overflow), got {emitted_series}"
+        );
 
         recorder.record_inference(InferenceMetric {
             model: "oracle-model",
@@ -498,6 +769,7 @@ mod meter_tests {
         recorder.record_dispatch_fenced();
         recorder.record_dispatch_in_flight(1);
         recorder.record_dispatch_drive(Duration::from_millis(9));
+        recorder.record_circuit_transition("oracle-model", "open");
         // Hand telemetry rule H1: a lifecycle result records one content-free
         // event/outcome counter + duration; a proven launch/reap adjusts the live
         // process gauge through the same global meter.
@@ -522,8 +794,10 @@ mod meter_tests {
         for stem in [
             "gen_ai_client_operation_count",
             "gen_ai_client_operation_duration",
+            "gen_ai_client_token_usage",
             "gen_ai_client_input_tokens",
             "gen_ai_client_output_tokens",
+            "awaken_model_circuit_breaker_transitions",
             "awaken_tool_execution_count",
             "awaken_tool_execution_duration",
             "awaken_dispatch_runs_claimed",
@@ -556,6 +830,197 @@ mod meter_tests {
                 && scrape.contains("oracle-tool")
                 && scrape.contains("reacquire"),
             "the structure-only labels are present in the scrape:\n{scrape}"
+        );
+
+        // Constructing additional recorders (as per-session runtime creation does)
+        // must reuse the shared process-wide observable gauge rather than
+        // registering duplicate callbacks that clobber the live queue depth with 0.
+        recorder.record_dispatch_queue_depth(42);
+        let second = OtelMetricsRecorder::new();
+        let third = OtelMetricsRecorder::default();
+        let _ = (&second, &third);
+        let scrape_after = render_prometheus();
+        let depth_lines: Vec<&str> = scrape_after
+            .lines()
+            .filter(|line| line.starts_with("awaken_dispatch_queue_depth"))
+            .collect();
+        assert_eq!(
+            depth_lines.len(),
+            1,
+            "exactly one dispatch queue depth series must be exported: {depth_lines:?}"
+        );
+        assert!(
+            depth_lines[0].trim_end().ends_with(" 42"),
+            "additional OtelMetricsRecorder instances must not overwrite live queue depth with 0: {depth_lines:?}"
+        );
+
+        // Verify all 6 seconds-unit histograms emit explicit sub-second buckets
+        // (e.g. le="0.005"/le="0.05"/le="0.1") instead of OTel's default 5s..10000s
+        // buckets that blind Prometheus quantiles below 5 seconds.
+        record_worker_authority_heartbeat(
+            "applied",
+            Duration::from_millis(81),
+            Duration::from_millis(2),
+            Duration::from_secs(20),
+        );
+        record_hand_lifecycle("launch", "ok", Duration::from_millis(120));
+        recorder.record_tool("shell", "ok", Duration::from_millis(45));
+        recorder.record_dispatch_drive(Duration::from_millis(320));
+        recorder.record_dispatch_commit("applied", Duration::from_millis(18));
+
+        let scrape_hist = render_prometheus();
+        for metric_prefix in [
+            "awaken_worker_authority_heartbeat_duration_seconds_bucket",
+            "awaken_worker_authority_heartbeat_scheduling_lag_seconds_bucket",
+            "awaken_hand_lifecycle_duration_seconds_bucket",
+            "awaken_tool_execution_duration_seconds_bucket",
+            "awaken_dispatch_drive_duration_seconds_bucket",
+            "awaken_dispatch_commit_duration_seconds_bucket",
+        ] {
+            let has_subsecond = scrape_hist
+                .lines()
+                .any(|l| l.starts_with(metric_prefix) && l.contains("le=\"0.05\""));
+            let has_ms_default_leak = scrape_hist
+                .lines()
+                .any(|l| l.starts_with(metric_prefix) && l.contains("le=\"75\""));
+            assert!(
+                has_subsecond,
+                "histogram {metric_prefix} must expose sub-second bucket le=\"0.05\""
+            );
+            assert!(
+                !has_ms_default_leak,
+                "histogram {metric_prefix} must not fall back to OTel default le=\"75\" bucket"
+            );
+        }
+
+        // Generic sweep across EVERY emitted `*_duration_seconds_bucket` and
+        // `*_lag_seconds_bucket` series so no future seconds-unit histogram can
+        // silently fall back to OTel's default 5s..10000s buckets.
+        let mut duration_families: std::collections::BTreeSet<&str> =
+            std::collections::BTreeSet::new();
+        for line in scrape_hist.lines() {
+            if let Some((metric_name, _)) = line.split_once('{')
+                && (metric_name.ends_with("_duration_seconds_bucket")
+                    || metric_name.ends_with("_lag_seconds_bucket"))
+            {
+                duration_families.insert(metric_name);
+            }
+        }
+        assert!(
+            duration_families.len() >= 6,
+            "expected at least 6 seconds-unit histogram families in sweep, got {duration_families:?}"
+        );
+        for family in duration_families {
+            let has_subsecond = scrape_hist.lines().any(|l| {
+                l.starts_with(family)
+                    && (l.contains("le=\"0.05\"")
+                        || l.contains("le=\"0.04\"")
+                        || l.contains("le=\"0.01\""))
+            });
+            let leaks_ms_default = scrape_hist
+                .lines()
+                .any(|l| l.starts_with(family) && l.contains("le=\"75\""));
+            assert!(
+                has_subsecond && !leaks_ms_default,
+                "seconds-unit histogram family {family} failed sub-second bucket resolution sweep"
+            );
+        }
+    }
+
+    #[test]
+    fn otlp_metric_exporter_posts_to_v1_metrics_with_headers_and_skips_traces_only() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        use opentelemetry::metrics::MeterProvider as _;
+        use opentelemetry_sdk::metrics::periodic_reader_with_async_runtime::PeriodicReader;
+        use opentelemetry_sdk::runtime;
+
+        // A traces-only config must NEVER construct an OTLP metric exporter.
+        let traces_only = OtelConfig::builder()
+            .traces_endpoint("http://127.0.0.1:4318/v1/traces")
+            .build();
+        assert!(
+            build_otlp_metric_exporter(&traces_only)
+                .expect("traces-only config is valid")
+                .is_none(),
+            "metrics exporter must not send metrics to traces_endpoint"
+        );
+
+        // A base endpoint must append /v1/metrics and forward configured headers.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback collector");
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = mpsc::sync_channel::<String>(1);
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept otlp metric request");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                match stream.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        raw.extend_from_slice(&buf[..n]);
+                        if raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            let _ = tx.send(String::from_utf8_lossy(&raw).into_owned());
+        });
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("build tokio runtime");
+        let mut config = OtelConfig::builder()
+            .endpoint(format!("http://{addr}"))
+            .service_name("awaken-otlp-metric-test")
+            .build();
+        config.headers = vec![("x-awaken-metric-key".to_owned(), "metric-789".to_owned())];
+        config.timeout = Duration::from_secs(2);
+
+        let provider = rt.block_on(async {
+            let exporter = build_otlp_metric_exporter(&config)
+                .expect("build otlp metric exporter")
+                .expect("base endpoint yields metric exporter");
+            let reader = PeriodicReader::builder(exporter, runtime::Tokio)
+                .with_interval(Duration::from_secs(60))
+                .build();
+            SdkMeterProvider::builder().with_reader(reader).build()
+        });
+        let counter = provider
+            .meter("awaken-otlp-metric-test")
+            .u64_counter("awaken.metric.wire.check")
+            .build();
+        counter.add(1, &[]);
+        let _ = provider.force_flush();
+        let _ = provider.shutdown();
+        drop(rt);
+
+        let request = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("collector received metric POST");
+        server.join().unwrap();
+
+        let first_line = request.lines().next().unwrap_or_default();
+        assert!(
+            first_line.starts_with("POST /v1/metrics "),
+            "base endpoint must append /v1/metrics: {first_line:?}"
+        );
+        let lower = request.to_ascii_lowercase();
+        assert!(
+            lower.contains("x-awaken-metric-key: metric-789"),
+            "configured OTLP headers must be sent on metric exports: {request:?}"
         );
     }
 }

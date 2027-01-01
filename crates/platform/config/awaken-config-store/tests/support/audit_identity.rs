@@ -4,6 +4,7 @@
 // @formal evidence audit.stable_call_replay_does_not_repeat_business_write
 // @formal evidence config.generation_is_monotonic
 // @formal evidence config.stale_writer_never_applies
+#![allow(unreachable_pub)]
 //! One backend conformance table for the domain-owned management audit identity.
 use awaken_agent_config::{
     AgentConfig, AuditedConfigWrite, ManagementAuditRecord, ScopeId, ScopedConfigRegistry,

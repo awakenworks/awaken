@@ -63,6 +63,7 @@ async function main() {
         const observed = unknown ? await waitForRetainedUnknownExecution(
           client, session.id, receiptId, BETAS, join(directory, 'store', 'dispatch.db'),
           `${rule} committed unknown diagnosis and occupied physical slot`,
+          { holdMs: 2_500 },
         ) : await waitForSessionEventReceipt(
           client, session.id, receiptId, BETAS,
           ({ delta }) => {

@@ -7,8 +7,8 @@ use super::capture::collect_create_body;
 use super::{K8sWorkerCreateLedger, backend};
 use awaken_container_contract::{
     CreateReplyProfile, CreateTicket, CreateTicketRequest, K8sCreateBrokerEffects,
-    K8sLedgerBinding, RawCreateFailurePhase, RequestJoin, RuntimeError, TicketAdmission,
-    TicketResult, TicketStatus,
+    K8sLedgerBinding, OriginalReadback, RawCreateFailurePhase, RequestJoin, RuntimeError,
+    TicketAdmission, TicketResult, TicketStatus,
 };
 use http::{Method, Request, StatusCode, header};
 use kube::client::Body;
@@ -218,7 +218,7 @@ impl K8sCreateBrokerEffects for K8sWorkerCreateLedger {
         &self,
         path: &str,
         profile: CreateReplyProfile,
-    ) -> Result<Option<Vec<u8>>, RawCreateFailurePhase> {
+    ) -> Result<OriginalReadback, RawCreateFailurePhase> {
         let request = Request::builder()
             .method(Method::GET)
             .uri(path)
@@ -229,13 +229,16 @@ impl K8sCreateBrokerEffects for K8sWorkerCreateLedger {
             .send(request)
             .await
             .map_err(|_| RawCreateFailurePhase::Send)?;
-        if response.status() != StatusCode::OK {
-            return Ok(None);
+        match response.status() {
+            StatusCode::OK => {
+                let bytes = collect_create_body(response.into_body(), profile)
+                    .await
+                    .map_err(|_| RawCreateFailurePhase::Capture)?;
+                Ok(OriginalReadback::Present(bytes))
+            }
+            StatusCode::NOT_FOUND => Ok(OriginalReadback::Gone),
+            _ => Ok(OriginalReadback::Unobservable),
         }
-        let bytes = collect_create_body(response.into_body(), profile)
-            .await
-            .map_err(|_| RawCreateFailurePhase::Capture)?;
-        Ok(Some(bytes))
     }
 
     async fn post_create(

@@ -5,9 +5,9 @@
 import { assertRequestWorkspace } from "../../lib/agent-session-preparation";
 import { text as uiText, useTranslationUpdates } from "../../i18n";
 import ApiProblemNotice from "../app/ApiProblemNotice";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
-import { Button, Card } from "@awaken/ui";
+import { Button, Card } from "@awaken/ui/core";
 import { api, ws } from "../../lib/api/client";
 import type { AgentConfig, ManagedToolsetCap } from "../../lib/api/types";
 import type { McpConfigurationView, McpPreparedBinding } from "../../lib/api/mcp-types";
@@ -22,7 +22,10 @@ export default function McpAgentPicker({ config, toolsets, initialKey, onPatch, 
 }) {
   useTranslationUpdates();
   const app = useApp();
-  const latest = useRef(config); latest.current = config;
+  const latest = useRef(config);
+  useLayoutEffect(() => {
+    latest.current = config;
+  });
   const active = useRef(true);
   useEffect(() => { active.current = true; return () => { active.current = false; }; }, []);
   const catalog = useQuery({ queryKey: ["mcp-configuration", app.workspaceId], queryFn: () => api.get<McpConfigurationView>(ws("/v1/config/mcp-servers")) });

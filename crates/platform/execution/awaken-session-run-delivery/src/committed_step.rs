@@ -539,6 +539,7 @@ mod committed_step_proof_tests {
             awaken_agent_contract::agent::run::Failure::Inference {
                 code: "provider_error".into(),
                 message: "provider connection closed".into(),
+                retry_after_secs: None,
             },
         ));
         committed_error.runs[0].state = error_state.clone();

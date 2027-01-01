@@ -79,6 +79,7 @@ export async function openSessionDetails(page, name, click = target => target.cl
       return section;
     }
   }
-  await click(page.locator(".session-inspection-nav a"));
+  const navLink = page.locator(".session-inspection-nav a").filter({ hasText: name });
+  await click((await navLink.count()) ? navLink.first() : page.locator('.session-inspection-nav a[href*="view=usage"]'));
   return page.getByRole("dialog").last();
 }

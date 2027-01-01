@@ -81,6 +81,7 @@ pub(super) struct EventBatchRuntime {
     child_interrupt_effects: Mutex<BTreeSet<(String, String)>>,
     fail_child_interrupt_once: AtomicBool,
     fail_primary_interrupt_once: AtomicBool,
+    dispatch_settled_runs: Mutex<BTreeSet<String>>,
 }
 
 impl EventBatchRuntime {
@@ -1026,7 +1027,7 @@ impl awaken_session_execution_contract::ThreadReads for EventBatchRuntime {
             return Ok(None);
         };
         let thread_id = awaken_agent_contract::agent::thread::Id(thread_id.to_string());
-        let runs = self
+        let runs: Vec<_> = self
             .states
             .lock()
             .unwrap()
@@ -1039,7 +1040,20 @@ impl awaken_session_execution_contract::ThreadReads for EventBatchRuntime {
                 },
             )
             .collect();
-        let (messages, message_commit_cursors, store_cursor) = self.committed_message_projection();
+        let (messages, message_commit_cursors, raw_store_cursor) =
+            self.committed_message_projection();
+        let events: Vec<awaken_agent_contract::audit::record::Record> = runs
+            .iter()
+            .enumerate()
+            .filter(|(_, run)| !matches!(run.state, RunState::Running))
+            .map(|(idx, run)| awaken_agent_contract::audit::record::Record {
+                sequence: raw_store_cursor.saturating_add(idx as u64 + 1) * 1_000,
+                run_id: run.id.clone(),
+                kind: awaken_agent_contract::audit::kind::Kind::RunStateChanged,
+                payload: serde_json::json!({"state": run.state}),
+            })
+            .collect();
+        let store_cursor = raw_store_cursor.saturating_add(events.len() as u64);
         Ok(Some(
             awaken_agent_contract::thread::read::recovery::RunRecoverySnapshot {
                 commit_timestamps: Default::default(),
@@ -1051,7 +1065,7 @@ impl awaken_session_execution_contract::ThreadReads for EventBatchRuntime {
                 message_commit_cursors,
                 state: Vec::new(),
                 state_commit_cursors: Vec::new(),
-                events: Vec::new(),
+                events,
                 resume_tickets: Vec::new(),
                 thread_version: version,
                 store_cursor,
@@ -5980,4 +5994,127 @@ fn postgres_competing_tool_replies_recheck_occupancy_after_root_cas_conflict_fix
     awaken_reliability_testkit::assert_postgres_fixture_child_contract(
         "tests::event_batches::postgres_competing_tool_replies_recheck_occupancy_after_root_cas_conflict",
     );
+}
+
+#[async_trait::async_trait]
+impl awaken_session_execution_contract::SessionRunDispatchReads for EventBatchRuntime {
+    async fn session_run_dispatch_settled(
+        &self,
+        _session_id: &SessionId,
+        run_id: &RunId,
+        _expected_state: &RunState,
+        _expected_activity: awaken_lease_contract::fence::Epoch,
+    ) -> Result<bool, RunError> {
+        Ok(self
+            .dispatch_settled_runs
+            .lock()
+            .unwrap()
+            .contains(&run_id.0))
+    }
+}
+
+#[tokio::test]
+async fn observe_user_run_recovers_settled_dispatch_after_lost_finalize_callback() {
+    // Cause-effect regression for live ACK wedged session `c777a8b8f1a7e545`:
+    //   B1: Thread has committed RunState::Ended, but Dispatch has NOT durably
+    //       settled (session_run_dispatch_settled == false) -> stays Pending,
+    //       preserving the pre-Dispatch settlement fence.
+    //   B2: Thread has committed RunState::Ended AND Dispatch has durably settled
+    //       (session_run_dispatch_settled == true) after a lost non-atomic
+    //       finalize_session_agent_boundary callback -> reconcile_event_batches
+    //       settles the root to Idle, marks the event batch processed, and
+    //       unblocks archive_session (no permanent 503 session_event_batch_pending).
+    let repository: Arc<dyn crate::SessionStore> = Arc::new(
+        awaken_session_store::SqliteManagedSessionRepository::open_in_memory()
+            .await
+            .unwrap(),
+    );
+    let runtime = Arc::new(EventBatchRuntime::default());
+    let colocated = awaken_session_execution_contract::SessionExecutionRoles::colocated(
+        runtime.clone(),
+        Arc::new(NoopMcpRealizer),
+    );
+    let roles = awaken_session_execution_contract::SessionExecutionRoleSelection {
+        dispatch_reads: Some(runtime.clone()),
+        ..(*colocated).clone()
+    };
+    let probe = Arc::new(crate::ExecutionObservationProbe::default());
+    let app = crate::SessionApplicationBuilder::new(
+        roles,
+        crate::SessionPersistence::new(repository.clone(), system_clock()),
+        Arc::new(RecordingEnvironmentSource::default()),
+        crate::SessionExecutionAdmission::new(probe.clone(), probe.clone(), probe),
+        Arc::new(awaken_ext_builtin_tools::WebToolConfigurationCompiler),
+    )
+    .build()
+    .expect("valid fixture application with dispatch_reads");
+    let id = SessionId::from("sesn-lost-finalize");
+    create(repository.as_ref(), persisted(id.as_str(), false, "idle")).await;
+
+    let admitted = app
+        .event_batches
+        .append_session_event_batch(
+            id.as_str(),
+            vec![SessionEventInput::UserMessage {
+                content: vec![ContentBlock::text("S3 race msg")],
+            }],
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let run_id = match &admitted.events[0].event {
+        SessionEventCommand::UserMessage { run_id, .. } => run_id.clone(),
+        other => panic!("expected user message command, got {other:?}"),
+    };
+
+    app.event_batches
+        .drive_session_event_batches(&id, None)
+        .await
+        .unwrap();
+    // Simulate Thread committing natural end while Dispatch settle's post-callback
+    // `finalize_session_agent_boundary` was lost (e.g. Coordinator kill / CAS conflict).
+    runtime.end(&run_id);
+
+    // B1: Without durable Dispatch settlement proof, recovery MUST stay Pending.
+    let _ = app.event_batches.reconcile_event_batches().await;
+    let still_pending = repository.get(&id).await.unwrap();
+    assert!(
+        still_pending.has_incomplete_event_batches(),
+        "B1 must NOT settle before Dispatch settlement is durably proven"
+    );
+
+    // B2: Once Dispatch settlement is durably proven, recovery MUST converge
+    // the wedged Session to Idle and unblock archive_session.
+    runtime
+        .dispatch_settled_runs
+        .lock()
+        .unwrap()
+        .insert(run_id.0.clone());
+    let outcome = app.event_batches.reconcile_event_batches().await;
+    assert!(
+        outcome.failures.is_empty(),
+        "B2 recovery must succeed cleanly: {:?}",
+        outcome.failures
+    );
+    let healed = repository.get(&id).await.unwrap();
+    assert!(
+        !healed.has_incomplete_event_batches(),
+        "B2 event batch must be marked processed once Dispatch settlement is proven"
+    );
+    assert_eq!(
+        healed.execution,
+        awaken_session_contract::SessionExecutionState::Idle,
+        "B2 wedged session must return to Idle"
+    );
+    assert!(
+        healed.active_activity_epochs.is_empty(),
+        "B2 active activity epoch must be closed"
+    );
+    app.termination_commands
+        .archive_session(id.as_str())
+        .await
+        .expect(
+            "B2 archive_session must succeed instead of returning 503 session_event_batch_pending",
+        );
 }

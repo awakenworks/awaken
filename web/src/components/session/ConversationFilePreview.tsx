@@ -3,7 +3,7 @@
 import { useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Link } from "react-router";
-import { Button } from "@awaken/ui";
+import { Button } from "@awaken/ui/core";
 import { api, fileMetadataQuery } from "../../lib/api/client";
 import { snapshotSource } from "../../lib/conversation-inputs";
 import type { SessionResourceObservation } from "../../lib/session-resources";

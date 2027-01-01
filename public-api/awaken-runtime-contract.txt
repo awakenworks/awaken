@@ -52,12 +52,27 @@ pub fn awaken_runtime_contract::agent_bindings::InferenceGeography::from_str(&st
 pub enum awaken_runtime_contract::agent_bindings::InferenceSpeed
 pub awaken_runtime_contract::agent_bindings::InferenceSpeed::Fast
 pub awaken_runtime_contract::agent_bindings::InferenceSpeed::Standard
+pub enum awaken_runtime_contract::agent_bindings::PromptCacheControl
+pub awaken_runtime_contract::agent_bindings::PromptCacheControl::Auto
+pub awaken_runtime_contract::agent_bindings::PromptCacheControl::Disabled
+pub awaken_runtime_contract::agent_bindings::PromptCacheControl::ExtendedTtl
 pub enum awaken_runtime_contract::agent_bindings::ReasoningEffort
 pub awaken_runtime_contract::agent_bindings::ReasoningEffort::High
 pub awaken_runtime_contract::agent_bindings::ReasoningEffort::Low
 pub awaken_runtime_contract::agent_bindings::ReasoningEffort::Max
 pub awaken_runtime_contract::agent_bindings::ReasoningEffort::Medium
 pub awaken_runtime_contract::agent_bindings::ReasoningEffort::Xhigh
+pub enum awaken_runtime_contract::agent_bindings::ResponseFormat
+pub awaken_runtime_contract::agent_bindings::ResponseFormat::JsonObject
+pub awaken_runtime_contract::agent_bindings::ResponseFormat::JsonSchema
+pub awaken_runtime_contract::agent_bindings::ResponseFormat::JsonSchema::description: core::option::Option<alloc::string::String>
+pub awaken_runtime_contract::agent_bindings::ResponseFormat::JsonSchema::name: alloc::string::String
+pub awaken_runtime_contract::agent_bindings::ResponseFormat::JsonSchema::schema: serde_json::value::Value
+pub awaken_runtime_contract::agent_bindings::ResponseFormat::JsonSchema::strict: bool
+pub awaken_runtime_contract::agent_bindings::ResponseFormat::Text
+impl awaken_runtime_contract::agent_bindings::ResponseFormat
+pub fn awaken_runtime_contract::agent_bindings::ResponseFormat::json_schema(impl core::convert::Into<alloc::string::String>, serde_json::value::Value) -> Self
+pub fn awaken_runtime_contract::agent_bindings::ResponseFormat::validate(&self) -> core::result::Result<(), alloc::string::String>
 pub struct awaken_runtime_contract::agent_bindings::AgentAdvisorBinding
 pub awaken_runtime_contract::agent_bindings::AgentAdvisorBinding::candidate: awaken_runtime_contract::resolved::ResolvedModelCandidate
 pub awaken_runtime_contract::agent_bindings::AgentAdvisorBinding::model: alloc::string::String
@@ -99,7 +114,13 @@ pub awaken_runtime_contract::agent_bindings::ResolvedConfiguration::inference: a
 impl awaken_runtime_contract::agent_bindings::ResolvedConfiguration
 pub fn awaken_runtime_contract::agent_bindings::ResolvedConfiguration::new(awaken_runtime_contract::agent_bindings::AgentBindings, alloc::collections::btree::map::BTreeMap<alloc::string::String, serde_json::value::Value>) -> Self
 pub fn awaken_runtime_contract::agent_bindings::ResolvedConfiguration::plugins(&self) -> &alloc::collections::btree::map::BTreeMap<alloc::string::String, serde_json::value::Value>
+pub fn awaken_runtime_contract::agent_bindings::ResolvedConfiguration::prompt_cache(&self) -> core::option::Option<awaken_runtime_contract::agent_bindings::PromptCacheControl>
+pub fn awaken_runtime_contract::agent_bindings::ResolvedConfiguration::response_format(&self) -> core::option::Option<&awaken_runtime_contract::agent_bindings::ResponseFormat>
+pub const fn awaken_runtime_contract::agent_bindings::ResolvedConfiguration::run_budget(&self) -> awaken_runtime_contract::agent_bindings::RunBudget
 pub fn awaken_runtime_contract::agent_bindings::ResolvedConfiguration::with_inference(self, awaken_runtime_contract::agent_bindings::InferenceOptions) -> Self
+pub fn awaken_runtime_contract::agent_bindings::ResolvedConfiguration::with_prompt_cache(self, awaken_runtime_contract::agent_bindings::PromptCacheControl) -> Self
+pub fn awaken_runtime_contract::agent_bindings::ResolvedConfiguration::with_response_format(self, awaken_runtime_contract::agent_bindings::ResponseFormat) -> Self
+pub fn awaken_runtime_contract::agent_bindings::ResolvedConfiguration::with_run_budget(self, awaken_runtime_contract::agent_bindings::RunBudget) -> Self
 impl core::convert::From<alloc::collections::btree::map::BTreeMap<alloc::string::String, serde_json::value::Value>> for awaken_runtime_contract::agent_bindings::ResolvedConfiguration
 pub fn awaken_runtime_contract::agent_bindings::ResolvedConfiguration::from(alloc::collections::btree::map::BTreeMap<alloc::string::String, serde_json::value::Value>) -> Self
 impl core::ops::deref::Deref for awaken_runtime_contract::agent_bindings::ResolvedConfiguration
@@ -107,6 +128,22 @@ pub type awaken_runtime_contract::agent_bindings::ResolvedConfiguration::Target 
 pub fn awaken_runtime_contract::agent_bindings::ResolvedConfiguration::deref(&self) -> &Self::Target
 impl core::ops::deref::DerefMut for awaken_runtime_contract::agent_bindings::ResolvedConfiguration
 pub fn awaken_runtime_contract::agent_bindings::ResolvedConfiguration::deref_mut(&mut self) -> &mut Self::Target
+pub struct awaken_runtime_contract::agent_bindings::RunBudget
+impl awaken_runtime_contract::agent_bindings::RunBudget
+pub fn awaken_runtime_contract::agent_bindings::RunBudget::check_tokens(&self, u64) -> core::option::Option<alloc::string::String>
+pub fn awaken_runtime_contract::agent_bindings::RunBudget::check_tool_calls(&self, usize) -> core::option::Option<alloc::string::String>
+pub fn awaken_runtime_contract::agent_bindings::RunBudget::check_wall_time(&self, core::time::Duration) -> core::option::Option<alloc::string::String>
+pub const fn awaken_runtime_contract::agent_bindings::RunBudget::is_unlimited(&self) -> bool
+pub const fn awaken_runtime_contract::agent_bindings::RunBudget::max_tool_calls(&self) -> core::option::Option<usize>
+pub const fn awaken_runtime_contract::agent_bindings::RunBudget::max_total_tokens(&self) -> core::option::Option<u64>
+pub const fn awaken_runtime_contract::agent_bindings::RunBudget::max_wall_time(&self) -> core::option::Option<core::time::Duration>
+pub fn awaken_runtime_contract::agent_bindings::RunBudget::tighten(self, Self) -> Self
+pub const fn awaken_runtime_contract::agent_bindings::RunBudget::unlimited() -> Self
+pub const fn awaken_runtime_contract::agent_bindings::RunBudget::with_max_tool_calls(self, usize) -> Self
+pub const fn awaken_runtime_contract::agent_bindings::RunBudget::with_max_total_tokens(self, u64) -> Self
+pub fn awaken_runtime_contract::agent_bindings::RunBudget::with_max_wall_time(self, core::time::Duration) -> Self
+pub fn awaken_runtime_contract::agent_bindings::current_run_budget() -> awaken_runtime_contract::agent_bindings::RunBudget
+pub async fn awaken_runtime_contract::agent_bindings::scope_run_budget<F>(awaken_runtime_contract::agent_bindings::RunBudget, F) -> <F as core::future::future::Future>::Output where F: core::future::future::Future
 pub mod awaken_runtime_contract::attempt_termination
 pub enum awaken_runtime_contract::attempt_termination::NativeAttemptCoverage
 pub awaken_runtime_contract::attempt_termination::NativeAttemptCoverage::JournalledV1
@@ -554,6 +591,13 @@ pub awaken_runtime_contract::llm::ChatResponse::stop_reason: core::option::Optio
 pub awaken_runtime_contract::llm::ChatResponse::usage: core::option::Option<awaken_agent_contract::audit::model_request::TokenUsage>
 impl awaken_runtime_contract::llm::ChatResponse
 pub const fn awaken_runtime_contract::llm::ChatResponse::terminal_receipt(&self) -> awaken_runtime_contract::model_operation::TerminalReceipt
+pub struct awaken_runtime_contract::llm::InferenceCallControls
+pub awaken_runtime_contract::llm::InferenceCallControls::prompt_cache: core::option::Option<awaken_runtime_contract::agent_bindings::PromptCacheControl>
+pub awaken_runtime_contract::llm::InferenceCallControls::response_format: core::option::Option<awaken_runtime_contract::agent_bindings::ResponseFormat>
+impl awaken_runtime_contract::llm::InferenceCallControls
+pub fn awaken_runtime_contract::llm::InferenceCallControls::is_empty(&self) -> bool
+pub fn awaken_runtime_contract::llm::InferenceCallControls::with_prompt_cache(self, awaken_runtime_contract::agent_bindings::PromptCacheControl) -> Self
+pub fn awaken_runtime_contract::llm::InferenceCallControls::with_response_format(self, awaken_runtime_contract::agent_bindings::ResponseFormat) -> Self
 pub struct awaken_runtime_contract::llm::ModelAttemptTiming
 impl awaken_runtime_contract::llm::ModelAttemptTiming
 pub const fn awaken_runtime_contract::llm::ModelAttemptTiming::idle(self) -> core::time::Duration
@@ -591,6 +635,8 @@ pub fn awaken_runtime_contract::llm::ModelContentMaterializer::process_bound(&se
 pub trait awaken_runtime_contract::llm::ModelRequestGate: core::marker::Send + core::marker::Sync
 pub fn awaken_runtime_contract::llm::ModelRequestGate::admit_model_request<'life0, 'async_trait>(&'life0 self, awaken_runtime_contract::llm::ModelRequestAdmissionRequest) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = awaken_runtime_contract::llm::Result<awaken_runtime_contract::llm::ModelRequestAdmission>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
 pub fn awaken_runtime_contract::llm::ModelRequestGate::process_bound(&self) -> bool
+pub fn awaken_runtime_contract::llm::current_inference_call_controls() -> awaken_runtime_contract::llm::InferenceCallControls
+pub async fn awaken_runtime_contract::llm::scope_inference_call_controls<F>(awaken_runtime_contract::llm::InferenceCallControls, F) -> <F as core::future::future::Future>::Output where F: core::future::future::Future
 pub type awaken_runtime_contract::llm::Result<T> = core::result::Result<T, awaken_runtime_contract::llm::Error>
 pub mod awaken_runtime_contract::metrics
 pub struct awaken_runtime_contract::metrics::InferenceMetric<'a>
@@ -881,6 +927,206 @@ impl awaken_runtime_contract::permission::ToolPermissionPolicy for awaken_runtim
 pub fn awaken_runtime_contract::permission::DenyAllTools::evaluate<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 awaken_tool_contract::tool::ToolCall) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = awaken_runtime_contract::permission::ToolPermissionRuling> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
 pub fn awaken_runtime_contract::permission::DenyAllTools::process_bound(&self) -> bool
 pub fn awaken_runtime_contract::permission::DenyAllTools::tool_capability_narrowing(&self) -> awaken_runtime_contract::permission::ToolCapabilityNarrowing
+pub mod awaken_runtime_contract::permission_evaluation
+pub enum awaken_runtime_contract::permission_evaluation::AutoErrorFallback
+pub awaken_runtime_contract::permission_evaluation::AutoErrorFallback::Deny
+pub awaken_runtime_contract::permission_evaluation::AutoErrorFallback::Indeterminate
+pub enum awaken_runtime_contract::permission_evaluation::AutoEvaluationMode
+pub awaken_runtime_contract::permission_evaluation::AutoEvaluationMode::Disabled
+pub awaken_runtime_contract::permission_evaluation::AutoEvaluationMode::Hybrid
+pub awaken_runtime_contract::permission_evaluation::AutoEvaluationMode::Llm
+pub awaken_runtime_contract::permission_evaluation::AutoEvaluationMode::ObservingOnly
+pub awaken_runtime_contract::permission_evaluation::AutoEvaluationMode::SystemOne
+pub enum awaken_runtime_contract::permission_evaluation::AutoModeCapabilityStatus
+pub awaken_runtime_contract::permission_evaluation::AutoModeCapabilityStatus::ModelBacked
+pub awaken_runtime_contract::permission_evaluation::AutoModeCapabilityStatus::ObservingOnly
+pub awaken_runtime_contract::permission_evaluation::AutoModeCapabilityStatus::Unavailable
+pub enum awaken_runtime_contract::permission_evaluation::AutoToolResultMode
+pub awaken_runtime_contract::permission_evaluation::AutoToolResultMode::InputProbe
+pub awaken_runtime_contract::permission_evaluation::AutoToolResultMode::RecentTail
+pub awaken_runtime_contract::permission_evaluation::AutoToolResultMode::Stripped
+pub enum awaken_runtime_contract::permission_evaluation::EvaluatorBackendKind
+pub awaken_runtime_contract::permission_evaluation::EvaluatorBackendKind::Llm
+pub awaken_runtime_contract::permission_evaluation::EvaluatorBackendKind::SystemOne
+pub enum awaken_runtime_contract::permission_evaluation::PermissionCheckEffect
+pub awaken_runtime_contract::permission_evaluation::PermissionCheckEffect::Ask
+pub awaken_runtime_contract::permission_evaluation::PermissionCheckEffect::Deny
+pub enum awaken_runtime_contract::permission_evaluation::PermissionCheckScope
+pub awaken_runtime_contract::permission_evaluation::PermissionCheckScope::AllAllowed
+pub awaken_runtime_contract::permission_evaluation::PermissionCheckScope::AutoOnly
+pub enum awaken_runtime_contract::permission_evaluation::PermissionConfigError
+pub awaken_runtime_contract::permission_evaluation::PermissionConfigError::DuplicateCheckId
+pub awaken_runtime_contract::permission_evaluation::PermissionConfigError::DuplicateCheckId::id: alloc::string::String
+pub awaken_runtime_contract::permission_evaluation::PermissionConfigError::EmptyAllowedEvaluatorModel
+pub awaken_runtime_contract::permission_evaluation::PermissionConfigError::EmptyModelRef
+pub awaken_runtime_contract::permission_evaluation::PermissionConfigError::EmptyModelRef::role: alloc::string::String
+pub awaken_runtime_contract::permission_evaluation::PermissionConfigError::EmptyToolPattern
+pub awaken_runtime_contract::permission_evaluation::PermissionConfigError::EmptyToolPattern::id: alloc::string::String
+pub awaken_runtime_contract::permission_evaluation::PermissionConfigError::GuidanceTooLong
+pub awaken_runtime_contract::permission_evaluation::PermissionConfigError::IncompatiblePrimaryEvaluatorKind
+pub awaken_runtime_contract::permission_evaluation::PermissionConfigError::IncompatiblePrimaryEvaluatorKind::actual: awaken_runtime_contract::permission_evaluation::EvaluatorBackendKind
+pub awaken_runtime_contract::permission_evaluation::PermissionConfigError::IncompatiblePrimaryEvaluatorKind::expected: awaken_runtime_contract::permission_evaluation::EvaluatorBackendKind
+pub awaken_runtime_contract::permission_evaluation::PermissionConfigError::IncompatiblePrimaryEvaluatorKind::mode: awaken_runtime_contract::permission_evaluation::AutoEvaluationMode
+pub awaken_runtime_contract::permission_evaluation::PermissionConfigError::InvalidArgMatcher
+pub awaken_runtime_contract::permission_evaluation::PermissionConfigError::InvalidArgMatcher::id: alloc::string::String
+pub awaken_runtime_contract::permission_evaluation::PermissionConfigError::InvalidArgMatcher::reason: alloc::string::String
+pub awaken_runtime_contract::permission_evaluation::PermissionConfigError::InvalidCheckIdCharacters
+pub awaken_runtime_contract::permission_evaluation::PermissionConfigError::InvalidCheckIdCharacters::id: alloc::string::String
+pub awaken_runtime_contract::permission_evaluation::PermissionConfigError::InvalidCheckIdLength
+pub awaken_runtime_contract::permission_evaluation::PermissionConfigError::InvalidCheckPromptLength
+pub awaken_runtime_contract::permission_evaluation::PermissionConfigError::InvalidCheckPromptLength::id: alloc::string::String
+pub awaken_runtime_contract::permission_evaluation::PermissionConfigError::InvalidMaxConsecutiveDenials
+pub awaken_runtime_contract::permission_evaluation::PermissionConfigError::InvalidMaxPrimaryUserMessages
+pub awaken_runtime_contract::permission_evaluation::PermissionConfigError::InvalidMaxRecentToolCalls
+pub awaken_runtime_contract::permission_evaluation::PermissionConfigError::InvalidMaxUntrustedChars
+pub awaken_runtime_contract::permission_evaluation::PermissionConfigError::InvalidProbability
+pub awaken_runtime_contract::permission_evaluation::PermissionConfigError::InvalidProbability::field: alloc::string::String
+pub awaken_runtime_contract::permission_evaluation::PermissionConfigError::InvalidTimeout
+pub awaken_runtime_contract::permission_evaluation::PermissionConfigError::InvalidTimeout::role: alloc::string::String
+pub awaken_runtime_contract::permission_evaluation::PermissionConfigError::InvalidTimeout::timeout_ms: u64
+pub awaken_runtime_contract::permission_evaluation::PermissionConfigError::MissingPrimaryEvaluator
+pub awaken_runtime_contract::permission_evaluation::PermissionConfigError::MissingPrimaryEvaluator::mode: awaken_runtime_contract::permission_evaluation::AutoEvaluationMode
+pub awaken_runtime_contract::permission_evaluation::PermissionConfigError::SessionModeNotAllowed
+pub awaken_runtime_contract::permission_evaluation::PermissionConfigError::SessionModeNotAllowed::requested: awaken_runtime_contract::permission_evaluation::AutoEvaluationMode
+pub awaken_runtime_contract::permission_evaluation::PermissionConfigError::SessionModeNotAllowed::workspace_mode: awaken_runtime_contract::permission_evaluation::AutoEvaluationMode
+pub awaken_runtime_contract::permission_evaluation::PermissionConfigError::SessionModelNotAllowed
+pub awaken_runtime_contract::permission_evaluation::PermissionConfigError::SessionModelNotAllowed::model_ref: alloc::string::String
+pub awaken_runtime_contract::permission_evaluation::PermissionConfigError::SessionModelNotAllowed::role: alloc::string::String
+pub awaken_runtime_contract::permission_evaluation::PermissionConfigError::SessionOnErrorOverrideNotAllowed
+pub awaken_runtime_contract::permission_evaluation::PermissionConfigError::SessionThresholdsWeakerThanWorkspace
+pub awaken_runtime_contract::permission_evaluation::PermissionConfigError::SessionThresholdsWeakerThanWorkspace::role: alloc::string::String
+pub awaken_runtime_contract::permission_evaluation::PermissionConfigError::TooManyArgMatchers
+pub awaken_runtime_contract::permission_evaluation::PermissionConfigError::TooManyArgMatchers::id: alloc::string::String
+pub awaken_runtime_contract::permission_evaluation::PermissionConfigError::TooManyChecks
+pub awaken_runtime_contract::permission_evaluation::PermissionConfigError::TooManyChecks::count: usize
+pub struct awaken_runtime_contract::permission_evaluation::ActionTrajectoryEntry
+pub awaken_runtime_contract::permission_evaluation::ActionTrajectoryEntry::arguments_summary: serde_json::value::Value
+pub awaken_runtime_contract::permission_evaluation::ActionTrajectoryEntry::tool_id: alloc::string::String
+pub struct awaken_runtime_contract::permission_evaluation::AutoContextLimits
+pub awaken_runtime_contract::permission_evaluation::AutoContextLimits::max_primary_user_messages: usize
+pub awaken_runtime_contract::permission_evaluation::AutoContextLimits::max_recent_tool_calls: usize
+pub awaken_runtime_contract::permission_evaluation::AutoContextLimits::max_untrusted_chars: usize
+pub awaken_runtime_contract::permission_evaluation::AutoContextLimits::redact_sensitive_args: bool
+pub awaken_runtime_contract::permission_evaluation::AutoContextLimits::tool_result_mode: awaken_runtime_contract::permission_evaluation::AutoToolResultMode
+impl awaken_runtime_contract::permission_evaluation::AutoContextLimits
+pub fn awaken_runtime_contract::permission_evaluation::AutoContextLimits::validate(&self) -> core::result::Result<(), awaken_runtime_contract::permission_evaluation::PermissionConfigError>
+impl core::default::Default for awaken_runtime_contract::permission_evaluation::AutoContextLimits
+pub fn awaken_runtime_contract::permission_evaluation::AutoContextLimits::default() -> Self
+pub struct awaken_runtime_contract::permission_evaluation::AutoEvaluationConfig
+pub awaken_runtime_contract::permission_evaluation::AutoEvaluationConfig::checks: alloc::vec::Vec<awaken_runtime_contract::permission_evaluation::PermissionCheckRule>
+pub awaken_runtime_contract::permission_evaluation::AutoEvaluationConfig::context: awaken_runtime_contract::permission_evaluation::AutoContextLimits
+pub awaken_runtime_contract::permission_evaluation::AutoEvaluationConfig::escalation: core::option::Option<awaken_runtime_contract::permission_evaluation::EvaluatorBackendConfig>
+pub awaken_runtime_contract::permission_evaluation::AutoEvaluationConfig::fast_path_observing_tools: core::option::Option<alloc::vec::Vec<alloc::string::String>>
+pub awaken_runtime_contract::permission_evaluation::AutoEvaluationConfig::guidance: core::option::Option<alloc::string::String>
+pub awaken_runtime_contract::permission_evaluation::AutoEvaluationConfig::max_consecutive_denials: usize
+pub awaken_runtime_contract::permission_evaluation::AutoEvaluationConfig::mode: awaken_runtime_contract::permission_evaluation::AutoEvaluationMode
+pub awaken_runtime_contract::permission_evaluation::AutoEvaluationConfig::on_error: awaken_runtime_contract::permission_evaluation::AutoErrorFallback
+pub awaken_runtime_contract::permission_evaluation::AutoEvaluationConfig::primary: core::option::Option<awaken_runtime_contract::permission_evaluation::EvaluatorBackendConfig>
+pub awaken_runtime_contract::permission_evaluation::AutoEvaluationConfig::session_overrides: awaken_runtime_contract::permission_evaluation::SessionPermissionOverridePolicy
+impl awaken_runtime_contract::permission_evaluation::AutoEvaluationConfig
+pub fn awaken_runtime_contract::permission_evaluation::AutoEvaluationConfig::validate(&self) -> core::result::Result<(), awaken_runtime_contract::permission_evaluation::PermissionConfigError>
+pub fn awaken_runtime_contract::permission_evaluation::AutoEvaluationConfig::with_session_narrowing(&self, &awaken_runtime_contract::permission_evaluation::SessionPermissionConfiguration) -> core::result::Result<Self, awaken_runtime_contract::permission_evaluation::PermissionConfigError>
+impl core::default::Default for awaken_runtime_contract::permission_evaluation::AutoEvaluationConfig
+pub fn awaken_runtime_contract::permission_evaluation::AutoEvaluationConfig::default() -> Self
+pub struct awaken_runtime_contract::permission_evaluation::AutoEvaluationContext
+pub awaken_runtime_contract::permission_evaluation::AutoEvaluationContext::is_subthread: bool
+pub awaken_runtime_contract::permission_evaluation::AutoEvaluationContext::recent_tool_calls: alloc::vec::Vec<awaken_runtime_contract::permission_evaluation::ActionTrajectoryEntry>
+pub awaken_runtime_contract::permission_evaluation::AutoEvaluationContext::tool_description: core::option::Option<alloc::string::String>
+pub awaken_runtime_contract::permission_evaluation::AutoEvaluationContext::tool_input_schema: core::option::Option<serde_json::value::Value>
+pub awaken_runtime_contract::permission_evaluation::AutoEvaluationContext::trusted_primary_user_messages: alloc::vec::Vec<alloc::string::String>
+pub awaken_runtime_contract::permission_evaluation::AutoEvaluationContext::untrusted_observations: alloc::vec::Vec<alloc::string::String>
+pub struct awaken_runtime_contract::permission_evaluation::AutoEvaluationReport
+pub awaken_runtime_contract::permission_evaluation::AutoEvaluationReport::decision: alloc::string::String
+pub awaken_runtime_contract::permission_evaluation::AutoEvaluationReport::evaluator_kind: core::option::Option<awaken_runtime_contract::permission_evaluation::EvaluatorBackendKind>
+pub awaken_runtime_contract::permission_evaluation::AutoEvaluationReport::explanation: core::option::Option<alloc::string::String>
+pub awaken_runtime_contract::permission_evaluation::AutoEvaluationReport::fallback_triggered: bool
+pub awaken_runtime_contract::permission_evaluation::AutoEvaluationReport::latency_ms: u64
+pub awaken_runtime_contract::permission_evaluation::AutoEvaluationReport::model_ref: core::option::Option<alloc::string::String>
+pub awaken_runtime_contract::permission_evaluation::AutoEvaluationReport::probabilities: alloc::collections::btree::map::BTreeMap<alloc::string::String, f64>
+pub awaken_runtime_contract::permission_evaluation::AutoEvaluationReport::reason_code: core::option::Option<alloc::string::String>
+pub awaken_runtime_contract::permission_evaluation::AutoEvaluationReport::stage: alloc::string::String
+pub awaken_runtime_contract::permission_evaluation::AutoEvaluationReport::triggered_checks: alloc::vec::Vec<alloc::string::String>
+pub struct awaken_runtime_contract::permission_evaluation::EvaluatorBackendConfig
+pub awaken_runtime_contract::permission_evaluation::EvaluatorBackendConfig::kind: awaken_runtime_contract::permission_evaluation::EvaluatorBackendKind
+pub awaken_runtime_contract::permission_evaluation::EvaluatorBackendConfig::model_ref: alloc::string::String
+pub awaken_runtime_contract::permission_evaluation::EvaluatorBackendConfig::thresholds: awaken_runtime_contract::permission_evaluation::SystemOneThresholds
+pub awaken_runtime_contract::permission_evaluation::EvaluatorBackendConfig::timeout_ms: u64
+impl awaken_runtime_contract::permission_evaluation::EvaluatorBackendConfig
+pub fn awaken_runtime_contract::permission_evaluation::EvaluatorBackendConfig::validate(&self, &str) -> core::result::Result<(), awaken_runtime_contract::permission_evaluation::PermissionConfigError>
+pub struct awaken_runtime_contract::permission_evaluation::PermissionArgMatcher
+pub awaken_runtime_contract::permission_evaluation::PermissionArgMatcher::case_insensitive: bool
+pub awaken_runtime_contract::permission_evaluation::PermissionArgMatcher::contains: core::option::Option<alloc::string::String>
+pub awaken_runtime_contract::permission_evaluation::PermissionArgMatcher::glob: core::option::Option<alloc::string::String>
+pub awaken_runtime_contract::permission_evaluation::PermissionArgMatcher::key: core::option::Option<alloc::string::String>
+pub awaken_runtime_contract::permission_evaluation::PermissionArgMatcher::prefix: core::option::Option<alloc::string::String>
+impl awaken_runtime_contract::permission_evaluation::PermissionArgMatcher
+pub fn awaken_runtime_contract::permission_evaluation::PermissionArgMatcher::matches_arguments(&self, &serde_json::value::Value) -> bool
+pub fn awaken_runtime_contract::permission_evaluation::PermissionArgMatcher::validate(&self, &str) -> core::result::Result<(), awaken_runtime_contract::permission_evaluation::PermissionConfigError>
+pub struct awaken_runtime_contract::permission_evaluation::PermissionCapabilityView
+pub awaken_runtime_contract::permission_evaluation::PermissionCapabilityView::auto_mode: awaken_runtime_contract::permission_evaluation::AutoModeCapabilityStatus
+pub awaken_runtime_contract::permission_evaluation::PermissionCapabilityView::evaluator_kind: core::option::Option<awaken_runtime_contract::permission_evaluation::EvaluatorBackendKind>
+pub awaken_runtime_contract::permission_evaluation::PermissionCapabilityView::reason: core::option::Option<alloc::string::String>
+impl awaken_runtime_contract::permission_evaluation::PermissionCapabilityView
+pub fn awaken_runtime_contract::permission_evaluation::PermissionCapabilityView::from_configuration(&awaken_runtime_contract::permission_evaluation::PermissionConfiguration, core::result::Result<(), alloc::string::String>) -> Self
+pub struct awaken_runtime_contract::permission_evaluation::PermissionCheckRule
+pub awaken_runtime_contract::permission_evaluation::PermissionCheckRule::effect: awaken_runtime_contract::permission_evaluation::PermissionCheckEffect
+pub awaken_runtime_contract::permission_evaluation::PermissionCheckRule::id: alloc::string::String
+pub awaken_runtime_contract::permission_evaluation::PermissionCheckRule::match_args: alloc::vec::Vec<awaken_runtime_contract::permission_evaluation::PermissionArgMatcher>
+pub awaken_runtime_contract::permission_evaluation::PermissionCheckRule::match_tools: alloc::vec::Vec<alloc::string::String>
+pub awaken_runtime_contract::permission_evaluation::PermissionCheckRule::prompt: alloc::string::String
+pub awaken_runtime_contract::permission_evaluation::PermissionCheckRule::scope: awaken_runtime_contract::permission_evaluation::PermissionCheckScope
+pub awaken_runtime_contract::permission_evaluation::PermissionCheckRule::threshold: core::option::Option<f64>
+impl awaken_runtime_contract::permission_evaluation::PermissionCheckRule
+pub const awaken_runtime_contract::permission_evaluation::PermissionCheckRule::DEFAULT_THRESHOLD: f64
+pub fn awaken_runtime_contract::permission_evaluation::PermissionCheckRule::effective_threshold(&self) -> f64
+pub fn awaken_runtime_contract::permission_evaluation::PermissionCheckRule::is_deterministic(&self) -> bool
+pub fn awaken_runtime_contract::permission_evaluation::PermissionCheckRule::is_semantic(&self) -> bool
+pub fn awaken_runtime_contract::permission_evaluation::PermissionCheckRule::matches_arguments_deterministically(&self, &serde_json::value::Value) -> bool
+pub fn awaken_runtime_contract::permission_evaluation::PermissionCheckRule::matches_tool(&self, &str) -> bool
+pub fn awaken_runtime_contract::permission_evaluation::PermissionCheckRule::validate(&self) -> core::result::Result<(), awaken_runtime_contract::permission_evaluation::PermissionConfigError>
+pub struct awaken_runtime_contract::permission_evaluation::PermissionConfiguration
+pub awaken_runtime_contract::permission_evaluation::PermissionConfiguration::auto_evaluation: awaken_runtime_contract::permission_evaluation::AutoEvaluationConfig
+impl awaken_runtime_contract::permission_evaluation::PermissionConfiguration
+pub fn awaken_runtime_contract::permission_evaluation::PermissionConfiguration::validate(&self) -> core::result::Result<(), awaken_runtime_contract::permission_evaluation::PermissionConfigError>
+pub struct awaken_runtime_contract::permission_evaluation::SessionPermissionConfiguration
+pub awaken_runtime_contract::permission_evaluation::SessionPermissionConfiguration::checks: alloc::vec::Vec<awaken_runtime_contract::permission_evaluation::PermissionCheckRule>
+pub awaken_runtime_contract::permission_evaluation::SessionPermissionConfiguration::escalation: core::option::Option<awaken_runtime_contract::permission_evaluation::EvaluatorBackendConfig>
+pub awaken_runtime_contract::permission_evaluation::SessionPermissionConfiguration::guidance: core::option::Option<alloc::string::String>
+pub awaken_runtime_contract::permission_evaluation::SessionPermissionConfiguration::mode: core::option::Option<awaken_runtime_contract::permission_evaluation::AutoEvaluationMode>
+pub awaken_runtime_contract::permission_evaluation::SessionPermissionConfiguration::on_error: core::option::Option<awaken_runtime_contract::permission_evaluation::AutoErrorFallback>
+pub awaken_runtime_contract::permission_evaluation::SessionPermissionConfiguration::primary: core::option::Option<awaken_runtime_contract::permission_evaluation::EvaluatorBackendConfig>
+impl awaken_runtime_contract::permission_evaluation::SessionPermissionConfiguration
+pub fn awaken_runtime_contract::permission_evaluation::SessionPermissionConfiguration::is_empty(&self) -> bool
+pub fn awaken_runtime_contract::permission_evaluation::SessionPermissionConfiguration::normalized(self) -> core::option::Option<Self>
+pub fn awaken_runtime_contract::permission_evaluation::SessionPermissionConfiguration::validate(&self) -> core::result::Result<(), awaken_runtime_contract::permission_evaluation::PermissionConfigError>
+pub struct awaken_runtime_contract::permission_evaluation::SessionPermissionOverridePolicy
+pub awaken_runtime_contract::permission_evaluation::SessionPermissionOverridePolicy::allow_on_error_override: bool
+pub awaken_runtime_contract::permission_evaluation::SessionPermissionOverridePolicy::allowed_evaluator_models: alloc::vec::Vec<alloc::string::String>
+pub awaken_runtime_contract::permission_evaluation::SessionPermissionOverridePolicy::allowed_modes: alloc::vec::Vec<awaken_runtime_contract::permission_evaluation::AutoEvaluationMode>
+impl awaken_runtime_contract::permission_evaluation::SessionPermissionOverridePolicy
+pub fn awaken_runtime_contract::permission_evaluation::SessionPermissionOverridePolicy::is_default(&self) -> bool
+pub fn awaken_runtime_contract::permission_evaluation::SessionPermissionOverridePolicy::validate(&self) -> core::result::Result<(), awaken_runtime_contract::permission_evaluation::PermissionConfigError>
+impl core::default::Default for awaken_runtime_contract::permission_evaluation::SessionPermissionOverridePolicy
+pub fn awaken_runtime_contract::permission_evaluation::SessionPermissionOverridePolicy::default() -> Self
+pub struct awaken_runtime_contract::permission_evaluation::SystemOneThresholds
+pub awaken_runtime_contract::permission_evaluation::SystemOneThresholds::allow_min_prob: f64
+pub awaken_runtime_contract::permission_evaluation::SystemOneThresholds::deny_min_prob: f64
+pub awaken_runtime_contract::permission_evaluation::SystemOneThresholds::max_injection_prob: f64
+impl awaken_runtime_contract::permission_evaluation::SystemOneThresholds
+pub fn awaken_runtime_contract::permission_evaluation::SystemOneThresholds::validate(&self) -> core::result::Result<(), awaken_runtime_contract::permission_evaluation::PermissionConfigError>
+impl core::default::Default for awaken_runtime_contract::permission_evaluation::SystemOneThresholds
+pub fn awaken_runtime_contract::permission_evaluation::SystemOneThresholds::default() -> Self
+pub const awaken_runtime_contract::permission_evaluation::DEFAULT_MAX_CONSECUTIVE_DENIALS: usize
+pub const awaken_runtime_contract::permission_evaluation::MAX_ARG_MATCHERS_PER_CHECK: usize
+pub const awaken_runtime_contract::permission_evaluation::MAX_ARG_MATCHER_KEY_LEN: usize
+pub const awaken_runtime_contract::permission_evaluation::MAX_ARG_MATCHER_PATTERN_LEN: usize
+pub const awaken_runtime_contract::permission_evaluation::MAX_CHECK_PROMPT_LEN: usize
+pub const awaken_runtime_contract::permission_evaluation::MAX_CONSECUTIVE_DENIALS_BOUND: usize
+pub const awaken_runtime_contract::permission_evaluation::MAX_EVALUATOR_TIMEOUT_MS: u64
+pub const awaken_runtime_contract::permission_evaluation::MAX_GUIDANCE_LEN: usize
+pub const awaken_runtime_contract::permission_evaluation::MAX_PERMISSION_CHECKS: usize
+pub const awaken_runtime_contract::permission_evaluation::MIN_EVALUATOR_TIMEOUT_MS: u64
+pub fn awaken_runtime_contract::permission_evaluation::validate_checks(&[awaken_runtime_contract::permission_evaluation::PermissionCheckRule]) -> core::result::Result<(), awaken_runtime_contract::permission_evaluation::PermissionConfigError>
 pub mod awaken_runtime_contract::plugin
 pub enum awaken_runtime_contract::plugin::BoundViolation
 pub awaken_runtime_contract::plugin::BoundViolation::ActionKind
@@ -1027,6 +1273,16 @@ pub awaken_runtime_contract::plugin::HookReaction::state: alloc::vec::Vec<awaken
 impl awaken_runtime_contract::plugin::HookReaction
 pub fn awaken_runtime_contract::plugin::HookReaction::messages(alloc::vec::Vec<awaken_agent_contract::agent::message::Message>) -> Self
 pub fn awaken_runtime_contract::plugin::HookReaction::state(alloc::vec::Vec<awaken_agent_contract::agent::state::Command>) -> Self
+pub struct awaken_runtime_contract::plugin::LastPromptUsage
+impl awaken_agent_contract::agent::state::StateKey for awaken_runtime_contract::plugin::LastPromptUsage
+pub type awaken_runtime_contract::plugin::LastPromptUsage::Value = awaken_runtime_contract::plugin::LastPromptUsageSnapshot
+pub const awaken_runtime_contract::plugin::LastPromptUsage::KEY: &'static str
+pub const awaken_runtime_contract::plugin::LastPromptUsage::MERGE: awaken_agent_contract::agent::state::MergePolicy
+pub const awaken_runtime_contract::plugin::LastPromptUsage::SCOPE: awaken_agent_contract::agent::state::Scope
+pub struct awaken_runtime_contract::plugin::LastPromptUsageSnapshot
+pub awaken_runtime_contract::plugin::LastPromptUsageSnapshot::prompt_tokens: u64
+pub awaken_runtime_contract::plugin::LastPromptUsageSnapshot::pruned_tool_results: usize
+pub awaken_runtime_contract::plugin::LastPromptUsageSnapshot::transcript_len: usize
 pub struct awaken_runtime_contract::plugin::PhaseContext
 pub awaken_runtime_contract::plugin::PhaseContext::kind: awaken_runtime_contract::plugin::PhaseKind
 pub awaken_runtime_contract::plugin::PhaseContext::run_id: awaken_agent_contract::agent::run::Id
@@ -1060,6 +1316,12 @@ pub awaken_runtime_contract::plugin::RunEndContext::conversation: &'a [awaken_ag
 pub awaken_runtime_contract::plugin::RunEndContext::forced_continuations: usize
 pub awaken_runtime_contract::plugin::RunEndContext::run_id: awaken_agent_contract::agent::run::Id
 pub awaken_runtime_contract::plugin::RunEndContext::state: &'a awaken_agent_contract::agent::state::Store
+pub struct awaken_runtime_contract::plugin::ToolResultPruneMap
+impl awaken_agent_contract::agent::state::StateKey for awaken_runtime_contract::plugin::ToolResultPruneMap
+pub type awaken_runtime_contract::plugin::ToolResultPruneMap::Value = alloc::collections::btree::map::BTreeMap<alloc::string::String, alloc::string::String>
+pub const awaken_runtime_contract::plugin::ToolResultPruneMap::KEY: &'static str
+pub const awaken_runtime_contract::plugin::ToolResultPruneMap::MERGE: awaken_agent_contract::agent::state::MergePolicy
+pub const awaken_runtime_contract::plugin::ToolResultPruneMap::SCOPE: awaken_agent_contract::agent::state::Scope
 pub trait awaken_runtime_contract::plugin::PhaseHook: core::marker::Send + core::marker::Sync
 pub fn awaken_runtime_contract::plugin::PhaseHook::on_model_input<'life0, 'life1, 'life2, 'life3, 'life4, 'async_trait>(&'life0 self, &'life1 awaken_runtime_contract::plugin::PhaseContext, &'life2 [awaken_runtime_contract::llm::ChatMessage], &'life3 [awaken_agent_contract::agent::message::Message], &'life4 awaken_agent_contract::agent::state::Store) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = awaken_runtime_contract::diagnostic::Result<awaken_runtime_contract::plugin::HookReaction>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait, 'life3: 'async_trait, 'life4: 'async_trait
 pub fn awaken_runtime_contract::plugin::PhaseHook::on_phase<'life0, 'life1, 'life2, 'life3, 'async_trait>(&'life0 self, &'life1 awaken_runtime_contract::plugin::PhaseContext, &'life2 [awaken_agent_contract::agent::message::Message], &'life3 awaken_agent_contract::agent::state::Store) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = awaken_runtime_contract::diagnostic::Result<awaken_runtime_contract::plugin::HookReaction>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait, 'life3: 'async_trait
@@ -1226,6 +1488,8 @@ pub awaken_runtime_contract::resolved::ProviderServerTool::DeepSeekAnthropicWebS
 pub awaken_runtime_contract::resolved::ProviderServerTool::DeepSeekResponsesWebSearch
 pub awaken_runtime_contract::resolved::ProviderServerTool::GeminiWebSearch
 pub awaken_runtime_contract::resolved::ProviderServerTool::OpenAiWebSearch
+pub awaken_runtime_contract::resolved::ProviderServerTool::OpenAiWebSearchConfigured
+pub awaken_runtime_contract::resolved::ProviderServerTool::OpenAiWebSearchConfigured::parameters: alloc::boxed::Box<awaken_runtime_contract::resolved::OpenAiWebSearchParameters>
 pub awaken_runtime_contract::resolved::ProviderServerTool::OpenRouterToolSearch
 pub awaken_runtime_contract::resolved::ProviderServerTool::OpenRouterToolSearch::max_results: core::option::Option<awaken_tool_contract::tool_discovery::ToolSearchLimit>
 pub awaken_runtime_contract::resolved::ProviderServerTool::OpenRouterWebFetch
@@ -1239,6 +1503,7 @@ pub const fn awaken_runtime_contract::resolved::ProviderServerTool::deepseek_ant
 pub const fn awaken_runtime_contract::resolved::ProviderServerTool::deepseek_responses_web_search() -> Self
 pub const fn awaken_runtime_contract::resolved::ProviderServerTool::gemini_web_search() -> Self
 pub const fn awaken_runtime_contract::resolved::ProviderServerTool::openai_web_search() -> Self
+pub fn awaken_runtime_contract::resolved::ProviderServerTool::openai_web_search_with(awaken_runtime_contract::resolved::OpenAiWebSearchParameters) -> Self
 pub const fn awaken_runtime_contract::resolved::ProviderServerTool::openrouter_tool_search(core::option::Option<awaken_tool_contract::tool_discovery::ToolSearchLimit>) -> Self
 pub const fn awaken_runtime_contract::resolved::ProviderServerTool::openrouter_web_fetch(awaken_runtime_contract::resolved::OpenRouterWebFetchParameters) -> Self
 pub const fn awaken_runtime_contract::resolved::ProviderServerTool::openrouter_web_search(awaken_runtime_contract::resolved::OpenRouterWebSearchParameters) -> Self
@@ -1262,6 +1527,9 @@ pub awaken_runtime_contract::resolved::ToolPromptInjection::Custom::text: alloc:
 pub awaken_runtime_contract::resolved::ToolPromptInjection::Disabled
 impl awaken_runtime_contract::resolved::ToolPromptInjection
 pub const fn awaken_runtime_contract::resolved::ToolPromptInjection::is_automatic(&self) -> bool
+pub enum awaken_runtime_contract::resolved::ToolResultTrust
+pub awaken_runtime_contract::resolved::ToolResultTrust::Default
+pub awaken_runtime_contract::resolved::ToolResultTrust::UntrustedExternal
 pub enum awaken_runtime_contract::resolved::ToolSelector
 pub awaken_runtime_contract::resolved::ToolSelector::Exact(alloc::string::String)
 pub awaken_runtime_contract::resolved::ToolSelector::Prefix(alloc::string::String)
@@ -1343,6 +1611,13 @@ impl core::fmt::Debug for awaken_runtime_contract::ModelBinding
 pub fn awaken_runtime_contract::ModelBinding::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl core::hash::Hash for awaken_runtime_contract::ModelBinding
 pub fn awaken_runtime_contract::ModelBinding::hash<H: core::hash::Hasher>(&self, &mut H)
+pub struct awaken_runtime_contract::resolved::OpenAiWebSearchParameters
+pub awaken_runtime_contract::resolved::OpenAiWebSearchParameters::allowed_domains: alloc::vec::Vec<alloc::string::String>
+pub awaken_runtime_contract::resolved::OpenAiWebSearchParameters::external_web_access: core::option::Option<bool>
+pub awaken_runtime_contract::resolved::OpenAiWebSearchParameters::search_context_size: core::option::Option<awaken_runtime_contract::resolved::OpenRouterSearchContextSize>
+pub awaken_runtime_contract::resolved::OpenAiWebSearchParameters::user_location: core::option::Option<awaken_runtime_contract::resolved::ProviderWebSearchUserLocation>
+impl awaken_runtime_contract::resolved::OpenAiWebSearchParameters
+pub fn awaken_runtime_contract::resolved::OpenAiWebSearchParameters::is_empty(&self) -> bool
 pub struct awaken_runtime_contract::resolved::OpenRouterWebFetchParameters
 pub awaken_runtime_contract::resolved::OpenRouterWebFetchParameters::engine: core::option::Option<awaken_runtime_contract::resolved::OpenRouterFetchEngine>
 pub awaken_runtime_contract::resolved::OpenRouterWebFetchParameters::max_content_tokens: core::option::Option<core::num::nonzero::NonZeroU32>
@@ -1368,6 +1643,13 @@ pub fn awaken_runtime_contract::resolved::ProviderIdentityRef::as_str(&self) -> 
 pub fn awaken_runtime_contract::resolved::ProviderIdentityRef::parse(impl core::convert::Into<alloc::string::String>) -> core::result::Result<Self, &'static str>
 impl core::fmt::Display for awaken_runtime_contract::resolved::ProviderIdentityRef
 pub fn awaken_runtime_contract::resolved::ProviderIdentityRef::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub struct awaken_runtime_contract::resolved::ProviderWebSearchUserLocation
+pub awaken_runtime_contract::resolved::ProviderWebSearchUserLocation::city: core::option::Option<alloc::string::String>
+pub awaken_runtime_contract::resolved::ProviderWebSearchUserLocation::country: core::option::Option<alloc::string::String>
+pub awaken_runtime_contract::resolved::ProviderWebSearchUserLocation::region: core::option::Option<alloc::string::String>
+pub awaken_runtime_contract::resolved::ProviderWebSearchUserLocation::timezone: core::option::Option<alloc::string::String>
+impl awaken_runtime_contract::resolved::ProviderWebSearchUserLocation
+pub fn awaken_runtime_contract::resolved::ProviderWebSearchUserLocation::is_empty(&self) -> bool
 pub struct awaken_runtime_contract::resolved::ResolvedModelCandidate
 impl awaken_runtime_contract::resolved::ResolvedModelCandidate
 pub fn awaken_runtime_contract::resolved::ResolvedModelCandidate::binding(&self) -> &awaken_runtime_contract::ModelBinding
@@ -1426,6 +1708,7 @@ pub awaken_runtime_contract::resolved::ToolDescriptor::kind: awaken_runtime_cont
 pub awaken_runtime_contract::resolved::ToolDescriptor::parameters: awaken_runtime_contract::resolved::ToolSchema
 pub awaken_runtime_contract::resolved::ToolDescriptor::provider_server_tool: core::option::Option<awaken_runtime_contract::resolved::ProviderServerTool>
 pub awaken_runtime_contract::resolved::ToolDescriptor::recovery_policy: awaken_tool_contract::tool::ToolRecoveryPolicy
+pub awaken_runtime_contract::resolved::ToolDescriptor::result_trust: awaken_runtime_contract::resolved::ToolResultTrust
 impl awaken_runtime_contract::resolved::ToolDescriptor
 pub fn awaken_runtime_contract::resolved::ToolDescriptor::client_executed(impl core::convert::Into<alloc::string::String>, impl core::convert::Into<alloc::string::String>, serde_json::value::Value) -> Self
 pub fn awaken_runtime_contract::resolved::ToolDescriptor::content_hash(&self) -> alloc::string::String
@@ -1440,6 +1723,7 @@ pub fn awaken_runtime_contract::resolved::ToolDescriptor::with_detached_targets(
 pub fn awaken_runtime_contract::resolved::ToolDescriptor::with_kind(self, awaken_runtime_contract::resolved::ToolKind) -> Self
 pub fn awaken_runtime_contract::resolved::ToolDescriptor::with_provider_server_tool(self, awaken_runtime_contract::resolved::ProviderServerTool) -> Self
 pub fn awaken_runtime_contract::resolved::ToolDescriptor::with_recovery(self, awaken_tool_contract::tool::ToolRecoveryPolicy) -> Self
+pub fn awaken_runtime_contract::resolved::ToolDescriptor::with_result_trust(self, awaken_runtime_contract::resolved::ToolResultTrust) -> Self
 impl<'de> serde_core::de::Deserialize<'de> for awaken_runtime_contract::resolved::ToolDescriptor
 pub fn awaken_runtime_contract::resolved::ToolDescriptor::deserialize<D>(D) -> core::result::Result<Self, <D as serde_core::de::Deserializer>::Error> where D: serde_core::de::Deserializer<'de>
 pub struct awaken_runtime_contract::resolved::ToolDiscoverySettings
@@ -1550,6 +1834,8 @@ pub awaken_runtime_contract::resume::ResumeResult::ToolResult(awaken_tool_contra
 impl awaken_runtime_contract::resume::ResumeResult
 pub fn awaken_runtime_contract::resume::ResumeResult::allow() -> Self
 pub fn awaken_runtime_contract::resume::ResumeResult::deny(core::option::Option<alloc::string::String>) -> Self
+pub fn awaken_runtime_contract::resume::ResumeResult::deny_silent() -> Self
+pub fn awaken_runtime_contract::resume::ResumeResult::deny_with_reason(impl core::convert::Into<alloc::string::String>) -> Self
 pub struct awaken_runtime_contract::resume::ResumeCommand
 pub awaken_runtime_contract::resume::ResumeCommand::catalog_fingerprint: awaken_runtime_contract::resolved::CatalogFingerprint
 pub awaken_runtime_contract::resume::ResumeCommand::context_messages: alloc::vec::Vec<awaken_agent_contract::agent::message::Message>
@@ -1621,6 +1907,7 @@ pub fn awaken_runtime_contract::runs::request::OrgAdmissionUnavailable::fmt(&sel
 pub mod awaken_runtime_contract::runs::scope
 pub struct awaken_runtime_contract::runs::scope::PresentedThreadId(pub alloc::string::String)
 pub struct awaken_runtime_contract::runs::scope::ResolvedAgentId(pub alloc::string::String)
+pub struct awaken_runtime_contract::runs::scope::ResolvedParentSessionId(pub alloc::string::String)
 pub struct awaken_runtime_contract::runs::scope::ResolvedResourceId(pub alloc::string::String)
 pub struct awaken_runtime_contract::runs::scope::WorkspaceScope(pub alloc::string::String)
 impl awaken_runtime_contract::runs::scope::WorkspaceScope
@@ -1647,6 +1934,12 @@ pub awaken_runtime_contract::runs::RunResume::ClientResult
 pub awaken_runtime_contract::runs::RunResume::ClientResult::content: alloc::vec::Vec<awaken_agent_contract::agent::content::ContentBlock>
 pub awaken_runtime_contract::runs::RunResume::ClientResult::is_error: bool
 pub awaken_runtime_contract::runs::RunResume::Permission(awaken_agent_contract::agent::awaiting::PermissionDecision)
+pub struct awaken_runtime_contract::runs::ChildThreadSummary
+pub awaken_runtime_contract::runs::ChildThreadSummary::agent_id: core::option::Option<alloc::string::String>
+pub awaken_runtime_contract::runs::ChildThreadSummary::id: alloc::string::String
+pub awaken_runtime_contract::runs::ChildThreadSummary::latest_run_id: core::option::Option<alloc::string::String>
+pub awaken_runtime_contract::runs::ChildThreadSummary::parent_thread_id: alloc::string::String
+pub awaken_runtime_contract::runs::ChildThreadSummary::target_kind: alloc::string::String
 pub struct awaken_runtime_contract::runs::DelegatedRun
 pub awaken_runtime_contract::runs::DelegatedRun::agent_id: alloc::string::String
 pub awaken_runtime_contract::runs::DelegatedRun::parent_call_id: alloc::string::String
@@ -1702,10 +1995,14 @@ pub awaken_runtime_contract::runs::StopReceipt::thread_id: alloc::string::String
 impl awaken_runtime_contract::runs::StopReceipt
 pub fn awaken_runtime_contract::runs::StopReceipt::issue(&str) -> Self
 pub trait awaken_runtime_contract::runs::OwnedRuns: awaken_runtime_contract::runs::Runs
+pub fn awaken_runtime_contract::runs::OwnedRuns::history_child_thread_for_owner<'life0, 'life1, 'life2, 'life3, 'async_trait>(&'life0 self, &'life1 str, &'life2 str, &'life3 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<alloc::vec::Vec<awaken_agent_contract::agent::message::Message>, awaken_runtime_contract::runs::error::RunError>> + core::marker::Send + 'async_trait)>> where Self: core::marker::Sync + 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait, 'life3: 'async_trait
+pub fn awaken_runtime_contract::runs::OwnedRuns::list_child_threads_for_owner<'life0, 'life1, 'life2, 'async_trait>(&'life0 self, &'life1 str, &'life2 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<alloc::vec::Vec<awaken_runtime_contract::runs::ChildThreadSummary>, awaken_runtime_contract::runs::error::RunError>> + core::marker::Send + 'async_trait)>> where Self: core::marker::Sync + 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait
+pub fn awaken_runtime_contract::runs::OwnedRuns::observe_in_flight_child_thread_for_owner<'life0, 'life1, 'life2, 'life3, 'life4, 'async_trait>(&'life0 self, &'life1 str, &'life2 str, &'life3 str, core::option::Option<&'life4 str>, alloc::sync::Arc<awaken_runtime_contract::runs::EventForwardingSink>) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<core::option::Option<awaken_runtime_contract::runs::StepOutcome>, awaken_runtime_contract::runs::error::RunError>> + core::marker::Send + 'async_trait)>> where Self: core::marker::Sync + 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait, 'life3: 'async_trait, 'life4: 'async_trait
 pub fn awaken_runtime_contract::runs::OwnedRuns::observe_in_flight_for_owner<'life0, 'life1, 'life2, 'life3, 'async_trait>(&'life0 self, &'life1 str, &'life2 str, core::option::Option<&'life3 str>, alloc::sync::Arc<awaken_runtime_contract::runs::EventForwardingSink>) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<core::option::Option<awaken_runtime_contract::runs::StepOutcome>, awaken_runtime_contract::runs::error::RunError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait, 'life3: 'async_trait
 pub fn awaken_runtime_contract::runs::OwnedRuns::resume_for_owner<'life0, 'life1, 'life2, 'life3, 'life4, 'async_trait>(&'life0 self, &'life1 str, &'life2 str, &'life3 str, &'life4 str, awaken_runtime_contract::runs::RunResume) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<awaken_runtime_contract::runs::StepOutcome, awaken_runtime_contract::runs::error::RunError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait, 'life3: 'async_trait, 'life4: 'async_trait
 pub fn awaken_runtime_contract::runs::OwnedRuns::resume_streaming_for_owner<'life0, 'life1, 'life2, 'life3, 'life4, 'async_trait>(&'life0 self, &'life1 str, &'life2 str, &'life3 str, &'life4 str, awaken_runtime_contract::runs::RunResume, alloc::sync::Arc<dyn awaken_agent_contract::stream::sink::Sink>) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<awaken_runtime_contract::runs::StepOutcome, awaken_runtime_contract::runs::error::RunError>> + core::marker::Send + 'async_trait)>> where Self: core::marker::Sync + 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait, 'life3: 'async_trait, 'life4: 'async_trait
 pub fn awaken_runtime_contract::runs::OwnedRuns::run_streaming_for_owner<'life0, 'life1, 'life2, 'life3, 'async_trait>(&'life0 self, &'life1 str, &'life2 str, &'life3 str, core::option::Option<alloc::string::String>, alloc::vec::Vec<awaken_agent_contract::agent::message::Message>, alloc::sync::Arc<dyn awaken_agent_contract::stream::sink::Sink>) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<awaken_runtime_contract::runs::StepOutcome, awaken_runtime_contract::runs::error::RunError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait, 'life3: 'async_trait
+pub fn awaken_runtime_contract::runs::OwnedRuns::stop_child_thread_for_owner<'life0, 'life1, 'life2, 'life3, 'async_trait>(&'life0 self, &'life1 str, &'life2 str, &'life3 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<awaken_runtime_contract::runs::StopReceipt, awaken_runtime_contract::runs::error::RunError>> + core::marker::Send + 'async_trait)>> where Self: core::marker::Sync + 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait, 'life3: 'async_trait
 pub trait awaken_runtime_contract::runs::Runs: core::marker::Send + core::marker::Sync
 pub fn awaken_runtime_contract::runs::Runs::history<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<alloc::vec::Vec<awaken_agent_contract::agent::message::Message>, awaken_runtime_contract::runs::error::RunError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
 pub fn awaken_runtime_contract::runs::Runs::interrupt<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<(), awaken_runtime_contract::runs::error::RunError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
@@ -2029,6 +2326,8 @@ pub awaken_runtime_contract::ResumeResult::ToolResult(awaken_tool_contract::tool
 impl awaken_runtime_contract::resume::ResumeResult
 pub fn awaken_runtime_contract::resume::ResumeResult::allow() -> Self
 pub fn awaken_runtime_contract::resume::ResumeResult::deny(core::option::Option<alloc::string::String>) -> Self
+pub fn awaken_runtime_contract::resume::ResumeResult::deny_silent() -> Self
+pub fn awaken_runtime_contract::resume::ResumeResult::deny_with_reason(impl core::convert::Into<alloc::string::String>) -> Self
 pub enum awaken_runtime_contract::RunEndDecision
 pub awaken_runtime_contract::RunEndDecision::Complete
 pub awaken_runtime_contract::RunEndDecision::Complete::detail: serde_json::value::Value

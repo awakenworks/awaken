@@ -362,7 +362,7 @@ async function assertAgentToolset(module, Anthropic, label) {
     assert.equal(await module.resolvePath(ctx, 'note.txt'), realpathSync(join(workdir, 'note.txt')));
     await assert.rejects(
       () => module.resolvePath(ctx, '../outside.txt'),
-      /(?:outside (?:the allowed roots|the session's working directory)|escapes workdir)/u,
+      /(?:outside (?:the allowed roots|the session's working directory|the root)|escapes workdir)/u,
     );
 
     // BashSession and betaBashTool execute in managed-bash-contract.test.mjs.

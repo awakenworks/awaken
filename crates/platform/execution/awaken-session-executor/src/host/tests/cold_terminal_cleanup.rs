@@ -81,7 +81,7 @@ async fn source_dispatch_observation_preserves_current_scope_and_rejects_affinit
             },
         ),
     ] {
-        let store = awaken_dispatch::open_sqlite_dispatch_store_in_memory(Arc::new(
+        let store = awaken_dispatch_store::open_sqlite_dispatch_store_in_memory(Arc::new(
             awaken_lease_testkit::ManualClock::new(100),
         ))
         .await
@@ -152,7 +152,7 @@ async fn ordinary_attempt_acknowledgement_releases_source_without_claiming_globa
         DispatchExecution as _, DispatchSettlement as _,
     };
     use awaken_session_execution_contract::SessionSourceDispatchObservation as Source;
-    let store = awaken_dispatch::open_sqlite_dispatch_store_in_memory(Arc::new(
+    let store = awaken_dispatch_store::open_sqlite_dispatch_store_in_memory(Arc::new(
         awaken_lease_testkit::ManualClock::new(100),
     ))
     .await
@@ -1178,7 +1178,7 @@ async fn coordinated_thread_archive_uses_disposition_and_dispatch_as_one_recover
 
     let clock = std::sync::Arc::new(awaken_lease_testkit::ManualClock::new(0));
     let dispatch = Arc::new(
-        awaken_dispatch::open_sqlite_dispatch_store_in_memory(clock.clone())
+        awaken_dispatch_store::open_sqlite_dispatch_store_in_memory(clock.clone())
             .await
             .expect("archive saga dispatch"),
     );

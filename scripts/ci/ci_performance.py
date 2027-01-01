@@ -181,13 +181,18 @@ def artifact_policy_errors(workflow):
     common = {'target/test-timings/', 'target/cargo-timings/', exclusion}
     owners = {
         'Retain native build and cache observations': common,
-        'Retain stage core evidence': common,
-        'Retain stage formal-kani evidence': common,
+        'Retain stage core-static evidence': common,
+        'Retain stage core-rust evidence': common,
+        'Retain stage core-reliability evidence': common,
+        'Retain stage formal-kani-1 evidence': common,
+        'Retain stage formal-kani-2 evidence': common,
         'Retain stage formal-tla-1 evidence': common,
         'Retain stage formal-tla-2 evidence': common,
-        'Retain stage cluster evidence': common,
+        'Retain stage cluster-pg evidence': common,
+        'Retain stage cluster-k3d evidence': common,
         'Retain stage frontend evidence': common | {'web/test-results/'},
         'Retain stage e2e evidence': common,
+        'Retain stage sandbox evidence': common,
         'Retain exact-SHA quality evidence': common | {'web/test-results/', 'scripts/ci/gate_record.json'},
     }
     errors = []
@@ -205,13 +210,18 @@ def artifact_policy_errors(workflow):
     for name in (
         'dependency_fetch',
         'trusted_host_portability',
-        'quality_core',
-        'quality_formal_kani',
+        'quality_core_static',
+        'quality_core_rust',
+        'quality_core_reliability',
+        'quality_formal_kani_1',
+        'quality_formal_kani_2',
         'quality_formal_tla_1',
         'quality_formal_tla_2',
-        'quality_cluster',
+        'quality_cluster_pg',
+        'quality_cluster_k3d',
         'quality_frontend',
         'quality_e2e',
+        'quality_sandbox',
         'quality_gate_aggregate',
     ):
         job = re.search(r'^  ' + name + r':\n(.*?)(?=^  [a-z0-9_]+:|\Z)', workflow, re.MULTILINE | re.DOTALL)

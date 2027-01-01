@@ -195,6 +195,49 @@ pub enum SessionTerminalCleanupAffinity {
     RequiresPredecessorExit,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TerminalCleanupAffinityFacts {
+    pub(crate) verified_cleanup: bool,
+    pub(crate) has_realization: bool,
+    pub(crate) same_incarnation: bool,
+    pub(crate) expired: bool,
+    pub(crate) is_terminal: bool,
+    pub(crate) hibernated_or_target_not_admitted: bool,
+    pub(crate) has_binding_or_materializing_fence: bool,
+    pub(crate) has_frozen_threads: bool,
+    pub(crate) unmaterialized: bool,
+    pub(crate) has_unprepared_root_only_request: bool,
+}
+
+#[must_use]
+pub(crate) const fn classify_terminal_cleanup_affinity(
+    facts: TerminalCleanupAffinityFacts,
+) -> SessionTerminalCleanupAffinity {
+    if !facts.verified_cleanup {
+        return SessionTerminalCleanupAffinity::Retained;
+    }
+    if !facts.has_realization || facts.same_incarnation {
+        return SessionTerminalCleanupAffinity::Unchanged;
+    }
+    if facts.expired && facts.is_terminal && facts.hibernated_or_target_not_admitted {
+        // Known filesystem absence is not process/dispatch closure. A new
+        // actor still needs the existing exact predecessor-exit observation.
+        return SessionTerminalCleanupAffinity::RequiresPredecessorExit;
+    }
+    if facts.expired
+        && facts.is_terminal
+        && facts.has_binding_or_materializing_fence
+        && facts.has_frozen_threads
+    {
+        return SessionTerminalCleanupAffinity::RequiresPredecessorExit;
+    }
+    if facts.expired && facts.unmaterialized && facts.has_unprepared_root_only_request {
+        SessionTerminalCleanupAffinity::RequiresUnattemptedArchiveReceipt
+    } else {
+        SessionTerminalCleanupAffinity::Retained
+    }
+}
+
 #[must_use]
 pub fn session_terminal_cleanup_affinity_for(
     session: &PersistedSession,
@@ -208,44 +251,40 @@ pub fn session_terminal_cleanup_affinity_for(
     let Some(current) = &session.realization else {
         return SessionTerminalCleanupAffinity::Unchanged;
     };
-    if current.owner == target_owner && current.runtime_incarnation == target_runtime_incarnation {
-        return SessionTerminalCleanupAffinity::Unchanged;
-    }
+    let same_incarnation =
+        current.owner == target_owner && current.runtime_incarnation == target_runtime_incarnation;
     let expired = !awaken_session_configuration_contract::resource::realization_lease_is_live_at(
         current.expires_at_unix_ms,
         now_unix_ms,
     );
-    if expired
-        && session.is_terminal()
-        && (matches!(
-            session.environment,
-            crate::state::SessionEnvironmentState::Hibernated { .. }
-        ) || session
-            .environment_materialization()
-            .is_some_and(|facts| facts.target_not_admitted(&session.environment)))
-    {
-        // Known filesystem absence is not process/dispatch closure. A new
-        // actor still needs the existing exact predecessor-exit observation.
-        return SessionTerminalCleanupAffinity::RequiresPredecessorExit;
-    }
-    if expired
-        && session.is_terminal()
-        && session.environment.binding().is_some()
-        && cleanup.thread_ids().is_some()
-    {
-        return SessionTerminalCleanupAffinity::RequiresPredecessorExit;
-    }
-    if expired
-        && matches!(
+    let hibernated_or_target_not_admitted = matches!(
+        session.environment,
+        crate::state::SessionEnvironmentState::Hibernated { .. }
+    ) || session
+        .environment_materialization()
+        .is_some_and(|facts| facts.target_not_admitted(&session.environment));
+    let has_binding_or_materializing_fence = session.environment.binding().is_some()
+        || crate::state::SessionEnvironmentMaterialization::materializing_effect_fence(
+            session.environment_materialization(),
+            session.session_id.as_str(),
+        )
+        .is_ok();
+    classify_terminal_cleanup_affinity(TerminalCleanupAffinityFacts {
+        verified_cleanup: true,
+        has_realization: true,
+        same_incarnation,
+        expired,
+        is_terminal: session.is_terminal(),
+        hibernated_or_target_not_admitted,
+        has_binding_or_materializing_fence,
+        has_frozen_threads: cleanup.thread_ids().is_some(),
+        unmaterialized: matches!(
             session.environment,
             crate::state::SessionEnvironmentState::Unmaterialized
-        )
-        && cleanup.has_unprepared_root_only_request(&session.session_id)
-    {
-        SessionTerminalCleanupAffinity::RequiresUnattemptedArchiveReceipt
-    } else {
-        SessionTerminalCleanupAffinity::Retained
-    }
+        ),
+        has_unprepared_root_only_request: cleanup
+            .has_unprepared_root_only_request(&session.session_id),
+    })
 }
 
 /// Select only the immutable unsuccessful current primary Run from its owner
@@ -259,7 +298,13 @@ pub fn failed_profiled_run_for_archive<'a>(
     (snapshot.thread_id.0 == session.session_id.as_str()
         && matches!(
             run.state,
-            RunState::Ended(EndCause::Error(_) | EndCause::Cancelled)
+            RunState::Ended(
+                EndCause::Error(_)
+                    | EndCause::Cancelled
+                    | EndCause::Indeterminate
+                    | EndCause::Stopped(_)
+                    | EndCause::MaxSteps
+            )
         ))
     .then_some(run)
 }

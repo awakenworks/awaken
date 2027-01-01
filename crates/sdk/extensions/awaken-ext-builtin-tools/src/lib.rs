@@ -25,19 +25,27 @@ pub use hand::{
     GrepTool, HandToolContext, ReadArgs, ReadOutput, ReadTool, WriteArgs, WriteTool,
 };
 pub use web::{
-    ANTHROPIC_PROVIDER_ID, AWAKEN_CLOUD_PROVIDER_ID, AWAKEN_DIRECT_PROVIDER_ID,
-    AwakenDirectFetchProvider, BRAVE_PROVIDER_ID, BraveSearchProvider,
+    ANTHROPIC_PROVIDER_ID, AUTO_PROVIDER_ID, AWAKEN_CLOUD_PROVIDER_ID, AWAKEN_DIRECT_PROVIDER_ID,
+    ActiveModelRoute, AutoFetchProviderOverrides, AutoSearchProviderOverrides, AutoWebFetchOptions,
+    AutoWebSearchOptions, AwakenDirectFetchProvider, BOCHA_PROVIDER_ID, BRAVE_PROVIDER_ID,
+    BochaSearchProvider, BraveSearchProvider, ContentScreeningDecision,
     DEEPSEEK_ANTHROPIC_PROVIDER_ID, DEEPSEEK_RESPONSES_PROVIDER_ID, DUCKDUCKGO_PROVIDER_ID,
-    DuckDuckGoProvider, GEMINI_PROVIDER_ID, ManagedGatewayWebProvider, ManagedWebGatewayEndpoint,
-    ManagedWebRouteError, ManagedWebRouteResolver, OPENAI_PROVIDER_ID, OPENROUTER_PROVIDER_ID,
+    DefaultWebContentScreener, DuckDuckGoProvider, ExtractedWebContent, GEMINI_PROVIDER_ID,
+    ManagedGatewayWebProvider, ManagedWebGatewayEndpoint, ManagedWebRouteError,
+    ManagedWebRouteResolver, NativeDomainEnforcement, NativeWebCapabilities, OPENAI_PROVIDER_ID,
+    OPENROUTER_PROVIDER_ID, OpenAiWebSearchOverrides, SEARXNG_PROVIDER_ID, SERPER_PROVIDER_ID,
+    SearxngSearchProvider, SerperSearchProvider, TAVILY_PROVIDER_ID, TavilySearchProvider,
     VERTEX_PROVIDER_ID, WEB_FETCH_PLUGIN_ID, WEB_FETCH_TOOL_ID, WEB_SEARCH_PLUGIN_ID,
-    WEB_SEARCH_TOOL_ID, WebDomainFilter, WebFetchArgs, WebFetchConfig,
-    WebFetchExecutionConfiguration, WebFetchPlugin, WebFetchProvider, WebFetchProviderDescriptor,
-    WebFetchRequest, WebProviderTarget, WebSearchArgs, WebSearchConfig,
+    WEB_SEARCH_TOOL_ID, WebContentSafetyCategory, WebContentSafetyMode, WebContentSafetySeverity,
+    WebContentSafetySignal, WebContentScreener, WebContentScreeningInput, WebDomainFilter,
+    WebFallbackReason, WebFetchArgs, WebFetchConfig, WebFetchExecutionConfiguration,
+    WebFetchExtractMode, WebFetchPlugin, WebFetchProvider, WebFetchProviderDescriptor,
+    WebFetchRequest, WebProviderTarget, WebRoutingDecision, WebSearchArgs, WebSearchConfig,
     WebSearchCredentialRequirement, WebSearchCredentialResolver, WebSearchExecutionConfiguration,
     WebSearchPlugin, WebSearchProvider, WebSearchProviderDescriptor, WebSearchProviderRegistry,
     WebSearchRegistryError, WebSearchRequest, WebSearchResult, WebSearchUserLocation,
-    WebToolConfigurationCompiler, managed_web_route_ref, web_fetch_descriptor,
+    WebToolConfigurationCompiler, decide_auto_fetch, decide_auto_search, extract_web_content,
+    managed_web_route_ref, native_web_capabilities, web_fetch_descriptor,
     web_fetch_execution_configuration, web_search_descriptor, web_search_execution_configuration,
 };
 
@@ -53,6 +61,71 @@ pub fn all_hand_tools_in(
     context: HandToolContext,
 ) -> Vec<std::sync::Arc<dyn awaken_tool_contract::tool::RawTool>> {
     hand::hand_tools_in(context)
+}
+
+/// Canonical built-in coding hand tool IDs (`read`, `write`, `edit`, `glob`, `grep`, `bash`).
+pub const CODING_HAND_TOOL_IDS: &[&str] = &["read", "write", "edit", "glob", "grep", "bash"];
+
+/// Paired model-visible descriptors and executable Hand tools confined to a
+/// single workspace root, plus the [`awaken_tool_contract::tool::RawToolRegistry`]
+/// required by `RuntimeRunContext::with_tool_executor`.
+pub struct CodingToolset {
+    descriptors: Vec<ToolDescriptor>,
+    tools: Vec<std::sync::Arc<dyn awaken_tool_contract::tool::RawTool>>,
+    tool_executor: std::sync::Arc<awaken_tool_contract::tool::RawToolRegistry>,
+}
+
+impl CodingToolset {
+    /// Construct the 6 built-in coding tools (`read/write/edit/glob/grep/bash`)
+    /// confined to `workdir`.
+    #[must_use]
+    pub fn in_workdir(workdir: impl Into<std::path::PathBuf>) -> Self {
+        Self::with_context(HandToolContext::new(workdir))
+    }
+
+    /// Construct the 6 built-in coding tools using an explicit [`HandToolContext`].
+    #[must_use]
+    pub fn with_context(context: HandToolContext) -> Self {
+        let descriptors: Vec<ToolDescriptor> = builtin_tools()
+            .into_iter()
+            .filter(|tool| {
+                tool.toolset() == Toolset::Hand
+                    && CODING_HAND_TOOL_IDS.contains(&tool.descriptor().id.as_str())
+            })
+            .map(BuiltinTool::into_descriptor)
+            .collect();
+        let tools: Vec<std::sync::Arc<dyn awaken_tool_contract::tool::RawTool>> =
+            all_hand_tools_in(context)
+                .into_iter()
+                .filter(|tool| CODING_HAND_TOOL_IDS.contains(&tool.id()))
+                .collect();
+        let tool_executor = std::sync::Arc::new(awaken_tool_contract::tool::RawToolRegistry::new(
+            tools.iter().cloned(),
+        ));
+        Self {
+            descriptors,
+            tools,
+            tool_executor,
+        }
+    }
+
+    /// Model-visible tool descriptors to attach via `ExecutableAgentSnapshot::builder(...).tools(...)`.
+    #[must_use]
+    pub fn descriptors(&self) -> Vec<ToolDescriptor> {
+        self.descriptors.clone()
+    }
+
+    /// Executable [`awaken_tool_contract::tool::RawTool`] instances to register on `Runtime::with_tool`.
+    #[must_use]
+    pub fn tools(&self) -> &[std::sync::Arc<dyn awaken_tool_contract::tool::RawTool>] {
+        &self.tools
+    }
+
+    /// Registry executor to attach via `RuntimeRunContext::new().with_tool_executor(...)`.
+    #[must_use]
+    pub fn tool_executor(&self) -> std::sync::Arc<awaken_tool_contract::tool::RawToolRegistry> {
+        std::sync::Arc::clone(&self.tool_executor)
+    }
 }
 
 use awaken_runtime_contract::resolved::{ToolDescriptor, ToolKind};
@@ -144,7 +217,7 @@ pub fn builtin_tools() -> Vec<BuiltinTool> {
             ToolDescriptor::for_args::<AgentRunArgs>(
                 "builtin:delegation",
                 AGENT_RUN,
-                "Delegate a bounded subtask to a listed Agent (`agent_id` from `list_agents`). Delegation never expands permissions: never delegate prohibited or destructive actions. Synthesize partial failures honestly while preserving exact success tokens.",
+                "Delegate a bounded subtask synchronously to one configured target Agent (`agent_id`). Make `input` self-contained (context, paths, exact output needs)—the delegate cannot see this thread. Never delegate prohibited actions. In your reply, quote exact IDs, tokens, and error codes returned by delegates verbatim rather than paraphrasing them away, and report partial failures honestly.",
             )
             .with_kind(ToolKind::AgentDelegation)
             .with_recovery(ToolRecoveryPolicy::durable_request()),

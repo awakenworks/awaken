@@ -66,6 +66,7 @@ DISPATCH_FORBIDDEN = "awaken-session-realization"
 DISPATCH_PATH: tuple[str, ...] = (
     "awaken-dispatch-execution",
     "awaken-dispatch",
+    "awaken-dispatch-store",
     "awaken-dispatch-http",
 )
 COORDINATOR = "awaken-coordinator"

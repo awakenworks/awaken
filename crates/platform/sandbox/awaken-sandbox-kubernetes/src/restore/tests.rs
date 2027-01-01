@@ -723,3 +723,108 @@ fn every_probe_role_preserves_behavior_across_zero_delay_omission() {
         }
     }
 }
+
+#[tokio::test]
+async fn cloud_provider_admission_defaults_and_security_fence_matrix() {
+    // Cloud Mutating Webhook matrix (ACK / GKE / EKS) on ordinary Sandbox Pods:
+    // Benign cloud topology labels, provider annotations, and standard K8s API
+    // defaults must preserve exact projection verification, while ANY unconfigured
+    // imagePullSecret, host namespace escape, command/image drift, or security
+    // weakening must still fail closed.
+    let runtime = K8sRuntime::for_test("127.0.0.1:9000".parse().unwrap())
+        .with_image_pull_secrets(["acr-credential-secret-aggregation".into()]);
+    let plan = super::super::ephemeral_plan();
+    let mut expected = runtime.pod("cloud-admission-matrix", &plan);
+    realization::stamp_pod_realization(&mut expected).unwrap();
+
+    for (provider, label_k, label_v, ann_k, ann_v) in [
+        (
+            "ack",
+            "topology.kubernetes.io/zone",
+            "cn-hangzhou-j",
+            "k8s.aliyun.com/eni-alloc",
+            "1",
+        ),
+        (
+            "gke",
+            "cloud.google.com/gke-nodepool",
+            "sandbox-pool",
+            "autopilot.gke.io/warden-version",
+            "2.0",
+        ),
+        (
+            "eks",
+            "eks.amazonaws.com/nodegroup",
+            "sandbox-ng",
+            "vpc.amazonaws.com/pod-eni",
+            "eni-99",
+        ),
+    ] {
+        let mut observed = expected.clone();
+        observed
+            .metadata
+            .labels
+            .get_or_insert_with(Default::default)
+            .insert(label_k.into(), label_v.into());
+        observed
+            .metadata
+            .annotations
+            .get_or_insert_with(Default::default)
+            .insert(ann_k.into(), ann_v.into());
+        let spec = observed.spec.as_mut().unwrap();
+        spec.node_name = Some(format!("{provider}-node-1"));
+        spec.dns_policy = Some("ClusterFirst".into());
+        spec.preemption_policy = Some("PreemptLowerPriority".into());
+        spec.priority = Some(0);
+        spec.scheduler_name = Some("default-scheduler".into());
+        let res = verify_pod_projection(&expected, &observed, None);
+        assert!(
+            res.is_ok(),
+            "{provider}: benign cloud labels/annotations/defaults must verify: {res:?}"
+        );
+
+        for tamper in [
+            "enable_service_links_true",
+            "termination_grace_changed",
+            "extra_pull_secret",
+            "host_network",
+            "service_account",
+            "image_swap",
+            "digest_removed",
+        ] {
+            let mut bad = observed.clone();
+            match tamper {
+                "enable_service_links_true" => {
+                    bad.spec.as_mut().unwrap().enable_service_links = Some(true)
+                }
+                "termination_grace_changed" => {
+                    bad.spec.as_mut().unwrap().termination_grace_period_seconds = Some(999)
+                }
+                "extra_pull_secret" => {
+                    bad.spec
+                        .as_mut()
+                        .unwrap()
+                        .image_pull_secrets
+                        .as_mut()
+                        .unwrap()
+                        .push(k8s_openapi::api::core::v1::LocalObjectReference {
+                            name: "unexpected-secret".into(),
+                        });
+                }
+                "host_network" => bad.spec.as_mut().unwrap().host_network = Some(true),
+                "service_account" => {
+                    bad.spec.as_mut().unwrap().service_account_name = Some("elevated-sa".into())
+                }
+                "image_swap" => {
+                    bad.spec.as_mut().unwrap().containers[0].image = Some("evil:latest".into())
+                }
+                "digest_removed" => bad.metadata.annotations = None,
+                _ => unreachable!(),
+            }
+            assert!(
+                verify_pod_projection(&expected, &bad, None).is_err(),
+                "{provider}/{tamper}: security tamper must fail closed"
+            );
+        }
+    }
+}

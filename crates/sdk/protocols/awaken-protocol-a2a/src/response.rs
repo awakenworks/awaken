@@ -1,8 +1,30 @@
 //! A2A response, fault, and streaming-envelope projection.
 
 use std::convert::Infallible;
+use std::sync::Arc;
 
+use awaken_agent_contract::event::AgentEvent;
+use awaken_agent_contract::stream::sink::Sink as StreamSink;
 use awaken_runtime_contract::runs::{RunError, RunErrorClassification, RunErrorKind};
+
+struct BoundedStreamSink(mpsc::Sender<AgentEvent>);
+
+#[async_trait::async_trait]
+impl StreamSink for BoundedStreamSink {
+    async fn send(
+        &self,
+        event: awaken_agent_contract::stream::Event,
+    ) -> Result<(), awaken_agent_contract::stream::sink::Error> {
+        self.0
+            .send(event.kind)
+            .await
+            .map_err(|_| awaken_agent_contract::stream::sink::Error::Closed)
+    }
+}
+
+pub(super) fn bounded_stream_sink(tx: mpsc::Sender<AgentEvent>) -> Arc<dyn StreamSink> {
+    Arc::new(BoundedStreamSink(tx))
+}
 
 use axum::Json;
 use axum::body::Body;
@@ -11,7 +33,7 @@ use axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio_stream::StreamExt;
-use tokio_stream::wrappers::UnboundedReceiverStream;
+use tokio_stream::wrappers::ReceiverStream;
 
 use crate::state_error::rpc_error;
 use crate::types::{ErrorResponse, StreamResponse};
@@ -106,12 +128,13 @@ pub(super) fn sse_event(
     format!("data: {payload}\n\n")
 }
 
-pub(super) fn stream_response(rx: mpsc::UnboundedReceiver<String>) -> Response {
-    let stream = UnboundedReceiverStream::new(rx).map(Ok::<String, Infallible>);
+pub(super) fn stream_response(rx: mpsc::Receiver<String>) -> Response {
+    let stream = ReceiverStream::new(rx).map(Ok::<String, Infallible>);
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "text/event-stream")
-        .header(header::CACHE_CONTROL, "no-cache")
+        .header(header::CACHE_CONTROL, "no-cache, no-transform")
+        .header("x-accel-buffering", "no")
         .body(Body::from_stream(stream))
         .expect("valid A2A SSE response")
 }

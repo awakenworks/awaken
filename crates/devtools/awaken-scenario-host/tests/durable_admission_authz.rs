@@ -48,6 +48,7 @@ use tower::ServiceExt;
 /// operations alone.
 static GATE: Mutex<()> = Mutex::const_new(());
 static AUTHORITY_INSTALLED: OnceCell<()> = OnceCell::const_new();
+static STORAGE_DIR: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
 
 async fn app(lifecycle: awaken_service_lifecycle::ServiceLifecycle) -> Router {
     // Fixture cause/effect table: C1 the typed deployment is durable; C2 the
@@ -55,8 +56,15 @@ async fn app(lifecycle: awaken_service_lifecycle::ServiceLifecycle) -> Router {
     // C3 a later test shares the same process authority. E1 C1+C2 reaches the
     // admission router; E2 C1+!C2 fails before any HTTP effect; E3 C3 reuses
     // the installed authority and does not open a competing Host queue.
-    let dir = std::env::temp_dir().join(format!("awaken-durable-admission-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("create durable storage dir");
+    let dir = STORAGE_DIR
+        .get_or_init(|| {
+            tempfile::Builder::new()
+                .prefix("awaken-durable-admission-")
+                .tempdir()
+                .expect("create durable storage dir")
+        })
+        .path()
+        .to_path_buf();
     let deployment = DeploymentConfig {
         durable: true,
         storage_dir: Some(dir),

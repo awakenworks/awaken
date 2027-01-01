@@ -7,11 +7,26 @@ use awaken_agent_contract::agent::message::Message;
 use awaken_agent_contract::agent::run::Id as RunId;
 use awaken_dispatch_execution::durable_control::RunResidence;
 use awaken_session_execution_contract::{
-    ApplicationError, DurableDispatchStatus, DurableRunOperations,
+    ApplicationError, DurableDispatchStatus, DurableRunOperations, OperatorQuarantineOperations,
 };
 use awaken_session_run_delivery::application_error;
 
 use crate::session_execution_error::to_durable_error;
+
+#[async_trait::async_trait]
+impl OperatorQuarantineOperations for crate::SessionRuns {
+    async fn retire_quarantined_attempt(
+        &self,
+        _thread: &str,
+        _expected_claim: &awaken_worker_contract::RunClaim,
+        _operator_evidence_ref: &str,
+        _now_ms: u64,
+    ) -> Result<bool, ApplicationError> {
+        Err(ApplicationError::conflict(
+            "operator quarantine retirement is unsupported on this runtime",
+        ))
+    }
+}
 
 #[async_trait::async_trait]
 impl DurableRunOperations for crate::SessionRuns {

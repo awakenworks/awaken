@@ -301,6 +301,21 @@ pub trait SessionDispatchRetirement: Send + Sync {
     ) -> Result<(), RunError>;
 }
 
+/// Read-only observation of durable Dispatch settlement for one Session Run.
+/// Used by Event-batch recovery to heal a lost post-`dispatch.settle`
+/// `finalize_session_agent_boundary` callback without weakening the
+/// Dispatch-Applied obligation or granting execution/mutation authority.
+#[async_trait]
+pub trait SessionRunDispatchReads: Send + Sync {
+    async fn session_run_dispatch_settled(
+        &self,
+        session_id: &awaken_session_types::SessionId,
+        run_id: &awaken_agent_contract::RunId,
+        expected_state: &awaken_agent_contract::agent::run::RunState,
+        expected_activity: awaken_lease_contract::fence::Epoch,
+    ) -> Result<bool, RunError>;
+}
+
 /// Read-only coordination facts used by Session projection, admission and tool replies.
 /// This role grants no Run execution, claim or mutation authority.
 /// Task receipt, membership and origin-source capabilities are required;

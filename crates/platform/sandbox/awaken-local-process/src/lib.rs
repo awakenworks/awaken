@@ -353,6 +353,10 @@ impl LocalProcess {
     /// a paused launcher (e.g., bubblewrap on `--block-fd`) is completely dead
     /// before closing its unblock descriptor.
     #[cfg(unix)]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "synchronous Drop-guard process reaping bounded to 500ms"
+    )]
     pub fn kill_and_reap_sync(&mut self) {
         if let Some(group) = self.process_group {
             let _ = nix::sys::signal::killpg(group, nix::sys::signal::Signal::SIGKILL);

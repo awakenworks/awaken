@@ -227,3 +227,218 @@ async fn an_unavailable_history_store_is_not_projected_as_an_empty_thread() {
     let (status, _) = get(rt, "/v1/ag-ui/threads/t-hist/messages").await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "R2");
 }
+
+#[tokio::test]
+async fn flat_child_thread_list_history_and_isolated_stop() {
+    use awaken_agent_contract::stream::sink::Sink as StreamSink;
+    use awaken_runtime_contract::runs::scope::{
+        ResolvedParentSessionId, ResolvedResourceId, WorkspaceScope,
+    };
+    use awaken_runtime_contract::runs::{
+        ChildThreadSummary, EventForwardingSink, OwnedRuns, StopReceipt,
+    };
+    use std::sync::Mutex;
+
+    struct ChildProbe {
+        primary_stops: Mutex<Vec<String>>,
+        child_stops: Mutex<Vec<(String, String, String)>>,
+        child_histories: Mutex<Vec<(String, String, String)>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Runs for ChildProbe {
+        async fn run(
+            &self,
+            _: &str,
+            _: &str,
+            _: Option<String>,
+            _: Vec<Message>,
+        ) -> Result<StepOutcome, RunError> {
+            unreachable!("not used")
+        }
+        async fn resume(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: RunResume,
+        ) -> Result<StepOutcome, RunError> {
+            unreachable!("not used")
+        }
+        async fn interrupt(&self, thread: &str) -> Result<(), RunError> {
+            self.primary_stops.lock().unwrap().push(thread.to_owned());
+            Ok(())
+        }
+        async fn pending(&self, _: &str) -> Result<Option<Pending>, RunError> {
+            Ok(None)
+        }
+        async fn history(&self, _: &str) -> Result<Vec<Message>, RunError> {
+            Ok(Vec::new())
+        }
+        fn model(&self) -> String {
+            "test".into()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl OwnedRuns for ChildProbe {
+        async fn run_streaming_for_owner(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: Option<String>,
+            _: Vec<Message>,
+            _: Arc<dyn StreamSink>,
+        ) -> Result<StepOutcome, RunError> {
+            unreachable!("not used")
+        }
+        async fn resume_for_owner(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: RunResume,
+        ) -> Result<StepOutcome, RunError> {
+            unreachable!("not used")
+        }
+        async fn observe_in_flight_for_owner(
+            &self,
+            _: &str,
+            _: &str,
+            _: Option<&str>,
+            _: Arc<EventForwardingSink>,
+        ) -> Result<Option<StepOutcome>, RunError> {
+            Ok(None)
+        }
+        async fn list_child_threads_for_owner(
+            &self,
+            owner_scope: &str,
+            session_id: &str,
+        ) -> Result<Vec<ChildThreadSummary>, RunError> {
+            assert_eq!(owner_scope, "ws-test");
+            assert_eq!(session_id, "sesn_parent_agui");
+            Ok(vec![ChildThreadSummary {
+                id: "sthr_agui_1".into(),
+                parent_thread_id: session_id.into(),
+                target_kind: "agent".into(),
+                agent_id: Some("analyst".into()),
+                latest_run_id: Some("run_agui_sub".into()),
+            }])
+        }
+        async fn history_child_thread_for_owner(
+            &self,
+            owner_scope: &str,
+            session_id: &str,
+            child_thread_id: &str,
+        ) -> Result<Vec<Message>, RunError> {
+            self.child_histories.lock().unwrap().push((
+                owner_scope.to_owned(),
+                session_id.to_owned(),
+                child_thread_id.to_owned(),
+            ));
+            Ok(vec![Message::text(
+                Id("m_agui_child".into()),
+                Role::Assistant,
+                "analyst findings",
+            )])
+        }
+        async fn stop_child_thread_for_owner(
+            &self,
+            owner_scope: &str,
+            session_id: &str,
+            child_thread_id: &str,
+        ) -> Result<StopReceipt, RunError> {
+            self.child_stops.lock().unwrap().push((
+                owner_scope.to_owned(),
+                session_id.to_owned(),
+                child_thread_id.to_owned(),
+            ));
+            Ok(StopReceipt::issue(child_thread_id))
+        }
+    }
+
+    let probe = Arc::new(ChildProbe {
+        primary_stops: Mutex::new(Vec::new()),
+        child_stops: Mutex::new(Vec::new()),
+        child_histories: Mutex::new(Vec::new()),
+    });
+
+    // 1. GET .../children lists child threads for the resolved parent Session.
+    let list_res = awaken_protocol_ag_ui::router::router_with_owner_scope(probe.clone())
+        .layer(axum::Extension(WorkspaceScope("ws-test".into())))
+        .layer(axum::Extension(ResolvedResourceId(
+            "sesn_parent_agui".into(),
+        )))
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/v1/ag-ui/threads/external-thread/children")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(list_res.status(), StatusCode::OK);
+    let list_bytes = to_bytes(list_res.into_body(), usize::MAX).await.unwrap();
+    let list_json: Value = serde_json::from_slice(&list_bytes).unwrap();
+    assert_eq!(list_json["items"][0]["id"], "sthr_agui_1");
+    assert_eq!(list_json["items"][0]["agent_id"], "analyst");
+
+    // 2. Flat child GET /v1/ag-ui/threads/sthr_agui_1/messages routes to child history.
+    let hist_res = awaken_protocol_ag_ui::router::router_with_owner_scope(probe.clone())
+        .layer(axum::Extension(WorkspaceScope("ws-test".into())))
+        .layer(axum::Extension(ResolvedResourceId("sthr_agui_1".into())))
+        .layer(axum::Extension(ResolvedParentSessionId(
+            "sesn_parent_agui".into(),
+        )))
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/v1/ag-ui/threads/sthr_agui_1/messages")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(hist_res.status(), StatusCode::OK);
+    let hist_bytes = to_bytes(hist_res.into_body(), usize::MAX).await.unwrap();
+    let hist_json: Value = serde_json::from_slice(&hist_bytes).unwrap();
+    assert_eq!(hist_json["items"][0]["id"], "m_agui_child");
+    assert_eq!(
+        *probe.child_histories.lock().unwrap(),
+        vec![(
+            "ws-test".to_owned(),
+            "sesn_parent_agui".to_owned(),
+            "sthr_agui_1".to_owned(),
+        )]
+    );
+
+    // 3. Flat child DELETE /v1/ag-ui/threads/sthr_agui_1/runs stops ONLY the child thread.
+    let stop_res = awaken_protocol_ag_ui::router::router_with_owner_scope(probe.clone())
+        .layer(axum::Extension(WorkspaceScope("ws-test".into())))
+        .layer(axum::Extension(ResolvedResourceId("sthr_agui_1".into())))
+        .layer(axum::Extension(ResolvedParentSessionId(
+            "sesn_parent_agui".into(),
+        )))
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri("/v1/ag-ui/threads/sthr_agui_1/runs")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stop_res.status(), StatusCode::ACCEPTED);
+    assert!(probe.primary_stops.lock().unwrap().is_empty());
+    assert_eq!(
+        *probe.child_stops.lock().unwrap(),
+        vec![(
+            "ws-test".to_owned(),
+            "sesn_parent_agui".to_owned(),
+            "sthr_agui_1".to_owned(),
+        )]
+    );
+}

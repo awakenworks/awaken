@@ -22,14 +22,19 @@ use crate::managed_agent::{agent_config_from_managed, managed_from_agent_config}
 use awaken_config_service::ConfigPlane;
 use awaken_config_service::RESERVED_ADMIN_SCOPE;
 use awaken_config_service::{PublishError, ValidationIssue};
+mod extensions;
+#[cfg(test)]
+mod extensions_tests;
 mod lifecycle;
+mod spec;
 mod versions;
 pub(crate) use lifecycle::agent_registry_routers;
 #[cfg(test)]
 pub(crate) use lifecycle::configuration_lifecycle_router;
 
 /// The config data-plane router: `/v1/config/agents/:id` (author) plus
-/// `/validate` and `/publish` (lifecycle).
+/// `/validate` and `/publish` (lifecycle), and the incremental Awaken-native
+/// extensions overlay (`/v1/awaken/agents/{id}/extensions`).
 pub fn config_router(plane: ConfigPlane) -> Router {
     Router::new()
         .route("/v1/config/agents", get(list_configs))
@@ -48,6 +53,14 @@ pub fn config_router(plane: ConfigPlane) -> Router {
             get(versions::list_versions),
         )
         .route("/v1/config/agents/{id}", get(get_config).put(put_config))
+        .route(
+            "/v1/awaken/agents/{id}/extensions",
+            get(extensions::get_extensions).patch(extensions::patch_extensions),
+        )
+        .route(
+            "/v1/awaken/agents/{id}/spec",
+            get(spec::get_agent_spec).put(spec::put_agent_spec),
+        )
         .route(
             "/v1/config/agent-previews/{preview_id}",
             post(create_preview).delete(delete_preview),
@@ -396,9 +409,12 @@ pub(crate) async fn get_config(
                     );
                 }
             };
-            body.as_object_mut()
-                .expect("managed config is an object")
-                .insert("generation".to_string(), json!(versioned.revision));
+            let object = body.as_object_mut().expect("managed config is an object");
+            object.insert("generation".to_string(), json!(versioned.revision));
+            object.insert(
+                "managed_wire_compatibility".to_string(),
+                managed_wire_compatibility(&versioned.config),
+            );
             (StatusCode::OK, Json(body))
         }
         Ok(None) => (
@@ -410,6 +426,32 @@ pub(crate) async fn get_config(
             Json(json!({ "error": error })),
         ),
     }
+}
+
+/// Report whether this Agent can be projected losslessly onto the standard
+/// `/v1/agents/{id}` Managed Agents wire, or whether callers should use
+/// `/v1/awaken/agents/{id}/spec`.
+fn managed_wire_compatibility(config: &awaken_agent_config::AgentConfig) -> Value {
+    let mut reasons: Vec<&'static str> = Vec::new();
+    if awaken_config_service::render_managed_model_id(&config.model_binding).is_err() {
+        reasons.push("model_selection_requires_spec");
+    }
+    if config.mcp_servers.iter().any(|server| {
+        matches!(
+            server.transport,
+            awaken_runtime_contract::agent_bindings::AgentMcpTransportBinding::SandboxStdio(_)
+        )
+    }) {
+        reasons.push("sandbox_stdio_mcp_requires_spec");
+    }
+    if !config.tool_ids.is_empty() {
+        reasons.push("server_tool_ids_omitted_on_managed_wire");
+    }
+    json!({
+        "compatible": reasons.is_empty(),
+        "reasons": reasons,
+        "spec_endpoint": format!("/v1/awaken/agents/{}/spec", config.id),
+    })
 }
 
 fn take_agent_permission_preset(

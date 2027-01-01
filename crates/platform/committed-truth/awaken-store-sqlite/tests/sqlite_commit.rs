@@ -153,12 +153,9 @@ async fn resume_ticket_awaits_then_clears() {
 
 #[tokio::test]
 async fn projection_rehydrates_from_a_file_after_reopen() {
-    let path = std::env::temp_dir().join(format!(
-        "awaken_store_sqlite_rehydrate_{}.db",
-        std::process::id()
-    ));
+    let temp = tempfile::tempdir().expect("rehydrate temp dir");
+    let path = temp.path().join("rehydrate.db");
     let path = path.to_str().unwrap().to_string();
-    let _ = std::fs::remove_file(&path);
 
     {
         let store = SqliteCommitCoordinator::open(&path).await.expect("open a");
@@ -200,8 +197,6 @@ async fn projection_rehydrates_from_a_file_after_reopen() {
     assert_eq!(snapshot.messages.len(), 1);
     assert_eq!(snapshot.runs.len(), 1);
     assert_eq!(snapshot.resume_tickets.len(), 1);
-
-    let _ = std::fs::remove_file(&path);
 }
 
 #[tokio::test]
@@ -432,11 +427,8 @@ async fn operation_receipt_survives_reopen() {
     // R3 C3 + !C4 => rejection with both complete prefixes unchanged. R2/R3
     // use the original shared warm/cold binding matrix, including stale/maximal
     // expected versions; historical declared hashes never prove body content.
-    let path = std::env::temp_dir().join(format!(
-        "awaken_store_sqlite_receipt_{}.db",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_file(&path);
+    let temp = tempfile::tempdir().expect("receipt temp dir");
+    let path = temp.path().join("receipt.db");
     let commit = ThreadCommit {
         thread_id: ThreadId("receipt-thread".into()),
         run: RunDisposition::running(RunId("receipt-run".into())),
@@ -589,5 +581,4 @@ async fn operation_receipt_survives_reopen() {
         "L3/L4 the exact historical receipt row remains unchanged"
     );
     raw.close().await;
-    let _ = std::fs::remove_file(path);
 }

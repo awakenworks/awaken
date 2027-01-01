@@ -31,6 +31,7 @@ impl CapabilityReader for FakeCaps {
     async fn capabilities(&self) -> PlatformCapabilities {
         PlatformCapabilities {
             agents: vec!["assistant".into()],
+            published_agents: vec!["assistant".into()],
             models: vec!["m-1".into(), "m-2".into()],
             providers: vec!["openai".into()],
             tools: vec!["read".into(), "glob".into()],
@@ -43,6 +44,25 @@ impl CapabilityReader for FakeCaps {
             mcp_servers: vec![],
             memory_stores: vec![],
         }
+    }
+}
+
+struct FakeSchedulePreviewer;
+impl DeploymentSchedulePreviewer for FakeSchedulePreviewer {
+    fn preview_runs(
+        &self,
+        expression: &str,
+        timezone: &str,
+        _count: usize,
+    ) -> Result<Vec<DeploymentRunPreview>, String> {
+        if expression.split_whitespace().count() != 5 {
+            return Err("invalid cron schedule".into());
+        }
+        Ok(vec![DeploymentRunPreview {
+            utc_ms: 1_700_000_000_000,
+            utc: "2026-12-18T09:00:00Z".into(),
+            local: format!("2026-12-18T09:00:00 ({timezone})"),
+        }])
     }
 }
 
@@ -330,6 +350,7 @@ impl Harness {
             Arc::new(FakeEnvAuthor::default()),
             audit.clone(),
             Arc::new(FakeSkillPreparer),
+            Arc::new(FakeSchedulePreviewer),
         );
         Self {
             tools,
@@ -361,7 +382,8 @@ fn descriptors_are_the_admin_tools_and_carry_no_publish_tool() {
             VALIDATE_TOOL,
             EXPLAIN_TOOL,
             CREATE_ENV_TOOL,
-            DRAFT_SKILL_TOOL
+            DRAFT_SKILL_TOOL,
+            PREVIEW_DEPLOYMENT_TOOL
         ]
     );
     // There is deliberately no publish tool (D4): publication is a console action.
@@ -2040,7 +2062,8 @@ fn seed_config_is_an_ordinary_auto_bound_config_naming_the_admin_tools() {
             VALIDATE_TOOL,
             EXPLAIN_TOOL,
             CREATE_ENV_TOOL,
-            DRAFT_SKILL_TOOL
+            DRAFT_SKILL_TOOL,
+            PREVIEW_DEPLOYMENT_TOOL
         ]
     );
     assert!(cfg.instructions.contains("management assistant"));
@@ -2262,6 +2285,7 @@ fn tools_over_store(store: Arc<dyn DraftStore>) -> (Vec<Arc<dyn RawTool>>, Arc<C
         Arc::new(FakeEnvAuthor::default()),
         audit.clone(),
         Arc::new(FakeSkillPreparer),
+        Arc::new(FakeSchedulePreviewer),
     );
     (tools, audit)
 }

@@ -27,6 +27,7 @@ pub awaken_ext_compact::config::CompactConfig::agent_instructions: core::option:
 pub awaken_ext_compact::config::CompactConfig::instructions: core::option::Option<alloc::string::String>
 pub awaken_ext_compact::config::CompactConfig::keep_last: usize
 pub awaken_ext_compact::config::CompactConfig::max_tokens: core::option::Option<u32>
+pub awaken_ext_compact::config::CompactConfig::micro_compact: core::option::Option<awaken_ext_compact::micro_compact::MicroCompactConfig>
 pub awaken_ext_compact::config::CompactConfig::prefetch_ratio: f64
 impl core::default::Default for awaken_ext_compact::config::CompactConfig
 pub fn awaken_ext_compact::config::CompactConfig::default() -> Self
@@ -37,6 +38,24 @@ pub mod awaken_ext_compact::fold
 pub fn awaken_ext_compact::fold::fold_point(usize, usize, bool) -> core::option::Option<usize>
 pub fn awaken_ext_compact::fold::prefetch_fold_point(usize, u64, u32, f64, usize) -> core::option::Option<usize>
 pub fn awaken_ext_compact::fold::token_fold_point(u64, u32, usize, usize) -> core::option::Option<usize>
+pub mod awaken_ext_compact::micro_compact
+pub struct awaken_ext_compact::micro_compact::MicroCompactConfig
+pub awaken_ext_compact::micro_compact::MicroCompactConfig::enabled: bool
+pub awaken_ext_compact::micro_compact::MicroCompactConfig::exempt_tools: alloc::vec::Vec<alloc::string::String>
+pub awaken_ext_compact::micro_compact::MicroCompactConfig::keep_recent_tool_results: usize
+pub awaken_ext_compact::micro_compact::MicroCompactConfig::min_result_chars: usize
+pub awaken_ext_compact::micro_compact::MicroCompactConfig::preserve_errors: bool
+pub awaken_ext_compact::micro_compact::MicroCompactConfig::preview_chars: usize
+pub awaken_ext_compact::micro_compact::MicroCompactConfig::trigger_ratio: f64
+impl core::default::Default for awaken_ext_compact::micro_compact::MicroCompactConfig
+pub fn awaken_ext_compact::micro_compact::MicroCompactConfig::default() -> Self
+impl<'de> serde_core::de::Deserialize<'de> for awaken_ext_compact::micro_compact::MicroCompactConfig
+pub fn awaken_ext_compact::micro_compact::MicroCompactConfig::deserialize<D>(D) -> core::result::Result<Self, <D as serde_core::de::Deserializer>::Error> where D: serde_core::de::Deserializer<'de>
+pub struct awaken_ext_compact::micro_compact::MicroCompactPlan
+pub awaken_ext_compact::micro_compact::MicroCompactPlan::chars_reclaimed: usize
+pub awaken_ext_compact::micro_compact::MicroCompactPlan::estimated_tokens_after: u64
+pub awaken_ext_compact::micro_compact::MicroCompactPlan::replacements: alloc::collections::btree::map::BTreeMap<alloc::string::String, alloc::string::String>
+pub fn awaken_ext_compact::micro_compact::plan_micro_compact(&[awaken_agent_contract::agent::message::Message], u64, core::option::Option<u32>, &awaken_ext_compact::micro_compact::MicroCompactConfig) -> awaken_ext_compact::micro_compact::MicroCompactPlan
 pub mod awaken_ext_compact::plugin
 pub struct awaken_ext_compact::plugin::CompactAuxiliaryAgents
 impl awaken_runtime_contract::auxiliary_agents::AuxiliaryAgentDeclaration for awaken_ext_compact::plugin::CompactAuxiliaryAgents
@@ -67,6 +86,7 @@ pub awaken_ext_compact::CompactConfig::agent_instructions: core::option::Option<
 pub awaken_ext_compact::CompactConfig::instructions: core::option::Option<alloc::string::String>
 pub awaken_ext_compact::CompactConfig::keep_last: usize
 pub awaken_ext_compact::CompactConfig::max_tokens: core::option::Option<u32>
+pub awaken_ext_compact::CompactConfig::micro_compact: core::option::Option<awaken_ext_compact::micro_compact::MicroCompactConfig>
 pub awaken_ext_compact::CompactConfig::prefetch_ratio: f64
 impl core::default::Default for awaken_ext_compact::config::CompactConfig
 pub fn awaken_ext_compact::config::CompactConfig::default() -> Self
@@ -86,6 +106,22 @@ pub awaken_ext_compact::CompactRequest::covered_messages: usize
 pub awaken_ext_compact::CompactRequest::key: alloc::string::String
 pub awaken_ext_compact::CompactRequest::scope: alloc::string::String
 pub awaken_ext_compact::CompactRequest::seed: alloc::vec::Vec<awaken_agent_contract::agent::message::Message>
+pub struct awaken_ext_compact::MicroCompactConfig
+pub awaken_ext_compact::MicroCompactConfig::enabled: bool
+pub awaken_ext_compact::MicroCompactConfig::exempt_tools: alloc::vec::Vec<alloc::string::String>
+pub awaken_ext_compact::MicroCompactConfig::keep_recent_tool_results: usize
+pub awaken_ext_compact::MicroCompactConfig::min_result_chars: usize
+pub awaken_ext_compact::MicroCompactConfig::preserve_errors: bool
+pub awaken_ext_compact::MicroCompactConfig::preview_chars: usize
+pub awaken_ext_compact::MicroCompactConfig::trigger_ratio: f64
+impl core::default::Default for awaken_ext_compact::micro_compact::MicroCompactConfig
+pub fn awaken_ext_compact::micro_compact::MicroCompactConfig::default() -> Self
+impl<'de> serde_core::de::Deserialize<'de> for awaken_ext_compact::micro_compact::MicroCompactConfig
+pub fn awaken_ext_compact::micro_compact::MicroCompactConfig::deserialize<D>(D) -> core::result::Result<Self, <D as serde_core::de::Deserializer>::Error> where D: serde_core::de::Deserializer<'de>
+pub struct awaken_ext_compact::MicroCompactPlan
+pub awaken_ext_compact::MicroCompactPlan::chars_reclaimed: usize
+pub awaken_ext_compact::MicroCompactPlan::estimated_tokens_after: u64
+pub awaken_ext_compact::MicroCompactPlan::replacements: alloc::collections::btree::map::BTreeMap<alloc::string::String, alloc::string::String>
 pub const awaken_ext_compact::COMPACT_AGENT_ID: &str
 pub const awaken_ext_compact::COMPACT_PLUGIN_ID: &str
 pub const awaken_ext_compact::DEFAULT_COMPACT_INSTRUCTIONS: &str
@@ -97,3 +133,4 @@ pub fn awaken_ext_compact::CompactBackend::summarize<'life0, 'async_trait>(&'lif
 pub fn awaken_ext_compact::compact_config_schema() -> serde_json::value::Value
 pub fn awaken_ext_compact::default_compact_agent(&str, &str) -> core::result::Result<awaken_runtime_contract::snapshot::ExecutableAgentSnapshot, awaken_runtime_contract::resolved::model_binding::InvalidModelBinding>
 pub fn awaken_ext_compact::fold_point(usize, usize, bool) -> core::option::Option<usize>
+pub fn awaken_ext_compact::plan_micro_compact(&[awaken_agent_contract::agent::message::Message], u64, core::option::Option<u32>, &awaken_ext_compact::micro_compact::MicroCompactConfig) -> awaken_ext_compact::micro_compact::MicroCompactPlan

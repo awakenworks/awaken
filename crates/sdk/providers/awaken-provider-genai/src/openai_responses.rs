@@ -130,6 +130,26 @@ struct ResponsesRequest {
     store: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     tools: Vec<ResponseTool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    text: Option<ResponsesTextOptions>,
+}
+
+#[derive(Debug, Serialize)]
+struct ResponsesTextOptions {
+    format: ResponsesTextFormat,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum ResponsesTextFormat {
+    JsonObject,
+    JsonSchema {
+        name: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+        schema: Value,
+        strict: bool,
+    },
 }
 
 #[derive(Debug, Serialize)]
@@ -204,6 +224,14 @@ enum ResponseTool {
     NativeWebSearch {
         #[serde(rename = "type")]
         kind: NativeWebSearchType,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        filters: Option<OpenAiWebSearchFilters>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        search_context_size: Option<awaken_runtime_contract::resolved::OpenRouterSearchContextSize>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        external_web_access: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        user_location: Option<OpenAiUserLocationWire>,
     },
     OpenRouterToolSearch {
         #[serde(rename = "type")]
@@ -239,6 +267,25 @@ enum ResponseToolType {
 #[serde(rename_all = "snake_case")]
 enum NativeWebSearchType {
     WebSearch,
+}
+
+#[derive(Debug, Serialize)]
+struct OpenAiWebSearchFilters {
+    allowed_domains: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct OpenAiUserLocationWire {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    country: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    city: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    region: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    timezone: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -350,6 +397,33 @@ fn request_body_for_provider(
                     | ProviderServerTool::DeepSeekResponsesWebSearch => {
                         ResponseTool::NativeWebSearch {
                             kind: NativeWebSearchType::WebSearch,
+                            filters: None,
+                            search_context_size: None,
+                            external_web_access: None,
+                            user_location: None,
+                        }
+                    }
+                    ProviderServerTool::OpenAiWebSearchConfigured { parameters } => {
+                        ResponseTool::NativeWebSearch {
+                            kind: NativeWebSearchType::WebSearch,
+                            filters: (!parameters.allowed_domains.is_empty()).then(|| {
+                                OpenAiWebSearchFilters {
+                                    allowed_domains: parameters.allowed_domains.clone(),
+                                }
+                            }),
+                            search_context_size: parameters.search_context_size,
+                            external_web_access: parameters.external_web_access,
+                            user_location: parameters
+                                .user_location
+                                .as_ref()
+                                .filter(|loc| !loc.is_empty())
+                                .map(|loc| OpenAiUserLocationWire {
+                                    kind: "approximate",
+                                    country: loc.country.clone(),
+                                    city: loc.city.clone(),
+                                    region: loc.region.clone(),
+                                    timezone: loc.timezone.clone(),
+                                }),
                         }
                     }
                     ProviderServerTool::AnthropicWebSearch
@@ -392,11 +466,43 @@ fn request_body_for_provider(
             })
         })
         .collect::<Result<Vec<_>, Error>>()?;
+    let controls = awaken_runtime_contract::llm::current_inference_call_controls();
+    let text = match controls.response_format {
+        None | Some(awaken_runtime_contract::agent_bindings::ResponseFormat::Text) => None,
+        Some(ref format) => {
+            format.validate().map_err(Error::InvalidRequest)?;
+            match format {
+                awaken_runtime_contract::agent_bindings::ResponseFormat::Text => None,
+                awaken_runtime_contract::agent_bindings::ResponseFormat::JsonObject => {
+                    Some(ResponsesTextOptions {
+                        format: ResponsesTextFormat::JsonObject,
+                    })
+                }
+                awaken_runtime_contract::agent_bindings::ResponseFormat::JsonSchema {
+                    name,
+                    description,
+                    schema,
+                    strict,
+                } => Some(ResponsesTextOptions {
+                    format: ResponsesTextFormat::JsonSchema {
+                        name: name.clone(),
+                        description: description
+                            .as_ref()
+                            .filter(|d| !d.trim().is_empty())
+                            .cloned(),
+                        schema: schema.clone(),
+                        strict: *strict,
+                    },
+                }),
+            }
+        }
+    };
     Ok(ResponsesRequest {
         model: request.model_binding.identity().1.to_owned(),
         input: items,
         store: false,
         tools,
+        text,
     })
 }
 
@@ -895,6 +1001,59 @@ mod tests {
     }
 
     #[test]
+    fn openai_configured_web_search_lowers_domains_location_and_overrides_on_openai_only() {
+        use awaken_runtime_contract::resolved::{
+            OpenAiWebSearchParameters, OpenRouterSearchContextSize, ProviderWebSearchUserLocation,
+        };
+        let mut request = request(Vec::new());
+        request.tools.push(
+            ToolDescriptor::pinned(
+                "builtin",
+                "web_search",
+                "Search the web",
+                json!({"type":"object"}),
+            )
+            .with_provider_server_tool(ProviderServerTool::openai_web_search_with(
+                OpenAiWebSearchParameters {
+                    allowed_domains: vec!["docs.rs".into(), "rust-lang.org".into()],
+                    search_context_size: Some(OpenRouterSearchContextSize::High),
+                    external_web_access: Some(true),
+                    user_location: Some(ProviderWebSearchUserLocation {
+                        country: Some("US".into()),
+                        city: Some("Seattle".into()),
+                        region: Some("WA".into()),
+                        timezone: Some("America/Los_Angeles".into()),
+                    }),
+                },
+            )),
+        );
+        let body = serde_json::to_value(
+            request_body_for_provider(&request, "openai").expect("exact openai route"),
+        )
+        .expect("serialize request");
+        assert_eq!(
+            body["tools"][0],
+            json!({
+                "type": "web_search",
+                "filters": { "allowed_domains": ["docs.rs", "rust-lang.org"] },
+                "search_context_size": "high",
+                "external_web_access": true,
+                "user_location": {
+                    "type": "approximate",
+                    "country": "US",
+                    "city": "Seattle",
+                    "region": "WA",
+                    "timezone": "America/Los_Angeles"
+                }
+            })
+        );
+        assert!(
+            request_body_for_provider(&request, "deepseek").is_err(),
+            "DeepSeek must not accept OpenAI-configured web search"
+        );
+    }
+
+    #[test]
     fn responses_preserve_hosted_search_citations_as_neutral_results() {
         let response = response_from_value(json!({
             "status": "completed",
@@ -1223,5 +1382,55 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.code(), "unauthorized");
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn responses_request_projects_structured_output_and_rejects_invalid_schema() {
+        use awaken_runtime_contract::agent_bindings::ResponseFormat;
+        use awaken_runtime_contract::llm::{InferenceCallControls, scope_inference_call_controls};
+
+        let req = request(vec![ChatMessage {
+            role: Role::User,
+            content: vec![ContentBlock::text("grade this")],
+        }]);
+
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": { "score": { "type": "integer" } },
+            "required": ["score"],
+            "additionalProperties": false
+        });
+        let body = scope_inference_call_controls(
+            InferenceCallControls::default()
+                .with_response_format(ResponseFormat::json_schema("grade_output", schema.clone())),
+            async { request_body_for_provider(&req, "openai") },
+        )
+        .await
+        .expect("valid json_schema serializes");
+        let json = serde_json::to_value(&body).unwrap();
+        assert_eq!(json["text"]["format"]["type"], "json_schema");
+        assert_eq!(json["text"]["format"]["name"], "grade_output");
+        assert_eq!(json["text"]["format"]["strict"], true);
+        assert_eq!(json["text"]["format"]["schema"], schema);
+
+        let obj_body = scope_inference_call_controls(
+            InferenceCallControls::default().with_response_format(ResponseFormat::JsonObject),
+            async { request_body_for_provider(&req, "openai") },
+        )
+        .await
+        .expect("json_object serializes");
+        let obj_json = serde_json::to_value(&obj_body).unwrap();
+        assert_eq!(obj_json["text"]["format"]["type"], "json_object");
+
+        let err = scope_inference_call_controls(
+            InferenceCallControls::default().with_response_format(ResponseFormat::json_schema(
+                "",
+                serde_json::json!({"type": "object"}),
+            )),
+            async { request_body_for_provider(&req, "openai") },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code(), "invalid_request");
     }
 }

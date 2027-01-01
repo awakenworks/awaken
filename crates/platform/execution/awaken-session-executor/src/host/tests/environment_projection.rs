@@ -43,12 +43,10 @@ async fn applying_changed_inputs_rebuilds_the_resource_projection_and_cached_san
     let roots = ManagedSessionRootFixture::new().await;
     let mut raw_host =
         roots.configure(crate::SessionExecutorBuilder::ephemeral(Arc::new(OkModel), "stub").await);
+    let namespace_temp = tempfile::tempdir().expect("hot-attach namespace temp dir");
     raw_host.env.session_provider =
         awaken_session_environment::SandboxEnvironmentProvider::namespace_with_agent_stderr(
-            std::env::temp_dir().join(format!(
-                "awaken-hot-attach-namespace-{}",
-                std::process::id()
-            )),
+            namespace_temp.path().to_path_buf(),
             false,
             Arc::new(awaken_session_environment::test_support::UnusedHandExecutorFactory),
             "/bin/sh",

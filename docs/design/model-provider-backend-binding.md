@@ -481,8 +481,11 @@ candidate and never renegotiates Provider, credential, dialect, or executor.
    }
    ```
 
-   A backend-owned CLI login uses `executor=acp:codex` for its default model or
-   `gpt-5;executor=acp:codex` for an exact model. A remote Agent uses
+   A backend-owned CLI login uses `executor=acp:codex` (or `executor=acp:agy`)
+   for its default model, or `gpt-5;executor=acp:codex` /
+   `<model-id>;executor=acp:agy;source=backend` for an exact model advertised by
+   the CLI's negotiated `config_options` (such as `agy`'s `model` option for
+   Neon/Carbon). A remote Agent uses
    `executor=a2a:https://agent.example/a2a`; it is absent from `/v1/models`
    because it is an Agent, not a model. Backend-owned ACP routes are runtime capabilities, so
    clients discover their availability through `/v1/config/capabilities`;

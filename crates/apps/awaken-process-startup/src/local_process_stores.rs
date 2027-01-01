@@ -49,6 +49,7 @@ pub(super) async fn in_memory_process_stores() -> ProcessStores {
             profiles: admin.clone(),
             mcp_config: admin.clone(),
             telemetry_config: admin.clone(),
+            permission_config: admin.clone(),
             resources: admin.clone(),
             webhooks: admin,
             config: config.clone(),

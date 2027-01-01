@@ -8,10 +8,15 @@ use std::sync::Arc;
 use awaken_agent_contract::thread::commit::coordinator::Error as CommitError;
 use awaken_agent_contract::thread::commit::operation::CommitReceipt;
 use awaken_dispatch_contract::{
-    COMMIT_OUTCOME_UNKNOWN, ClaimedCommitCommand, ClaimedCommitRequest, ClaimedRunCommit,
+    COMMIT_OUTCOME_UNKNOWN, ClaimedCommitAttemptOutcome, ClaimedCommitCommand,
+    ClaimedCommitLatchDecision, ClaimedCommitRequest, ClaimedCommitUncertaintyLatch,
+    ClaimedRunCommit,
 };
 use awaken_worker_contract::WorkerIdentity;
-use awaken_worker_transport_security::{WORKER_ID_HEADER, WorkerRequestAuthorizer, WorkerUpstream};
+use awaken_worker_transport_security::{
+    InProcessWorkerTransport, WorkerRequestAuthorizer, WorkerTransportError, WorkerUpstream,
+    send_worker_post_json,
+};
 
 const TRANSPORT_ATTEMPTS: usize = 3;
 const RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(25);
@@ -43,6 +48,7 @@ pub struct RemoteClaimedRunCommit {
     client: reqwest::Client,
     identity: WorkerIdentity,
     request_authorizer: Option<Arc<dyn WorkerRequestAuthorizer>>,
+    in_process: Option<Arc<dyn InProcessWorkerTransport>>,
 }
 
 impl RemoteClaimedRunCommit {
@@ -57,6 +63,7 @@ impl RemoteClaimedRunCommit {
             .expect("the default claimed-commit HTTP client should build"),
             identity,
             request_authorizer: None,
+            in_process: None,
         }
     }
 
@@ -72,17 +79,13 @@ impl RemoteClaimedRunCommit {
         self
     }
 
-    fn authorize(
-        &self,
-        path: &str,
-        request: reqwest::RequestBuilder,
-    ) -> Result<reqwest::RequestBuilder, CommitError> {
-        match &self.request_authorizer {
-            Some(authorizer) => authorizer
-                .authorize("POST", path, &self.identity.worker_id, request)
-                .map_err(CommitError::Rejected),
-            None => Ok(request.header(WORKER_ID_HEADER, &self.identity.worker_id)),
-        }
+    #[must_use]
+    pub fn with_in_process_transport(
+        mut self,
+        transport: Arc<dyn InProcessWorkerTransport>,
+    ) -> Self {
+        self.in_process = Some(transport);
+        self
     }
 }
 
@@ -94,37 +97,62 @@ impl ClaimedRunCommit for RemoteClaimedRunCommit {
     ) -> Result<CommitReceipt, CommitError> {
         let path = "/v1/worker/commit-claimed";
         let request_body = ClaimedCommitRequest::new(command, self.identity.clone());
+        let mut latch = ClaimedCommitUncertaintyLatch::new();
         let mut last_transport_error = None;
         for attempt in 1..=TRANSPORT_ATTEMPTS {
-            let request = self.client.post(format!("{}{path}", self.base_url));
-            let request = match self.authorize(path, request) {
-                Ok(request) => request,
-                Err(error) if last_transport_error.is_none() => return Err(error),
-                Err(_) => break,
-            };
-            let response = match request.json(&request_body).send().await {
+            let response = match send_worker_post_json(
+                &self.client,
+                &self.base_url,
+                self.request_authorizer.as_deref(),
+                self.in_process.as_deref(),
+                path,
+                &self.identity.worker_id,
+                None,
+                &request_body,
+            )
+            .await
+            {
                 Ok(response) => response,
-                Err(error) => {
-                    last_transport_error = Some(format!("claimed commit transport: {error}"));
-                    if attempt < TRANSPORT_ATTEMPTS {
-                        tokio::time::sleep(RETRY_DELAY).await;
-                        continue;
+                Err(
+                    WorkerTransportError::Authorize(error) | WorkerTransportError::Encode(error),
+                ) => {
+                    match latch.record_attempt(
+                        ClaimedCommitAttemptOutcome::DefinitiveRejection,
+                        attempt,
+                        TRANSPORT_ATTEMPTS,
+                    ) {
+                        ClaimedCommitLatchDecision::DefinitiveRejection => {
+                            return Err(CommitError::Rejected(error));
+                        }
+                        ClaimedCommitLatchDecision::OutcomeUnknown => break,
+                        ClaimedCommitLatchDecision::Committed
+                        | ClaimedCommitLatchDecision::RetryAfterBackoff => unreachable!(),
                     }
-                    break;
+                }
+                Err(WorkerTransportError::Transport(error)) => {
+                    last_transport_error = Some(format!("claimed commit transport: {error}"));
+                    match latch.record_attempt(
+                        ClaimedCommitAttemptOutcome::Ambiguous,
+                        attempt,
+                        TRANSPORT_ATTEMPTS,
+                    ) {
+                        ClaimedCommitLatchDecision::RetryAfterBackoff => {
+                            tokio::time::sleep(RETRY_DELAY).await;
+                            continue;
+                        }
+                        ClaimedCommitLatchDecision::OutcomeUnknown => break,
+                        ClaimedCommitLatchDecision::Committed
+                        | ClaimedCommitLatchDecision::DefinitiveRejection => unreachable!(),
+                    }
                 }
             };
-            let status = response.status();
+            let status = response.status;
             if !status.is_success() {
-                let body = response.text().await;
-                let code = body
-                    .as_ref()
+                let body = response.text_lossy();
+                let code = serde_json::from_str::<serde_json::Value>(&body)
                     .ok()
-                    .and_then(|body| serde_json::from_str::<serde_json::Value>(body).ok())
                     .and_then(|value| value.get("code")?.as_str().map(str::to_owned));
-                let detail = match body {
-                    Ok(body) => server_error_detail(&body),
-                    Err(error) => format!("response body could not be read: {error}"),
-                };
+                let detail = server_error_detail(&body);
                 let message = format!("claimed commit server returned {status}: {detail}");
                 // Older Coordinators send only the diagnostic. Keep their bounded
                 // retry behavior while using the explicit result on new peers.
@@ -133,30 +161,50 @@ impl ClaimedRunCommit for RemoteClaimedRunCommit {
                         code.as_deref(),
                         None | Some(COMMIT_OUTCOME_UNKNOWN | "unavailable")
                     );
-                if !retry {
-                    // A refusal of this attempt does not settle an earlier attempt whose reply was lost.
-                    if last_transport_error.is_some() {
-                        break;
+                let outcome = if retry {
+                    last_transport_error = Some(message.clone());
+                    ClaimedCommitAttemptOutcome::Ambiguous
+                } else {
+                    ClaimedCommitAttemptOutcome::DefinitiveRejection
+                };
+                match latch.record_attempt(outcome, attempt, TRANSPORT_ATTEMPTS) {
+                    ClaimedCommitLatchDecision::DefinitiveRejection => {
+                        return Err(awaken_dispatch_contract::claimed_commit_sdk_error(
+                            code.as_deref().unwrap_or_default(),
+                            message,
+                        ));
                     }
-                    return Err(awaken_dispatch_contract::claimed_commit_sdk_error(
-                        code.as_deref().unwrap_or_default(),
-                        message,
-                    ));
+                    ClaimedCommitLatchDecision::RetryAfterBackoff => {
+                        tokio::time::sleep(RETRY_DELAY).await;
+                        continue;
+                    }
+                    ClaimedCommitLatchDecision::OutcomeUnknown => break,
+                    ClaimedCommitLatchDecision::Committed => unreachable!(),
                 }
-                last_transport_error = Some(message);
-                if attempt < TRANSPORT_ATTEMPTS {
-                    tokio::time::sleep(RETRY_DELAY).await;
-                    continue;
-                }
-                break;
             }
-            match response.json().await {
-                Ok(receipt) => return Ok(receipt),
+            match response.json() {
+                Ok(receipt) => {
+                    let _ = latch.record_attempt(
+                        ClaimedCommitAttemptOutcome::Committed,
+                        attempt,
+                        TRANSPORT_ATTEMPTS,
+                    );
+                    return Ok(receipt);
+                }
                 Err(error) => {
                     last_transport_error =
                         Some(format!("commit receipt transport/decode: {error}"));
-                    if attempt < TRANSPORT_ATTEMPTS {
-                        tokio::time::sleep(RETRY_DELAY).await;
+                    match latch.record_attempt(
+                        ClaimedCommitAttemptOutcome::Ambiguous,
+                        attempt,
+                        TRANSPORT_ATTEMPTS,
+                    ) {
+                        ClaimedCommitLatchDecision::RetryAfterBackoff => {
+                            tokio::time::sleep(RETRY_DELAY).await;
+                        }
+                        ClaimedCommitLatchDecision::OutcomeUnknown => break,
+                        ClaimedCommitLatchDecision::Committed
+                        | ClaimedCommitLatchDecision::DefinitiveRejection => unreachable!(),
                     }
                 }
             }
@@ -175,9 +223,11 @@ pub fn remote_claimed_commit(
     let identity = upstream.worker_identity().cloned().ok_or_else(|| {
         "remote Worker commit transport requires a registered identity".to_string()
     })?;
-    Ok(Arc::new(
-        RemoteClaimedRunCommit::new(upstream.base_url(), identity)
-            .with_client(upstream.client().clone())
-            .with_request_authorizer(upstream.request_authorizer()),
-    ))
+    let mut client = RemoteClaimedRunCommit::new(upstream.base_url(), identity)
+        .with_client(upstream.client().clone())
+        .with_request_authorizer(upstream.request_authorizer());
+    if let Some(in_process) = upstream.in_process_transport() {
+        client = client.with_in_process_transport(in_process);
+    }
+    Ok(Arc::new(client))
 }

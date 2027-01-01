@@ -3,7 +3,7 @@
 // @formal reason: product boundary.
 import { text as uiText, useTranslationUpdates } from "../../i18n";
 import { Info, TriangleAlert } from "@awaken/ui/icons";
-import { InlineNotice, CheckPicker, Button, Card, revealAndFocus, SegmentedControl as Segmented } from "@awaken/ui";
+import { Button, Card, CheckPicker, InlineNotice, revealAndFocus, SegmentedControl as Segmented } from "@awaken/ui/core";
 
 import type {
   AgentConfig,
@@ -42,12 +42,15 @@ import AgentBehaviorSettings, { PRODUCTIZED_PLUGINS } from "./AgentBehaviorSetti
 import AgentRawEditor from "./AgentRawEditor";
 import AgentCompactionEditor from "./AgentCompactionEditor";
 import AgentSettingSearch from "./AgentSettingSearch";
+import AutoPermissionPostureNotice from "../permissions/AutoPermissionPostureNotice";
 import { starterAgentId } from "../../lib/agent-starters";
 import { pluginConfigurationPatch, pluginEnablementPatch } from "../../lib/agent-plugin-config";
 import ResourcesTab from "./ResourcesTab";
 import type { AttachAgentResourceFile } from "./useAgentResourceDraft";
 import ToolOverridesEditor from "./ToolOverridesEditor";
 import { webSearchProviderOptions } from "./WebSearchBehaviorEditor";
+import { useConfigCapabilities } from "../../lib/useConfigCapabilities";
+import AgentInlineAssist, { agentCoOptimizeAssistProps } from "./AgentInlineAssist";
 
 export default function AgentConfigurationEditor({
   location,
@@ -134,6 +137,7 @@ export default function AgentConfigurationEditor({
   review?: ReactNode;
 }) {
   useTranslationUpdates();
+  const configCapabilities = useConfigCapabilities();
   const root = useRef<HTMLDivElement>(null);
   const section = location.section;
   const utility = location.utility;
@@ -226,6 +230,10 @@ export default function AgentConfigurationEditor({
         <AgentSettingSearch config={config} plugins={plugins} onOpen={onOpenPath} restoreFocusTo={focusDestination} />
       </div>
           <Card>
+            <AgentInlineAssist
+              kind="agent_co_optimize"
+              {...agentCoOptimizeAssistProps({ config, isNew, selectedToolIds, onPatch, onManageModels })}
+            />
             <div className={changed("system") ? "agent-change-highlight" : undefined}>
               <TextAreaField
                 data-config-path="system"
@@ -468,26 +476,28 @@ export default function AgentConfigurationEditor({
                 </InlineNotice>
               );
             })}
-            {selectedToolIds.length > 0 && (
-              <div className="simple-tool-permissions" role="list" aria-label={uiText("Selected tool permissions")}>
+            {selectedToolIds.length > 0 && (() => {
+              const autoMode = configCapabilities.data?.permission?.auto_mode;
+              const autoUnavailable = autoMode === "unavailable";
+              const hasAutoTool = selectedToolIds.some((toolId) => effectiveAgentToolPermission(config.tools, toolId, agentToolset?.default_config.permission_policy).type === "auto");
+              return <>
+                <div className="simple-tool-permissions" role="list" aria-label={uiText("Selected tool permissions")}>
                 {selectedToolIds.map((toolId) => {
                   const permission = effectiveAgentToolPermission(config.tools, toolId, agentToolset?.default_config.permission_policy).type;
                   const providerExecuted = realizationFor(toolId) === "provider_server";
                   return <label className="simple-tool-permission-row" role="listitem" key={toolId}>
                     <span className="mono">{toolId}</span>
-                    <select
-                      className="ui-input"
-                      aria-label={uiText("{value0} permission", { values: { value0: toolId } })}
-                      value={permission}
-                      onChange={(event) => onPatch({ tools: withAgentToolPermission(config.tools, toolId, { type: event.target.value as "always_allow" | "always_ask" }) })}
-                    >
+                    <select className="ui-input" aria-label={uiText("{value0} permission", { values: { value0: toolId } })} value={permission} onChange={(event) => onPatch({ tools: withAgentToolPermission(config.tools, toolId, { type: event.target.value as "always_allow" | "always_ask" | "auto" }) })}>
                       <option value="always_ask" disabled={providerExecuted}>{uiText("Ask before use")}</option>
+                      <option value="auto" disabled={providerExecuted || autoUnavailable}>{autoMode === "model_backed" ? uiText("Auto (classifier)") : uiText("Auto")}</option>
                       <option value="always_allow">{uiText("Always allow")}</option>
                     </select>
                   </label>;
                 })}
-              </div>
-            )}
+                </div>
+                <AutoPermissionPostureNotice capability={configCapabilities.data?.permission} hasAutoTool={hasAutoTool} />
+              </>;
+            })()}
           </div>
           <div className="ui-field">
             <label>{uiText("Permission preset")}</label>

@@ -593,6 +593,46 @@ def render(plan: list[Batch]) -> str:
     return "".join(lines)
 
 
+def select_shard(lines: list[str], shard: int, total: int) -> list[str]:
+    """Deterministically partition rendered Kani batch lines across ``total`` shards.
+
+    Per-package alternating assignment splits multi-batch crates (such as
+    ``awaken-session-contract``) evenly across isolated runner workspaces so
+    no single crate forms a long serial tail inside one shard, while keeping
+    every shard balanced by batch count and preserving the original order of
+    selected lines (profiled batches first).
+    """
+
+    if total < 1 or shard < 1 or shard > total:
+        raise PlanError(f"invalid Kani shard {shard}/{total}: require 1 <= shard <= total")
+    non_empty = [line.strip() for line in lines if line.strip()]
+    if total == 1 or not non_empty:
+        return non_empty
+
+    by_package: dict[str, list[int]] = {}
+    for index, line in enumerate(non_empty):
+        package = line.split(None, 1)[0]
+        by_package.setdefault(package, []).append(index)
+
+    # Assign largest packages first so multi-batch crates split cleanly and
+    # single-batch crates fill the lighter shard.
+    ordered_packages = sorted(
+        by_package.items(),
+        key=lambda item: (-len(item[1]), item[1][0]),
+    )
+    shard_loads = [0] * total
+    assigned: list[int] = [0] * len(non_empty)
+    for _package, indices in ordered_packages:
+        start = min(range(total), key=lambda idx: (shard_loads[idx], idx))
+        for offset, line_index in enumerate(indices):
+            bucket = (start + offset) % total
+            assigned[line_index] = bucket
+            shard_loads[bucket] += 1
+
+    target = shard - 1
+    return [line for index, line in enumerate(non_empty) if assigned[index] == target]
+
+
 def self_test() -> None:
     """Decision table for tags, names and batching.
 
@@ -827,19 +867,63 @@ def self_test() -> None:
             assert "cannot list the changes since 'no-such-base'" in str(error), "A5"
         else:
             raise AssertionError("A5 an unknown base must be refused")
+
+    # S1/S2/S3: Kani shard selection forms a complete, disjoint, order-preserving
+    # partition and splits multi-batch packages evenly across shards.
+    sample_lines = [
+        *[f"big-crate --exact --harness h{i}" for i in range(10)],
+        *[f"med-crate --exact --harness m{i}" for i in range(3)],
+        "solo-a --exact --harness sa",
+        "solo-b --exact --harness sb",
+        "solo-c --exact --harness sc",
+    ]
+    for total in (1, 2, 3):
+        shards = [select_shard(sample_lines, shard, total) for shard in range(1, total + 1)]
+        flat = [line for group in shards for line in group]
+        assert len(flat) == len(sample_lines), ("S1 completeness", total, shards)
+        assert sorted(flat) == sorted(sample_lines), ("S1 disjointness", total, shards)
+        for group in shards:
+            positions = [sample_lines.index(line) for line in group]
+            assert positions == sorted(positions), ("S2 order preserved", total, group)
+        counts = [len(group) for group in shards]
+        assert max(counts) - min(counts) <= 1, ("S2 balanced total", total, counts)
+        big_counts = [sum(line.startswith("big-crate ") for line in group) for group in shards]
+        assert max(big_counts) - min(big_counts) <= 1, ("S2 multi-batch crate split", total, big_counts)
+    assert select_shard([], 1, 2) == [], "S3 empty input"
+    for bad_shard, bad_total in ((0, 2), (3, 2), (1, 0)):
+        try:
+            select_shard(sample_lines, bad_shard, bad_total)
+        except PlanError:
+            pass
+        else:
+            raise AssertionError(f"S3 invalid shard must fail: {bad_shard}/{bad_total}")
     print("formal_plan self-test: the decision table holds")
 
 
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("plan", nargs="?", choices=("kani",), help="the plan to print (one batch per line)")
+    parser.add_argument(
+        "plan",
+        nargs="?",
+        choices=("kani", "select-shard"),
+        help="print the Kani plan or select one deterministic shard from stdin",
+    )
     parser.add_argument("--tier", choices=("pr", "full"), help="pr leaves out tier=nightly harnesses")
     parser.add_argument("--affected", metavar="BASE", help="only the harnesses a change since BASE can alter")
     parser.add_argument("--digest", action="store_true", help="print the plan digest instead of the batches")
+    parser.add_argument("--shard", type=int, help="1-based shard index for select-shard")
+    parser.add_argument("--total", type=int, help="total shard count for select-shard")
     parser.add_argument("--self-test", action="store_true", help="run the decision table")
     arguments = parser.parse_args(argv)
     if arguments.self_test:
-        if arguments.plan or arguments.tier or arguments.digest or arguments.affected:
+        if (
+            arguments.plan
+            or arguments.tier
+            or arguments.digest
+            or arguments.affected
+            or arguments.shard is not None
+            or arguments.total is not None
+        ):
             parser.error("--self-test takes no plan arguments")
         # land.py's re-check of main exports the failing run's replay to the
         # whole formal group; the decision table measures its own fixture
@@ -849,8 +933,23 @@ def main(argv: list[str]) -> int:
         os.environ.pop(VARIABLE, None)
         self_test()
         return 0
+    if arguments.plan == "select-shard":
+        if arguments.shard is None or arguments.total is None:
+            parser.error("select-shard requires --shard N and --total M")
+        if arguments.tier or arguments.digest or arguments.affected:
+            parser.error("select-shard does not accept --tier, --affected, or --digest")
+        try:
+            selected = select_shard(sys.stdin.read().splitlines(), arguments.shard, arguments.total)
+            if selected:
+                sys.stdout.write("\n".join(selected) + "\n")
+        except (PlanError, ValueError) as error:
+            print(f"formal plan: {error}", file=sys.stderr)
+            return 1
+        return 0
     if arguments.plan != "kani" or arguments.tier is None:
-        parser.error("print a plan with `kani --tier pr|full [--affected BASE]`, or run --self-test")
+        parser.error("print a plan with `kani --tier pr|full [--affected BASE]`, `select-shard --shard N --total M`, or run --self-test")
+    if arguments.shard is not None or arguments.total is not None:
+        parser.error("--shard/--total are valid only with `select-shard`")
     try:
         affected = affected_packages(ROOT, arguments.affected) if arguments.affected else None
         plan = batches(ROOT, arguments.tier, affected)

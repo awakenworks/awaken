@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import subprocess
@@ -10,7 +11,10 @@ import sys
 import tempfile
 import time
 import unittest
+from collections import namedtuple
+from contextlib import redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 INFRA_DIR = Path(__file__).resolve().parent
 REPO_ROOT = INFRA_DIR.parent.parent
@@ -25,25 +29,81 @@ class RunnerInfraManifestTests(unittest.TestCase):
         errors = doctor.validate_manifest(manifest, base_dir=INFRA_DIR)
         self.assertEqual(errors, [], f"Manifest validation errors: {errors}")
 
-    def test_canonical_label_contract_matches_all_four_profiles(self) -> None:
+    def test_canonical_label_contract_matches_all_five_profiles(self) -> None:
         manifest = doctor.load_manifest(INFRA_DIR / "manifest.toml")
         profiles = manifest["profiles"]
         self.assertEqual(
             profiles["linux-native-heavy"]["labels"],
-            ["self-hosted", "linux", "x64", "awaken-full-gate", "awaken-heavy"],
+            [
+                "self-hosted",
+                "linux",
+                "x64",
+                "awaken-full-gate",
+                "awaken-heavy",
+                "cap-base",
+                "cap-podman",
+                "cap-cluster",
+                "cap-formal",
+            ],
         )
         self.assertEqual(
             profiles["linux-wsl2"]["labels"],
-            ["self-hosted", "linux", "x64", "awaken-full-gate", "awaken-wsl2"],
+            [
+                "self-hosted",
+                "linux",
+                "x64",
+                "awaken-full-gate",
+                "awaken-wsl2",
+                "cap-base",
+                "cap-podman",
+                "cap-formal",
+            ],
+        )
+        self.assertEqual(
+            profiles["linux-base"]["labels"],
+            ["self-hosted", "linux", "x64", "awaken-full-gate", "cap-base"],
         )
         self.assertEqual(
             profiles["macos-arm64"]["labels"],
-            ["self-hosted", "macos", "arm64", "awaken-mac"],
+            ["self-hosted", "macos", "arm64", "awaken-mac", "cap-mac"],
         )
         self.assertEqual(
             profiles["windows-x64"]["labels"],
-            ["self-hosted", "windows", "x64", "awaken-win"],
+            ["self-hosted", "windows", "x64", "awaken-win", "cap-win"],
         )
+
+    def test_linux_base_profile_excludes_podman_docker_formal_and_k3d(self) -> None:
+        manifest = doctor.load_manifest(INFRA_DIR / "manifest.toml")
+        base_prof = manifest["profiles"]["linux-base"]
+        req = set(base_prof["required_tools"])
+        for heavy_tool in ("podman", "docker", "docker-buildx", "kani", "tla2tools", "tlapm", "k3d"):
+            self.assertNotIn(heavy_tool, req)
+        for base_tool in ("cargo", "rustup", "cargo-nextest", "node", "system-node", "pnpm", "python3", "sccache", "bwrap"):
+            self.assertIn(base_tool, req)
+        self.assertEqual(doctor.resolve_profile_name("base"), "linux-base")
+
+        # Audit on linux-base must not include podman user linger or wsl2 checks.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            (home / ".cargo").mkdir(parents=True)
+            (home / ".cargo" / "config.toml").write_text(
+                '[build]\nrustc-wrapper = "sccache"\nincremental = false\njobs = 8\n'
+                "[net]\nretry = 5\n[http]\ntimeout = 120\n",
+                encoding="utf-8",
+            )
+            report = doctor.run_audit(
+                manifest,
+                "base",
+                runner_dir=root / "srv" / "runner",
+                work_folder=root / "srv" / "work",
+                home_dir=home,
+                base_dir=INFRA_DIR,
+            )
+            check_names = {c["name"] for c in report["checks"]}
+            self.assertNotIn("linux_user_linger", check_names)
+            self.assertNotIn("wsl2_python_toolcache", check_names)
+            self.assertNotIn("wsl2_root_mount_shared", check_names)
 
     def test_shell_scripts_pass_bash_syntax_check(self) -> None:
         errors = doctor.validate_shell_scripts(base_dir=INFRA_DIR)
@@ -241,14 +301,218 @@ class RunnerDoctorCheckTests(unittest.TestCase):
         self.assertEqual(warn_missing.status, "WARN")
 
 
+class PreflightSmokeTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.manifest = doctor.load_manifest(INFRA_DIR / "manifest.toml")
+        self.disk_usage_type = namedtuple("usage", ["total", "used", "free"])
+
+    def _gib(self, amount: float):
+        free_bytes = int(amount * (1024**3))
+        total_bytes = max(free_bytes * 2, 100 * (1024**3))
+        return self.disk_usage_type(total=total_bytes, used=total_bytes - free_bytes, free=free_bytes)
+
+    def test_preflight_smoke_passes_when_all_probes_healthy(self) -> None:
+        def fake_run(cmd, **_kwargs):
+            if cmd[0] == "git":
+                return subprocess.CompletedProcess(
+                    cmd, 0, stdout="deadbeef1234567890abcdef\tHEAD\n", stderr=""
+                )
+            if cmd[0].endswith("docker") and cmd[1] == "info":
+                return subprocess.CompletedProcess(cmd, 0, stdout="Server Version: 27.0\n", stderr="")
+            if cmd[0].endswith("k3d") and cmd[1] == "version":
+                return subprocess.CompletedProcess(cmd, 0, stdout="k3d version v5.7.4\n", stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        def fake_which(name: str) -> str | None:
+            return f"/usr/bin/{name}" if name in ("git", "docker", "k3d") else None
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            report = doctor.run_preflight_smoke(
+                self.manifest,
+                repo_url="https://github.com/awakenworks/awaken",
+                min_free_gib=20.0,
+                workspace_dir=root,
+                temp_dir=root,
+                home_dir=root,
+                require_container=True,
+                require_k3d=True,
+                env={},
+                which_fn=fake_which,
+                run_fn=fake_run,
+                disk_usage_fn=lambda _p: self._gib(64.0),
+                sccache_probe=lambda _u, _t: (False, "offline"),
+            )
+
+        self.assertTrue(report["passed"], report)
+        self.assertEqual(report["failed_count"], 0)
+        by_name = {c["name"]: c for c in report["checks"]}
+        self.assertEqual(by_name["github_https_reachability"]["status"], "PASS")
+        self.assertEqual(by_name["disk_headroom"]["status"], "PASS")
+        self.assertIn("local-disk", by_name["sccache_backend"]["detail"])
+        self.assertEqual(by_name["container_engine"]["status"], "PASS")
+        self.assertEqual(by_name["container_images"]["status"], "PASS")
+        self.assertEqual(by_name["k3d"]["status"], "PASS")
+
+    def test_preflight_smoke_fails_when_required_sandbox_base_image_missing(self) -> None:
+        required_images = doctor.load_required_container_images()
+        self.assertGreaterEqual(len(required_images), 5)
+        missing_image = required_images[0]
+
+        def fake_run(cmd, **_kwargs):
+            if cmd[0] == "git":
+                return subprocess.CompletedProcess(
+                    cmd, 0, stdout="deadbeef1234567890abcdef\tHEAD\n", stderr=""
+                )
+            if cmd[0].endswith("docker") and cmd[1] == "info":
+                return subprocess.CompletedProcess(cmd, 0, stdout="Server Version: 27.0\n", stderr="")
+            if cmd[0].endswith("docker") and cmd[1:3] == ["image", "inspect"]:
+                rc = 1 if cmd[3] == missing_image else 0
+                return subprocess.CompletedProcess(cmd, rc, stdout="", stderr="No such image")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        def fake_which(name: str) -> str | None:
+            return f"/usr/bin/{name}" if name in ("git", "docker") else None
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            report = doctor.run_preflight_smoke(
+                self.manifest,
+                repo_url="https://github.com/awakenworks/awaken",
+                min_free_gib=20.0,
+                workspace_dir=root,
+                temp_dir=root,
+                home_dir=root,
+                require_container=True,
+                require_k3d=False,
+                env={},
+                which_fn=fake_which,
+                run_fn=fake_run,
+                disk_usage_fn=lambda _p: self._gib(64.0),
+                sccache_probe=lambda _u, _t: (False, "offline"),
+            )
+
+        self.assertFalse(report["passed"])
+        by_name = {c["name"]: c for c in report["checks"]}
+        self.assertEqual(by_name["container_images"]["status"], "FAIL")
+        self.assertIn(missing_image, by_name["container_images"]["detail"])
+        self.assertIn(f"docker pull {missing_image}", by_name["container_images"]["remediation"])
+
+    def test_preflight_smoke_github_connection_reset_surfaces_proxy_remediation(self) -> None:
+        def fake_run(cmd, **_kwargs):
+            if cmd[0] == "git":
+                return subprocess.CompletedProcess(
+                    cmd,
+                    128,
+                    stdout="",
+                    stderr="fatal: unable to access 'https://github.com/awakenworks/awaken/': Recv failure: Connection reset by peer",
+                )
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            report = doctor.run_preflight_smoke(
+                self.manifest,
+                workspace_dir=root,
+                temp_dir=root,
+                home_dir=root,
+                env={},
+                which_fn=lambda name: f"/usr/bin/{name}" if name == "git" else None,
+                run_fn=fake_run,
+                disk_usage_fn=lambda _p: self._gib(50.0),
+                sccache_probe=lambda _u, _t: (False, "offline"),
+            )
+
+        self.assertFalse(report["passed"])
+        self.assertEqual(report["failed_count"], 1)
+        by_name = {c["name"]: c for c in report["checks"]}
+        gh_chk = by_name["github_https_reachability"]
+        self.assertEqual(gh_chk["status"], "FAIL")
+        self.assertIn("Connection reset by peer", gh_chk["detail"])
+        self.assertIn("HTTPS_PROXY", gh_chk["remediation"])
+        self.assertIn("http.version HTTP/1.1", gh_chk["remediation"])
+        self.assertEqual(by_name["container_engine"]["status"], "SKIP")
+        self.assertEqual(by_name["k3d"]["status"], "SKIP")
+
+    def test_preflight_smoke_low_disk_failure(self) -> None:
+        def fake_run(cmd, **_kwargs):
+            return subprocess.CompletedProcess(cmd, 0, stdout="abcdef123456\tHEAD\n", stderr="")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ws = root / "ws"
+            tmp_dir = root / "tmp"
+            ws.mkdir()
+            tmp_dir.mkdir()
+
+            def fake_disk_usage(path: Path):
+                if path == ws.resolve():
+                    return self._gib(8.5)
+                return self._gib(45.0)
+
+            report = doctor.run_preflight_smoke(
+                self.manifest,
+                min_free_gib=20.0,
+                workspace_dir=ws,
+                temp_dir=tmp_dir,
+                home_dir=root,
+                env={},
+                which_fn=lambda name: f"/usr/bin/{name}" if name == "git" else None,
+                run_fn=fake_run,
+                disk_usage_fn=fake_disk_usage,
+                sccache_probe=lambda _u, _t: (False, "offline"),
+            )
+
+        self.assertFalse(report["passed"])
+        by_name = {c["name"]: c for c in report["checks"]}
+        disk_chk = by_name["disk_headroom"]
+        self.assertEqual(disk_chk["status"], "FAIL")
+        self.assertIn("8.5 GiB free", disk_chk["detail"])
+        self.assertIn("reclaim", disk_chk["remediation"])
+
+    def test_preflight_smoke_cli_json_output_and_exit_code(self) -> None:
+        fake_report = {
+            "mode": "preflight-smoke",
+            "profile": None,
+            "repo_url": "https://github.com/awakenworks/awaken",
+            "workspace_dir": "/tmp/ws",
+            "temp_dir": "/tmp",
+            "min_free_gib": 25.0,
+            "require_container": False,
+            "require_k3d": False,
+            "passed": True,
+            "failed_count": 0,
+            "warn_count": 0,
+            "checks": [
+                {"name": "github_https_reachability", "status": "PASS", "detail": "HEAD reachable"},
+                {"name": "disk_headroom", "status": "PASS", "detail": "workspace=80.0 GiB"},
+            ],
+        }
+        buf = io.StringIO()
+        with mock.patch.object(doctor, "run_preflight_smoke", return_value=fake_report), redirect_stdout(buf):
+            rc = doctor.main(["--preflight-smoke", "--min-free-gib", "25", "--json"])
+        self.assertEqual(rc, 0)
+        parsed = json.loads(buf.getvalue())
+        self.assertEqual(parsed["mode"], "preflight-smoke")
+        self.assertTrue(parsed["passed"])
+        self.assertEqual(parsed["min_free_gib"], 25.0)
+
+        failing_report = {**fake_report, "passed": False, "failed_count": 1}
+        buf_fail = io.StringIO()
+        with mock.patch.object(doctor, "run_preflight_smoke", return_value=failing_report), redirect_stdout(buf_fail):
+            rc_fail = doctor.main(["--preflight-smoke", "--json"])
+        self.assertEqual(rc_fail, 1)
+        self.assertFalse(json.loads(buf_fail.getvalue())["passed"])
+
+
 class ProvisionDryRunTests(unittest.TestCase):
-    def test_provision_linux_dry_run_both_profiles_and_home_rejection(self) -> None:
+    def test_provision_linux_dry_run_all_profiles_and_home_rejection(self) -> None:
         script = INFRA_DIR / "provision-linux.sh"
         with tempfile.TemporaryDirectory() as tmp:
             outside_runner = Path(tmp) / "srv" / "runner"
             outside_work = Path(tmp) / "srv" / "work"
 
-            for profile in ("native-heavy", "wsl2"):
+            for profile in ("native-heavy", "wsl2", "base"):
                 proc = subprocess.run(
                     [
                         "bash",
@@ -271,6 +535,10 @@ class ProvisionDryRunTests(unittest.TestCase):
                 )
                 self.assertEqual(proc.returncode, 0, proc.stderr)
                 self.assertIn("[dry-run] would ensure file:", proc.stdout)
+                if profile == "base":
+                    self.assertIn("skipping rootless podman wrapper", proc.stdout)
+                else:
+                    self.assertIn("rootless podman", proc.stdout)
 
             # WSL2 must refuse work_folder inside $HOME.
             bad_home_work = Path.home() / "bad-wsl2-work"
@@ -465,6 +733,40 @@ class ProvisionDryRunTests(unittest.TestCase):
                 )
                 self.assertEqual(res_inherited_lb.returncode, 0, res_inherited_lb.stderr)
                 self.assertIn("ARGS: [build] [--http-proxy=false] [-t] [img:test] [.]", res_inherited_lb.stdout)
+
+    def test_add_node_self_test_and_sync_labels_dry_run(self) -> None:
+        add_node = INFRA_DIR / "add-node.sh"
+        self.assertTrue(os.access(add_node, os.X_OK), "add-node.sh must be executable")
+        proc = subprocess.run(
+            [str(add_node), "--self-test"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("add-node.sh self-test passed", proc.stdout)
+
+        # Verify custom --repo override and canonical label list in --sync-labels-only --dry-run
+        proc_sync = subprocess.run(
+            [
+                str(add_node),
+                "--sync-labels-only",
+                "--profile",
+                "native-heavy",
+                "--runner-id",
+                "99",
+                "--repo",
+                "example-org/example-repo",
+                "--dry-run",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc_sync.returncode, 0, proc_sync.stderr)
+        self.assertIn("repos/example-org/example-repo/actions/runners/99/labels", proc_sync.stdout)
+        for cap in ("cap-base", "cap-podman", "cap-cluster", "cap-formal", "awaken-heavy"):
+            self.assertIn(f"labels[]={cap}", proc_sync.stdout)
 
 
 if __name__ == "__main__":

@@ -13,15 +13,12 @@
 //! consumers are unchanged.
 
 pub use awaken_dispatch_contract::dispatch::*;
-#[cfg(any(feature = "durable", test, feature = "test-support"))]
 use awaken_dispatch_contract::{PhysicalAttemptSlot, PhysicalAttemptTransition};
-#[cfg(any(feature = "durable", test, feature = "test-support"))]
 use awaken_worker_contract::RunClaim;
 
 /// Compile entry inventory from the same locked dispatch row as admission.
 /// This retains the original identity and adds no execution/closure authority.
-#[cfg(any(feature = "durable", test, feature = "test-support"))]
-pub(crate) fn physical_admission_operation(
+pub fn physical_admission_operation(
     claim: &RunClaim,
     binding: Option<&AttemptExecutionBinding>,
     request: &RunDispatch,
@@ -40,37 +37,31 @@ pub(crate) fn physical_admission_operation(
 /// One private stored alternative in the original operation storage. The public
 /// diagnostics enum retains delivery facts and physical admission. No second
 /// history or fake delivery transition carries independent closure facts.
-#[cfg(any(feature = "durable", test, feature = "test-support"))]
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(untagged)]
-pub(crate) enum StoredDispatchOperation {
+pub enum StoredDispatchOperation {
     Diagnostic(awaken_dispatch_contract::DispatchOperation),
     PhysicalFact(AttemptPhysicalFact),
 }
 
-#[cfg(any(feature = "durable", test, feature = "test-support"))]
 impl From<&awaken_dispatch_contract::DispatchOperation> for StoredDispatchOperation {
     fn from(operation: &awaken_dispatch_contract::DispatchOperation) -> Self {
         Self::Diagnostic(operation.clone())
     }
 }
-#[cfg(any(feature = "durable", test, feature = "test-support"))]
 impl From<awaken_dispatch_contract::DispatchOperation> for StoredDispatchOperation {
     fn from(operation: awaken_dispatch_contract::DispatchOperation) -> Self {
         Self::Diagnostic(operation)
     }
 }
-#[cfg(any(feature = "durable", test, feature = "test-support"))]
 impl From<&AttemptPhysicalFact> for StoredDispatchOperation {
     fn from(fact: &AttemptPhysicalFact) -> Self {
         Self::PhysicalFact(fact.clone())
     }
 }
 
-#[cfg(any(feature = "durable", test, feature = "test-support"))]
 impl StoredDispatchOperation {
-    #[cfg(any(feature = "durable", test))]
-    pub(crate) fn decode(encoded: &str) -> Result<Self, DispatchError> {
+    pub fn decode(encoded: &str) -> Result<Self, DispatchError> {
         let operation: Self = serde_json::from_str(encoded).map_err(DispatchError::unavailable)?;
         if let Self::Diagnostic(awaken_dispatch_contract::DispatchOperation::AttemptAdmitted {
             attempt,
@@ -83,19 +74,19 @@ impl StoredDispatchOperation {
         }
         Ok(operation)
     }
-    pub(crate) fn run_id(&self) -> &awaken_agent_contract::agent::run::Id {
+    pub fn run_id(&self) -> &awaken_agent_contract::agent::run::Id {
         match self {
             Self::Diagnostic(operation) => operation.run_id(),
             Self::PhysicalFact(fact) => &fact.attempt().claim.run_id,
         }
     }
-    pub(crate) fn physical_fact(&self) -> Option<&AttemptPhysicalFact> {
+    pub fn physical_fact(&self) -> Option<&AttemptPhysicalFact> {
         match self {
             Self::Diagnostic(_) => None,
             Self::PhysicalFact(fact) => Some(fact),
         }
     }
-    pub(crate) fn matches(&self, purpose: OperationReadPurpose<'_>) -> bool {
+    pub fn matches(&self, purpose: OperationReadPurpose<'_>) -> bool {
         match (self, purpose) {
             (Self::Diagnostic(_), OperationReadPurpose::Diagnostics)
             | (Self::PhysicalFact(_), OperationReadPurpose::AttemptClosure) => true,
@@ -119,9 +110,8 @@ impl StoredDispatchOperation {
     }
 }
 
-#[cfg(any(feature = "durable", test, feature = "test-support"))]
 #[derive(Clone, Copy)]
-pub(crate) enum OperationReadPurpose<'a> {
+pub enum OperationReadPurpose<'a> {
     Diagnostics,
     AttemptClosure,
     Admissions {
@@ -132,8 +122,7 @@ pub(crate) enum OperationReadPurpose<'a> {
 
 // Query exclusions, not another codec: unrecognized tags still reach decode_row.
 // Missing a future non-admission tag merely makes it an extra decoded raw row.
-#[cfg(feature = "durable")]
-pub(crate) const NON_ADMISSION_OPERATION_TAGS: &[&str] = &[
+pub const NON_ADMISSION_OPERATION_TAGS: &[&str] = &[
     "claimed",
     "lease_lost",
     "reclaimed",
@@ -143,8 +132,7 @@ pub(crate) const NON_ADMISSION_OPERATION_TAGS: &[&str] = &[
     "attempt_closure",
 ];
 
-#[cfg(any(feature = "durable", test, feature = "test-support"))]
-pub(crate) fn validate_admission_scope(
+pub fn validate_admission_scope(
     root: &awaken_agent_contract::agent::thread::Id,
     members: &[awaken_agent_contract::agent::thread::Id],
 ) -> Result<(), DispatchError> {
@@ -159,8 +147,7 @@ pub(crate) fn validate_admission_scope(
     Ok(())
 }
 
-#[cfg(any(feature = "durable", test, feature = "test-support"))]
-pub(crate) fn diagnostic_page(
+pub fn diagnostic_page(
     cursor: awaken_dispatch_contract::DispatchCursor,
     stored: Vec<StoredDispatchEvent>,
 ) -> awaken_dispatch_contract::DispatchPage {
@@ -177,20 +164,17 @@ pub(crate) fn diagnostic_page(
 
 /// The sole Memory operation element, and the canonical decoded SQL element.
 /// Public/internal pages are projections, never mirrored persistence.
-#[cfg(any(feature = "durable", test, feature = "test-support"))]
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(crate) struct StoredDispatchEvent {
-    pub(crate) cursor: awaken_dispatch_contract::DispatchCursor,
-    pub(crate) recorded_at_ms: Option<u64>,
-    pub(crate) operation: StoredDispatchOperation,
+pub struct StoredDispatchEvent {
+    pub cursor: awaken_dispatch_contract::DispatchCursor,
+    pub recorded_at_ms: Option<u64>,
+    pub operation: StoredDispatchOperation,
 }
-#[cfg(any(feature = "durable", test, feature = "test-support"))]
 impl StoredDispatchEvent {
     /// One stored-row law for both native adapters. Negative coordinates and
     /// a different encoded subject fail before either purpose can project a
     /// value; nullable historical time remains explicit None.
-    #[cfg(any(feature = "durable", test))]
-    pub(crate) fn decode_row(
+    pub fn decode_row(
         sequence: i64,
         recorded_at_ms: Option<i64>,
         run_id: &str,
@@ -216,7 +200,7 @@ impl StoredDispatchEvent {
         })
     }
 
-    pub(crate) fn diagnostic(self) -> Option<awaken_dispatch_contract::DispatchOperationalEvent> {
+    pub fn diagnostic(self) -> Option<awaken_dispatch_contract::DispatchOperationalEvent> {
         match self.operation {
             StoredDispatchOperation::Diagnostic(operation) => {
                 Some(awaken_dispatch_contract::DispatchOperationalEvent {
@@ -228,7 +212,7 @@ impl StoredDispatchEvent {
             StoredDispatchOperation::PhysicalFact(_) => None,
         }
     }
-    pub(crate) fn attempt_closure(self) -> Option<AttemptClosureEvent> {
+    pub fn attempt_closure(self) -> Option<AttemptClosureEvent> {
         match self.operation {
             StoredDispatchOperation::PhysicalFact(record) => Some(AttemptClosureEvent {
                 cursor: self.cursor,
@@ -242,16 +226,14 @@ impl StoredDispatchEvent {
 
 /// The two existing finish purposes share one storage plan. Ordinary local
 /// observations never satisfy the independent closing ACK gate.
-#[cfg(any(feature = "durable", test, feature = "test-support"))]
 #[derive(Clone, Copy)]
-pub(crate) enum AttemptFinish<'a> {
+pub enum AttemptFinish<'a> {
     Ordinary(Option<AttemptReturnCause>),
     Independent(&'a AttemptClosureRecord),
 }
 
-#[cfg(any(feature = "durable", test, feature = "test-support"))]
 impl AttemptFinish<'_> {
-    pub(crate) fn requires_fact(self) -> bool {
+    pub fn requires_fact(self) -> bool {
         !matches!(self, Self::Ordinary(None))
     }
 }
@@ -259,8 +241,7 @@ impl AttemptFinish<'_> {
 /// Canonical cause/identity/replay law around the original finish kernel.
 /// Adapters supply their locked original row and original operation prefix;
 /// only the returned Clear plan may atomically append and remove that slot.
-#[cfg(any(feature = "durable", test, feature = "test-support"))]
-pub(crate) fn plan_physical_attempt_finish<'a>(
+pub fn plan_physical_attempt_finish<'a>(
     claim: &RunClaim,
     purpose: AttemptFinish<'_>,
     slot: PhysicalAttemptSlot,
@@ -357,8 +338,7 @@ pub(crate) fn plan_physical_attempt_finish<'a>(
 // while ordinary claims also exclude Awaiting peers, always excluding the
 // candidate itself. The ControlDispatch conformance decision table owns the
 // executable assertions rather than matching SQL strings in another test.
-#[cfg(feature = "durable")]
-pub(crate) fn thread_available_for_claim(prefix: &str) -> String {
+pub fn thread_available_for_claim(prefix: &str) -> String {
     let cancellation_available = no_running_peer(prefix);
     format!(
         "((d.cancel_requested = 1 AND {cancellation_available}) \
@@ -368,8 +348,7 @@ pub(crate) fn thread_available_for_claim(prefix: &str) -> String {
     )
 }
 
-#[cfg(feature = "durable")]
-pub(crate) fn no_running_peer(prefix: &str) -> String {
+pub fn no_running_peer(prefix: &str) -> String {
     format!(
         "NOT EXISTS (SELECT 1 FROM {prefix}_dispatch r \
          WHERE r.thread_id = d.thread_id AND r.run_id <> d.run_id \
@@ -377,8 +356,7 @@ pub(crate) fn no_running_peer(prefix: &str) -> String {
     )
 }
 
-#[cfg(any(feature = "durable", test, feature = "test-support"))]
-pub(crate) fn verify_physical_attempt_binding(
+pub fn verify_physical_attempt_binding(
     transition: awaken_dispatch_contract::PhysicalAttemptTransition,
     claim: &RunClaim,
     assignment: Option<&crate::WorkerAssignment>,
@@ -410,8 +388,7 @@ pub(crate) fn verify_physical_attempt_binding(
 /// Validate retained physical facts before either summary filtering or an
 /// exact read. Only a complete absence is empty; a torn pair, orphan binding
 /// or closing-only residue is unknown/corrupt, never absence evidence.
-#[cfg(any(feature = "durable", test, feature = "test-support"))]
-pub(crate) fn observed_physical_attempt_is_present(
+pub fn observed_physical_attempt_is_present(
     owner_present: bool,
     epoch_present: bool,
     binding_present: bool,
@@ -431,12 +408,10 @@ pub(crate) fn observed_physical_attempt_is_present(
 /// Column order is original owner, epoch, binding, request, closing. Request is
 /// adapter encoding (SQLite text or PostgreSQL Json), not another domain state;
 /// the shared physical decoder remains the only retained-facts law.
-#[cfg(feature = "durable")]
-pub(crate) type PhysicalAttemptStorageRow<Request> =
+pub type PhysicalAttemptStorageRow<Request> =
     (Option<String>, Option<i64>, Option<String>, Request, bool);
 
-#[cfg(feature = "durable")]
-pub(crate) fn decode_physical_attempt(
+pub fn decode_physical_attempt(
     run_id: &awaken_agent_contract::agent::run::Id,
     owner: Option<String>,
     epoch: Option<u64>,
@@ -478,8 +453,7 @@ pub(crate) fn decode_physical_attempt(
 /// Translate the existing physical-attempt kernel once for every backend.
 /// Stores provide one locked snapshot and apply only the returned mutation;
 /// neither the result/error policy nor the handoff exception belongs to SQL.
-#[cfg(any(feature = "durable", test, feature = "test-support"))]
-pub(crate) fn decide_physical_attempt_admission(
+pub fn decide_physical_attempt_admission(
     current: bool,
     slot: awaken_dispatch_contract::PhysicalAttemptSlot,
     handoff: bool,
@@ -515,8 +489,7 @@ pub(crate) fn decide_physical_attempt_admission(
 /// The same exact-old-slot ACK decision for Memory, SQLite and PostgreSQL.
 /// The caller may have lost its lease: finishing grants no new execution or
 /// commit authority. Read failures must be returned before calling this helper.
-#[cfg(any(feature = "durable", test, feature = "test-support"))]
-pub(crate) fn decide_physical_attempt_finish(
+pub fn decide_physical_attempt_finish(
     slot: awaken_dispatch_contract::PhysicalAttemptSlot,
     closing: bool,
     closure_evidence: bool,
@@ -538,15 +511,13 @@ pub(crate) fn decide_physical_attempt_finish(
     Ok((transition, outcome))
 }
 
-#[cfg(any(feature = "durable", test, feature = "test-support"))]
 fn corrupt_physical_attempt() -> DispatchError {
     DispatchError::Rejected(
         "persisted physical attempt slot is not an owner/epoch pair".to_string(),
     )
 }
 
-#[cfg(any(feature = "durable", test, feature = "test-support"))]
-pub(crate) fn decide_physical_attempt_close(
+pub fn decide_physical_attempt_close(
     slot: awaken_dispatch_contract::PhysicalAttemptSlot,
 ) -> Result<SettleOutcome, DispatchError> {
     if slot == awaken_dispatch_contract::PhysicalAttemptSlot::Corrupt {
@@ -672,14 +643,12 @@ mod physical_attempt_tests {
     }
 }
 
-#[cfg(any(feature = "durable", test, feature = "test-support"))]
 use awaken_dispatch_contract::{DispatchAdmissionShape, DispatchIdentityScope, RunDispatch};
 
 /// Backend-neutral shape read while locking one claimed dispatch epoch. SQLite
 /// stores the request as JSON text and PostgreSQL decodes it through `Json<T>`,
 /// but both must interpret the remaining fence columns identically.
-#[cfg(feature = "durable")]
-pub(crate) type GuardedClaimStorageRow<T> = (
+pub type GuardedClaimStorageRow<T> = (
     i64,
     Option<String>,
     Option<i64>,
@@ -694,16 +663,14 @@ pub(crate) type GuardedClaimStorageRow<T> = (
 /// Persistence-independent evidence available when one caller-owned Run id is
 /// admitted. Backends load evidence; this function owns the one identity
 /// decision so memory, SQLite, and Postgres cannot drift.
-#[cfg(any(feature = "durable", test, feature = "test-support"))]
-pub(crate) enum StoredRunIdentity<'a> {
+pub enum StoredRunIdentity<'a> {
     Absent,
     Live(&'a RunDispatch),
     Completed(Option<&'a str>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg(any(feature = "durable", test, feature = "test-support"))]
-pub(crate) enum RunIdentityDecision {
+pub enum RunIdentityDecision {
     New,
     Replay,
 }
@@ -711,8 +678,7 @@ pub(crate) enum RunIdentityDecision {
 /// Retain exact admission evidence for operations that can be acknowledged
 /// after their dispatch is settled. A coordinated report transfers its source
 /// child's activity, which can still be waiting for settlement.
-#[cfg(any(feature = "durable", test, feature = "test-support"))]
-pub(crate) fn retains_completion_request(request: &RunDispatch) -> bool {
+pub fn retains_completion_request(request: &RunDispatch) -> bool {
     request.needs_background_task_control()
         || (request.identity_scope == awaken_dispatch_contract::DispatchIdentityScope::FullDispatch
             && request.session_command_fingerprint.is_none()
@@ -727,8 +693,7 @@ pub(crate) fn retains_completion_request(request: &RunDispatch) -> bool {
 
 /// Validate the retained original request against its same-transaction receipt.
 /// Source corruption is uncertainty; the lightweight receipt remains independent.
-#[cfg(any(feature = "durable", test, feature = "test-support"))]
-pub(crate) fn validate_retained_completion_request(
+pub fn validate_retained_completion_request(
     completion: &awaken_dispatch_contract::DispatchCompletion,
     request: &RunDispatch,
 ) -> Result<(), DispatchError> {
@@ -747,8 +712,7 @@ pub(crate) fn validate_retained_completion_request(
 }
 
 /// Both SQL adapters use this one typed decoder for retained admission evidence.
-#[cfg(any(feature = "durable", test, feature = "test-support"))]
-pub(crate) fn decode_retained_completion_request(
+pub fn decode_retained_completion_request(
     completion: &awaken_dispatch_contract::DispatchCompletion,
     json: Option<&str>,
 ) -> Result<Option<Box<RunDispatch>>, DispatchError> {
@@ -766,8 +730,7 @@ pub(crate) fn decode_retained_completion_request(
 
 /// An observation must not return another Run/Thread hidden under this key.
 /// This storage-integrity check grants no replay or execution authority.
-#[cfg(any(feature = "durable", test, feature = "test-support"))]
-pub(crate) fn validate_observed_dispatch_key(
+pub fn validate_observed_dispatch_key(
     run_id: &awaken_agent_contract::agent::run::Id,
     thread_id: &awaken_agent_contract::agent::thread::Id,
     request: &RunDispatch,
@@ -783,7 +746,6 @@ pub(crate) fn validate_observed_dispatch_key(
 /// Incoming identity views compared with one permanent completion tombstone.
 /// The generic value is the exact canonical byte/fingerprint value selected by
 /// [`RunDispatch`]; storage adapters never supply a precomputed match bit.
-#[cfg(any(feature = "durable", test, feature = "test-support", kani))]
 enum CompletedIncomingIdentity<'a, T: ?Sized> {
     SessionCommand {
         current: Option<&'a T>,
@@ -794,7 +756,6 @@ enum CompletedIncomingIdentity<'a, T: ?Sized> {
 
 /// One completed-row replay decision shared by memory, SQLite and PostgreSQL.
 /// A missing tombstone fingerprint or any changed exact identity conflicts.
-#[cfg(any(feature = "durable", test, feature = "test-support", kani))]
 fn completed_run_identity_replays<T: Eq + ?Sized>(
     stored: Option<&T>,
     incoming: CompletedIncomingIdentity<'_, T>,
@@ -913,8 +874,7 @@ mod completed_identity_proofs {
     }
 }
 
-#[cfg(any(feature = "durable", test, feature = "test-support"))]
-pub(crate) fn decide_run_identity(
+pub fn decide_run_identity(
     stored: StoredRunIdentity<'_>,
     incoming: &RunDispatch,
 ) -> Result<RunIdentityDecision, DispatchError> {
@@ -975,8 +935,7 @@ pub(crate) fn decide_run_identity(
     }
 }
 
-#[cfg(any(feature = "durable", test, feature = "test-support"))]
-pub(crate) fn classify_live_session_run_reservation(
+pub fn classify_live_session_run_reservation(
     stored: &RunDispatch,
     state: DispatchState,
     incoming: &RunDispatch,
@@ -996,8 +955,7 @@ pub(crate) fn classify_live_session_run_reservation(
     }
 }
 
-#[cfg(any(feature = "durable", test, feature = "test-support"))]
-pub(crate) fn classify_completed_session_run_reservation(
+pub fn classify_completed_session_run_reservation(
     request_fingerprint: Option<&str>,
     incoming: &RunDispatch,
 ) -> SessionRunReservationOutcome {
@@ -1012,8 +970,7 @@ pub(crate) fn classify_completed_session_run_reservation(
 /// normalize its exclusive admission TTL before any backend transaction.
 /// A reservation is always self-affine and cannot already carry the activity
 /// coordinate that the later activation/repair transition owns.
-#[cfg(any(feature = "durable", test, feature = "test-support"))]
-pub(crate) fn validate_session_run_reservation_request(
+pub fn validate_session_run_reservation_request(
     request: RunDispatch,
     reservation_ttl_ms: u64,
 ) -> Result<(RunDispatch, u64), DispatchError> {
@@ -1046,7 +1003,6 @@ pub(crate) fn validate_session_run_reservation_request(
     Ok((request, reservation_ttl_ms))
 }
 
-#[cfg(any(feature = "durable", test, feature = "test-support"))]
 fn legacy_unbound_session_run(request: &RunDispatch) -> bool {
     request.identity_scope == DispatchIdentityScope::FullDispatch
         && request.session_thread_id.is_none()
@@ -1056,8 +1012,7 @@ fn legacy_unbound_session_run(request: &RunDispatch) -> bool {
 
 /// Validate only trusted adoption input before taking a backend transaction.
 /// The later locked classifier still rechecks every original stored fact.
-#[cfg(any(feature = "durable", test, feature = "test-support"))]
-pub(crate) fn validate_pending_session_run_adoption(
+pub fn validate_pending_session_run_adoption(
     expected_original: &RunDispatch,
     command_fingerprint: &awaken_session_types::SessionRunCommandFingerprint,
     owner: &str,
@@ -1082,8 +1037,7 @@ pub(crate) fn validate_pending_session_run_adoption(
 /// original full identity is strict: even the ordinary old-MCP comparison is
 /// unavailable here. Only admission metadata changes; all execution inputs
 /// remain the exact original request.
-#[cfg(any(feature = "durable", test, feature = "test-support"))]
-pub(crate) fn pending_session_run_adoption(
+pub fn pending_session_run_adoption(
     stored: &RunDispatch,
     expected_original: &RunDispatch,
     current: awaken_dispatch_contract::DispatchTransition,
@@ -1116,8 +1070,7 @@ pub(crate) fn pending_session_run_adoption(
 /// A Session replacement may cross only an already-settled Awaiting boundary.
 /// Pending/Leased/Reserved/DeadLetter work can still own an open Session
 /// activity; replacing it in the queue would strand that aggregate fact.
-#[cfg(any(feature = "durable", test, feature = "test-support"))]
-pub(crate) fn validate_session_run_replacement_candidates(
+pub fn validate_session_run_replacement_candidates(
     request: &RunDispatch,
     candidates: impl IntoIterator<Item = DispatchState>,
 ) -> Result<(), DispatchError> {
@@ -1136,7 +1089,6 @@ pub(crate) fn validate_session_run_replacement_candidates(
     }
 }
 
-#[cfg(any(feature = "durable", test, feature = "test-support"))]
 fn validate_task_child_command_identity(request: &RunDispatch) -> Result<(), DispatchError> {
     let task_child_partition = request
         .private_task_input
@@ -1165,10 +1117,7 @@ fn validate_task_child_command_identity(request: &RunDispatch) -> Result<(), Dis
 /// activity-receipt boundary before it is executable. Every ordinary fresh-row
 /// path calls this before persistence; child and already activity-bound legacy
 /// shapes retain their existing dedicated policy checks.
-#[cfg(any(feature = "durable", test, feature = "test-support"))]
-pub(crate) fn validate_executable_dispatch_admission(
-    request: &RunDispatch,
-) -> Result<(), DispatchError> {
+pub fn validate_executable_dispatch_admission(request: &RunDispatch) -> Result<(), DispatchError> {
     validate_dispatch_worker_codecs(request)?;
     if request.identity_scope == DispatchIdentityScope::PreparedSessionCommand
         && (!request
@@ -1200,7 +1149,6 @@ pub(crate) fn validate_executable_dispatch_admission(
     }
 }
 
-#[cfg(any(feature = "durable", test, feature = "test-support"))]
 fn validate_dispatch_worker_codecs(request: &RunDispatch) -> Result<(), DispatchError> {
     request
         .validate_worker_codec_requirements()
@@ -1298,8 +1246,7 @@ mod codec_rollout_tests {
 /// the exact live row is still Reserved, self-affine, and has no activity epoch.
 /// Keeping this decision here prevents the memory, SQLite, and PostgreSQL
 /// adapters from growing three subtly different crash-window policies.
-#[cfg(any(feature = "durable", test, feature = "test-support"))]
-pub(crate) fn classify_session_run_reservation_activation(
+pub fn classify_session_run_reservation_activation(
     live: Option<(&RunDispatch, DispatchState)>,
     completed: bool,
     session_thread_id: &awaken_agent_contract::agent::thread::Id,
@@ -1345,8 +1292,7 @@ pub(crate) fn classify_session_run_reservation_activation(
 /// any backend mutates its row. The returned value is the only representation
 /// storage adapters may interpret, so far-future retry TTLs have identical
 /// memory/SQLite/PostgreSQL behavior.
-#[cfg(any(feature = "durable", test, feature = "test-support"))]
-pub(crate) fn validate_session_run_reservation_resolution(
+pub fn validate_session_run_reservation_resolution(
     resolution: SessionRunReservationResolution,
 ) -> Result<SessionRunReservationResolution, DispatchError> {
     match resolution {
@@ -1372,8 +1318,7 @@ pub(crate) fn validate_session_run_reservation_resolution(
 /// child Runs. A missing parent denotes an ordinary root Run; self-affinity
 /// would collapse parent and child lifecycle identities and is therefore not a
 /// child admission.
-#[cfg(any(feature = "durable", test, feature = "test-support"))]
-pub(crate) fn session_child_parent(
+pub fn session_child_parent(
     request: &RunDispatch,
 ) -> Result<&awaken_agent_contract::agent::thread::Id, DispatchError> {
     let parent = request.session_thread_id.as_ref().ok_or_else(|| {
@@ -1393,8 +1338,7 @@ pub(crate) fn session_child_parent(
 /// Return the child Thread represented by one live dispatch under `parent`.
 /// Lifecycle state is deliberately irrelevant: only committed Thread archive
 /// truth releases the long-lived Managed Thread slot.
-#[cfg(any(feature = "durable", test, feature = "test-support"))]
-pub(crate) fn session_child_thread<'a>(
+pub fn session_child_thread<'a>(
     request: &'a RunDispatch,
     parent: &awaken_agent_contract::agent::thread::Id,
 ) -> Option<&'a awaken_agent_contract::agent::thread::Id> {
@@ -1405,8 +1349,7 @@ pub(crate) fn session_child_thread<'a>(
 /// Enforce a bound over distinct unarchived child Threads. A follow-up Run on an
 /// already-known Thread consumes no new slot; a committed archived Thread may
 /// not be revived through Run admission.
-#[cfg(any(feature = "durable", test, feature = "test-support"))]
-pub(crate) fn ensure_session_child_capacity(
+pub fn ensure_session_child_capacity(
     request: &RunDispatch,
     admission: &SessionChildAdmission,
     known_threads: impl IntoIterator<Item = awaken_agent_contract::agent::thread::Id>,
@@ -1449,8 +1392,7 @@ pub(crate) fn ensure_session_child_capacity(
 /// bound to that exact Run before persistence, so two continuations on one Thread
 /// cannot be drained by the first claimant as generic ADR-0021 input. Scheduled
 /// input and awaiting-ticket correlations retain their other canonical owners.
-#[cfg(any(feature = "durable", test, feature = "test-support"))]
-pub(crate) fn validate_outbox_continuation(
+pub fn validate_outbox_continuation(
     input: &PendingInput,
     request: &RunDispatch,
     admission: &ContinuationAdmission,
@@ -1498,8 +1440,7 @@ pub(crate) fn validate_outbox_continuation(
 /// Validate the storage-independent half of Session-affine resume staging.
 /// State/lease checks remain inside each backend transaction; this kernel keeps
 /// Run, Thread, parent affinity, and activity rules identical across adapters.
-#[cfg(any(feature = "durable", test, feature = "test-support"))]
-pub(crate) fn validate_session_resume_target(
+pub fn validate_session_resume_target(
     request: &RunDispatch,
     input: &PendingInput,
     session_thread_id: &awaken_agent_contract::agent::thread::Id,
@@ -1555,8 +1496,7 @@ pub(crate) fn validate_session_resume_target(
 /// row already prebound to this same new epoch); it cannot match another active
 /// coordinate. Once the payload is durable, only the exact payload may replay
 /// against the already-rotated coordinate.
-#[cfg(any(feature = "durable", test, feature = "test-support"))]
-pub(crate) fn validate_session_resume_activity_transition(
+pub fn validate_session_resume_activity_transition(
     current_session_activity_epoch: Option<u64>,
     prior_session_activity_epoch: Option<u64>,
     session_activity_epoch: Option<u64>,
@@ -1589,8 +1529,7 @@ pub(crate) fn validate_session_resume_activity_transition(
 /// Classify durable reply evidence already present in the Outbox or Inbox.
 /// One awaiting correlation accepts exactly one payload. The exact payload is
 /// a replay; another message or a reused id with another payload is corruption.
-#[cfg(any(feature = "durable", test, feature = "test-support"))]
-pub(crate) fn validate_session_resume_evidence<'a>(
+pub fn validate_session_resume_evidence<'a>(
     input: &PendingInput,
     existing: impl IntoIterator<Item = &'a PendingInput>,
 ) -> Result<bool, DispatchError> {
@@ -1621,8 +1560,7 @@ pub(crate) fn validate_session_resume_evidence<'a>(
 
 /// One read-only projection of original intake facts for all storage adapters.
 /// Equal relay copies are one fact; no source or payload is invented by a read.
-#[cfg(any(feature = "durable", test, feature = "test-support"))]
-pub(crate) fn observed_session_resume_input(
+pub fn observed_session_resume_input(
     request: Option<RunDispatch>,
     run_id: &awaken_agent_contract::agent::run::Id,
     correlation_id: &str,
@@ -1678,24 +1616,20 @@ pub(crate) fn observed_session_resume_input(
     ))
 }
 
-#[cfg(any(feature = "durable", test, kani))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ExactClaimMode {
+pub enum ExactClaimMode {
     Runnable,
     ReservationRecovery,
     TerminalRecovery,
     RetryExhausted { max_attempts: u64 },
 }
 
-#[cfg(any(feature = "durable", test, kani))]
 impl ExactClaimMode {
-    #[cfg(any(feature = "durable", test))]
-    pub(crate) fn bypasses_execution_admission(self) -> bool {
+    pub fn bypasses_execution_admission(self) -> bool {
         !matches!(self, Self::Runnable)
     }
 
-    #[cfg(feature = "durable")]
-    pub(crate) fn retry_limit(self) -> Option<u64> {
+    pub fn retry_limit(self) -> Option<u64> {
         match self {
             Self::RetryExhausted { max_attempts } => Some(max_attempts),
             Self::Runnable | Self::ReservationRecovery | Self::TerminalRecovery => None,
@@ -1707,8 +1641,7 @@ impl ExactClaimMode {
 /// canonical transition unchanged. The mode comes from locked row evidence;
 /// this function accepts no newly resolved request that could replace the
 /// dispatch's frozen execution pin.
-#[cfg(any(feature = "durable", test, kani))]
-pub(crate) fn claim_with_frozen<T>(
+pub fn claim_with_frozen<T>(
     current: awaken_dispatch_contract::DispatchTransition,
     frozen: T,
     mode: ExactClaimMode,
@@ -1732,8 +1665,7 @@ pub(crate) fn claim_with_frozen<T>(
 /// orphan activity. A cancelled recovery lease is first returned to Reserved
 /// with an already-expired deadline by the backend, so it still repairs without
 /// waiting for another full lease.
-#[cfg(any(feature = "durable", test))]
-pub(crate) fn classify_exact_claim_mode(
+pub fn classify_exact_claim_mode(
     state: DispatchState,
     lease_or_reservation_deadline_ms: Option<u64>,
     now_ms: u64,
@@ -1757,8 +1689,7 @@ pub(crate) fn classify_exact_claim_mode(
 /// Decode SQL evidence once, then apply the storage-neutral retry policy. Query
 /// filters are advisory; SQLite and PostgreSQL both call this after their
 /// transactional exact-row read before advancing the claim epoch.
-#[cfg(feature = "durable")]
-pub(crate) fn retry_exhaustion_evidence_is_eligible(
+pub fn retry_exhaustion_evidence_is_eligible(
     status: &str,
     lease_until: Option<i64>,
     attempt_count: i64,
@@ -1785,14 +1716,12 @@ pub(crate) fn retry_exhaustion_evidence_is_eligible(
 /// Canonical host-side normalization for every pending/outbox ingress path.
 /// Persistent backends store signed BIGINT values, so all implementations use
 /// the same bounded representation before idempotency comparisons.
-#[cfg(any(feature = "durable", test))]
-pub(crate) fn normalize_pending_millis(mut input: PendingInput) -> PendingInput {
+pub fn normalize_pending_millis(mut input: PendingInput) -> PendingInput {
     input.available_at_ms = input.available_at_ms.map(crate::clock::normalize_millis);
     input
 }
 
-#[cfg(any(feature = "durable", test))]
-pub(crate) fn installed_worker_credential_capabilities(
+pub fn installed_worker_credential_capabilities(
     worker: &crate::WorkerSnapshot,
 ) -> Result<awaken_credential_contract::CredentialRealizationCapabilities, DispatchError> {
     awaken_dispatch_contract::worker_credential_realization_capabilities(worker).map_err(|error| {
@@ -1904,6 +1833,166 @@ mod claim_binding_proofs {
                 "R1-R2/E3"
             );
         }
+    }
+}
+
+/// Closed priority bands for local single-scan claim selection, shared between
+/// the pure ranking kernel and SQLite's `ORDER BY` projection so SQL and Rust
+/// band discriminants cannot drift.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum LocalClaimBand {
+    ReservationRecovery = 0,
+    ExpiredLeaseRecovery = 1,
+    AwaitingWake = 2,
+    FreshPending = 3,
+}
+
+/// Total ordering key matching the two-tier (`quiescent` before `occupied`) ×
+/// four-band local claim policy without `i64` negation overflow.
+#[cfg_attr(not(any(test, kani)), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct LocalClaimRankKey {
+    pub physical_tier: u8,
+    pub band: LocalClaimBand,
+    pub cancel_rank: u8,
+    pub priority_desc: std::cmp::Reverse<i64>,
+}
+
+/// Exhaustive over [`DispatchState`] so adding a new dispatch phase fails to
+/// compile until its local claim band is explicitly decided.
+#[cfg_attr(not(any(test, kani)), allow(dead_code))]
+pub fn local_claim_rank_key(
+    state: DispatchState,
+    quiescent: bool,
+    cancel_requested: bool,
+    priority: i64,
+) -> Option<LocalClaimRankKey> {
+    let band = match state {
+        DispatchState::Reserved | DispatchState::ReservationLeased => {
+            LocalClaimBand::ReservationRecovery
+        }
+        DispatchState::Leased => LocalClaimBand::ExpiredLeaseRecovery,
+        DispatchState::Awaiting => LocalClaimBand::AwaitingWake,
+        DispatchState::Pending => LocalClaimBand::FreshPending,
+        DispatchState::DeadLetter | DispatchState::Superseded => return None,
+    };
+    let cancel_rank = match band {
+        LocalClaimBand::ReservationRecovery => 0,
+        LocalClaimBand::ExpiredLeaseRecovery
+        | LocalClaimBand::AwaitingWake
+        | LocalClaimBand::FreshPending => u8::from(!cancel_requested),
+    };
+    let priority_desc = match band {
+        LocalClaimBand::FreshPending => std::cmp::Reverse(priority),
+        LocalClaimBand::ReservationRecovery
+        | LocalClaimBand::ExpiredLeaseRecovery
+        | LocalClaimBand::AwaitingWake => std::cmp::Reverse(0),
+    };
+    Some(LocalClaimRankKey {
+        physical_tier: u8::from(!quiescent),
+        band,
+        cancel_rank,
+        priority_desc,
+    })
+}
+
+#[cfg(test)]
+mod local_claim_rank_tests {
+    use super::{DispatchState, LocalClaimBand, local_claim_rank_key};
+
+    #[test]
+    fn local_claim_rank_key_orders_bands_and_handles_i64_extremes() {
+        let res = local_claim_rank_key(DispatchState::Reserved, true, false, i64::MIN).unwrap();
+        let rec_cancel = local_claim_rank_key(DispatchState::Leased, true, true, i64::MIN).unwrap();
+        let rec_norm = local_claim_rank_key(DispatchState::Leased, true, false, i64::MAX).unwrap();
+        let wake = local_claim_rank_key(DispatchState::Awaiting, true, false, i64::MAX).unwrap();
+        let pend_max = local_claim_rank_key(DispatchState::Pending, true, false, i64::MAX).unwrap();
+        let pend_min = local_claim_rank_key(DispatchState::Pending, true, false, i64::MIN).unwrap();
+        let occ_res = local_claim_rank_key(DispatchState::Reserved, false, true, i64::MAX).unwrap();
+        assert!(res < rec_cancel);
+        assert!(rec_cancel < rec_norm);
+        assert!(rec_norm < wake);
+        assert!(wake < pend_max);
+        assert!(pend_max < pend_min);
+        assert!(pend_min < occ_res);
+        assert_eq!(res.band, LocalClaimBand::ReservationRecovery);
+        assert!(local_claim_rank_key(DispatchState::DeadLetter, true, false, 0).is_none());
+        assert!(local_claim_rank_key(DispatchState::Superseded, true, false, 0).is_none());
+    }
+}
+
+#[cfg(kani)]
+mod local_claim_rank_proofs {
+    use super::{DispatchState, LocalClaimBand, local_claim_rank_key};
+
+    fn arbitrary_claimable_state() -> DispatchState {
+        match kani::any::<u8>() % 5 {
+            0 => DispatchState::Reserved,
+            1 => DispatchState::ReservationLeased,
+            2 => DispatchState::Leased,
+            3 => DispatchState::Awaiting,
+            _ => DispatchState::Pending,
+        }
+    }
+
+    fn sequential_two_tier_four_band_cmp(
+        a: (DispatchState, bool, bool, i64, u64),
+        b: (DispatchState, bool, bool, i64, u64),
+    ) -> std::cmp::Ordering {
+        let tier = |q: bool| u8::from(!q);
+        let band = |s: DispatchState| match s {
+            DispatchState::Reserved | DispatchState::ReservationLeased => 0u8,
+            DispatchState::Leased => 1u8,
+            DispatchState::Awaiting => 2u8,
+            DispatchState::Pending => 3u8,
+            DispatchState::DeadLetter | DispatchState::Superseded => unreachable!(),
+        };
+        tier(a.1)
+            .cmp(&tier(b.1))
+            .then_with(|| band(a.0).cmp(&band(b.0)))
+            .then_with(|| match band(a.0) {
+                0 => a.4.cmp(&b.4),
+                1 | 2 => b.2.cmp(&a.2).then_with(|| a.4.cmp(&b.4)),
+                _ => {
+                    b.2.cmp(&a.2)
+                        .then_with(|| b.3.cmp(&a.3))
+                        .then_with(|| a.4.cmp(&b.4))
+                }
+            })
+    }
+
+    /// @obligation ingress.single_owner
+    /// @kani default-features=false
+    #[kani::proof]
+    fn local_claim_single_scan_order_matches_two_tier_four_band_selection() {
+        let a_state = arbitrary_claimable_state();
+        let b_state = arbitrary_claimable_state();
+        let a_q = kani::any::<bool>();
+        let b_q = kani::any::<bool>();
+        let a_cancel = kani::any::<bool>();
+        let b_cancel = kani::any::<bool>();
+        let a_prio = kani::any::<i64>();
+        let b_prio = kani::any::<i64>();
+        let a_created = kani::any::<u64>();
+        let b_created = kani::any::<u64>();
+
+        let a_key = local_claim_rank_key(a_state, a_q, a_cancel, a_prio).expect("claimable");
+        let b_key = local_claim_rank_key(b_state, b_q, b_cancel, b_prio).expect("claimable");
+
+        assert_eq!(
+            (a_key, a_created).cmp(&(b_key, b_created)),
+            sequential_two_tier_four_band_cmp(
+                (a_state, a_q, a_cancel, a_prio, a_created),
+                (b_state, b_q, b_cancel, b_prio, b_created),
+            )
+        );
+        assert_eq!(LocalClaimBand::ReservationRecovery as u8, 0);
+        assert_eq!(LocalClaimBand::ExpiredLeaseRecovery as u8, 1);
+        assert_eq!(LocalClaimBand::AwaitingWake as u8, 2);
+        assert_eq!(LocalClaimBand::FreshPending as u8, 3);
+        assert!(local_claim_rank_key(DispatchState::DeadLetter, a_q, a_cancel, a_prio).is_none());
+        assert!(local_claim_rank_key(DispatchState::Superseded, a_q, a_cancel, a_prio).is_none());
     }
 }
 
@@ -2032,6 +2121,7 @@ mod operation_storage_tests {
         for kind in [
             AttemptClosureKind::AllExecutionStopped,
             AttemptClosureKind::ControlledExecutionClosed,
+            AttemptClosureKind::OperatorQuarantined,
         ] {
             let record = AttemptClosureRecord::try_new(
                 PhysicalAttempt {
@@ -2056,6 +2146,7 @@ mod operation_storage_tests {
             let kind_tag = match kind {
                 AttemptClosureKind::AllExecutionStopped => "all_execution_stopped",
                 AttemptClosureKind::ControlledExecutionClosed => "controlled_execution_closed",
+                AttemptClosureKind::OperatorQuarantined => "operator_quarantined",
             };
             // W2 the unique contract sum is also the stored codec: retire the
             // former private duplicate without changing either old tag/byte.

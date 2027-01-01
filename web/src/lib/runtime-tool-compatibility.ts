@@ -1,7 +1,7 @@
 import type { AgentConfig, RuntimeCap } from "./api/types";
 import { isAcpModelSelection } from "./agent-model-selection";
 
-export type ToolRealization = "host_executed" | "provider_server";
+export type ToolRealization = "host_executed" | "provider_server" | "auto_adaptive";
 export type ToolSupport = "supported" | "conditional" | "unavailable";
 
 export interface RuntimeToolCompatibility {

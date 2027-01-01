@@ -111,6 +111,19 @@ pub(super) async fn prepare_runtime_routers(
         &mut base, &resources, &mut cloud, &control, &execution, session,
     )
     .await?;
+    let colocated_auto_permission_resolver: Option<
+        Arc<dyn awaken_ext_permission::AutoPermissionEvaluatorResolver>,
+    > = base.stores.control.as_ref().map(|control_stores| {
+        Arc::new(
+            crate::auto_permission_resolver::PlatformAutoPermissionEvaluatorResolver::new(
+                control_stores.permission_config.clone(),
+                execution.sessions.clone(),
+                control_stores.catalog.clone(),
+                control_stores.credentials.clone(),
+                control_stores.secrets.clone(),
+            ),
+        ) as Arc<dyn awaken_ext_permission::AutoPermissionEvaluatorResolver>
+    });
     let mut routers = finish_process_routers(
         base,
         &resources,
@@ -126,6 +139,7 @@ pub(super) async fn prepare_runtime_routers(
     // Its Runs use the Web provider catalog this process validated their
     // publications against, Cloud routes included.
     routers.colocated_worker.web_search_providers = Some(cloud.web_search_providers.clone());
+    routers.colocated_worker.auto_permission_resolver = colocated_auto_permission_resolver;
     Ok(routers)
 }
 
@@ -717,6 +731,17 @@ async fn assemble_execution_host(
             agent_publications: base.agents.catalog.clone(),
             capture_sink: execution.capture_sink.clone(),
             capture_policy: control.capture_policy.clone(),
+            auto_permission_resolver: base.stores.control.as_ref().map(|control_stores| {
+                Arc::new(
+                    crate::auto_permission_resolver::PlatformAutoPermissionEvaluatorResolver::new(
+                        control_stores.permission_config.clone(),
+                        execution.sessions.clone(),
+                        control_stores.catalog.clone(),
+                        control_stores.credentials.clone(),
+                        control_stores.secrets.clone(),
+                    ),
+                ) as Arc<dyn awaken_ext_permission::AutoPermissionEvaluatorResolver>
+            }),
             admin_tools: control.admin_execs.clone(),
         })
         .await?;
@@ -1026,6 +1051,34 @@ async fn assemble_coordinator(
         &resources.resource_application,
         control.repository_credentials.clone(),
     );
+    let llm_gateway_resolver: Option<
+        Arc<dyn awaken_protocol_llm_gateway::LlmGatewayTargetResolver>,
+    > = if let (Some(control_stores), Some(model_services)) =
+        (base.stores.control.as_ref(), cloud.model_services.as_ref())
+    {
+        Some(Arc::new(
+                crate::llm_gateway::CatalogLlmGatewayTargetResolver::new(
+                    control_stores.catalog.clone(),
+                    control_stores.credentials.clone(),
+                    model_services.publication_resolver.clone(),
+                    cloud.credential_authority.clone(),
+                    cloud.brokered_client.clone().map(|client| {
+                        client
+                            as Arc<
+                                dyn awaken_inference_endpoint::brokered_inference::BrokeredInferenceClient,
+                            >
+                    }),
+                    base.process.model_supply.cloud_models_enabled,
+                ),
+            ))
+    } else {
+        None
+    };
+    let delegated_inference_tokens: Option<
+        Arc<dyn awaken_protocol_llm_gateway::DelegatedInferenceTokenVerifier>,
+    > = Some(Arc::new(
+        awaken_protocol_llm_gateway::DelegatedInferenceTokenStore::new(base.stores.clock.clone()),
+    ));
     awaken_coordinator::build_coordinator_component(awaken_coordinator::CoordinatorDependencies {
         service_lifecycle: base.process.service_lifecycle.clone(),
         lifecycle_delivery: session.lifecycle_delivery,
@@ -1054,6 +1107,17 @@ async fn assemble_coordinator(
         ),
         credential_grants: cloud
             .worker_credential_grants(base.process.model_supply.cloud_models_enabled),
+        worker_permission_evaluator: base.stores.control.as_ref().map(|control_stores| {
+            Arc::new(
+                crate::auto_permission_resolver::PlatformAutoPermissionEvaluatorResolver::new(
+                    control_stores.permission_config.clone(),
+                    execution.sessions.clone(),
+                    control_stores.catalog.clone(),
+                    control_stores.credentials.clone(),
+                    control_stores.secrets.clone(),
+                ),
+            ) as Arc<dyn awaken_dispatch_contract::WorkerPermissionEvaluator>
+        }),
         repository_transport_authorizer: base.process.repository_transport_authorizer.take(),
         worker_directory: base.worker_directory.clone(),
         deployment_application: resources.deployment_application.clone(),
@@ -1068,6 +1132,8 @@ async fn assemble_coordinator(
         relay_destination_authenticator: base.process.relay_destination_authenticator.take(),
         clock: base.stores.clock.clone(),
         org_admission: base.managed_rate_limiter.clone(),
+        llm_gateway_resolver,
+        delegated_inference_tokens,
     })
     .await
     .map_err(|error| format!("build Coordinator component: {error}"))

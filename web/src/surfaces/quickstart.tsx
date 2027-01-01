@@ -9,7 +9,7 @@ import { text as uiText, useTranslationUpdates } from "../i18n";
 // which remains the single owner of draft state, publication review, and the
 // first run. Nothing is created here, so leaving the page loses nothing.
 
-import { Button, Card } from "@awaken/ui";
+import { Button, Card } from "@awaken/ui/core";
 import { useState } from "react";
 import { Link, useNavigate, useParams } from "react-router";
 import QuickstartProgress from "../components/agent/QuickstartProgress";

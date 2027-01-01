@@ -77,6 +77,9 @@ pub struct CoordinatorDependencies {
     pub worker_create_broker_router: Option<Router>,
     /// The issuers of the one Worker credential grant endpoint.
     pub credential_grants: awaken_dispatch_http::WorkerCredentialGrantIssuers,
+    /// Optional remote Worker permission evaluator (`POST /v1/worker/permission/evaluate`).
+    pub worker_permission_evaluator:
+        Option<Arc<dyn awaken_dispatch_contract::WorkerPermissionEvaluator>>,
     pub repository_transport_authorizer:
         Option<Arc<dyn awaken_resource_worker_http::RepositoryTransportAuthorizer>>,
     /// Coordinator-owned Worker identity/incarnation authority. The process
@@ -116,6 +119,14 @@ pub struct CoordinatorDependencies {
     pub clock: Arc<dyn awaken_time::WallClock>,
     /// The Org request limiter every runtime protocol entry admits through.
     pub org_admission: Arc<dyn awaken_tenancy::org_admission::OrgRequestAdmission>,
+    /// Stateless LLM Gateway target resolver (Anthropic `/v1/messages` + OpenAI `/v1/openai/*`).
+    /// When `None`, the routes remain mounted and fail closed (`503`) for live calls while still
+    /// rejecting non-LLM executors (`acp:*`/`a2a:*`) with `400`.
+    pub llm_gateway_resolver:
+        Option<Arc<dyn awaken_protocol_llm_gateway::LlmGatewayTargetResolver>>,
+    /// Optional verifier for scoped ephemeral delegated inference tokens (`aw_inf_`).
+    pub delegated_inference_tokens:
+        Option<Arc<dyn awaken_protocol_llm_gateway::DelegatedInferenceTokenVerifier>>,
 }
 
 /// Complete Coordinator application surface.
@@ -140,6 +151,10 @@ pub struct CoordinatorComponent {
     /// routers. Process composition installs it outside management IAM so the
     /// per-Work bearer is classified before generic API-token authentication.
     pub work_session_access: Arc<awaken_protocol_managed::ManagedWorkSessionAccess>,
+    /// Optional verifier for scoped ephemeral delegated inference tokens (`aw_inf_`),
+    /// installed outside service IAM on the runtime protocol surface.
+    pub delegated_inference_tokens:
+        Option<Arc<dyn awaken_protocol_llm_gateway::DelegatedInferenceTokenVerifier>>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -323,6 +338,7 @@ pub async fn build_coordinator_component(
         worker_relay_targets,
         worker_create_broker_router,
         credential_grants,
+        worker_permission_evaluator,
         repository_transport_authorizer,
         worker_directory,
         deployment_application,
@@ -337,6 +353,8 @@ pub async fn build_coordinator_component(
         relay_destination_authenticator,
         clock,
         org_admission,
+        llm_gateway_resolver,
+        delegated_inference_tokens,
     } = dependencies;
 
     deployment_application.bind_executable_agents(executable_agents);
@@ -363,6 +381,7 @@ pub async fn build_coordinator_component(
             },
         )
     });
+    let client_base_url = ai_sdk_browser_cors.client_base_url().map(str::to_owned);
     let (managed, data, application, worker_transport, dream_application) =
         crate::mount_with_managed_application_access_models_and_dreams(
             execution.clone(),
@@ -390,6 +409,7 @@ pub async fn build_coordinator_component(
                 worker_execution_stops,
                 worker_create_broker_router,
                 credential_grants,
+                worker_permission_evaluator,
                 repository_transport_authorizer,
                 worker_directory,
                 ai_sdk_browser_cors,
@@ -399,6 +419,17 @@ pub async fn build_coordinator_component(
             default_workspace.clone(),
         )
         .await?;
+    let llm_gateway_state = awaken_protocol_llm_gateway::GatewayState::new(
+        llm_gateway_resolver.unwrap_or_else(|| {
+            Arc::new(awaken_protocol_llm_gateway::UnconfiguredLlmGatewayResolver)
+        }),
+        clock.clone(),
+    );
+    let llm_gateway = crate::with_local_workspace_scope(
+        awaken_protocol_llm_gateway::router(llm_gateway_state),
+        default_workspace.clone(),
+    );
+    let data = data.merge(llm_gateway);
     let managed = crate::with_local_workspace_scope(managed, default_workspace.clone());
     let private_router = match service_authenticator {
         Some(authenticator) => private_router.merge(crate::session_credential_rollout::router(
@@ -417,15 +448,18 @@ pub async fn build_coordinator_component(
         environments.session_access(),
         managed_state.clone(),
     );
-    let management_router = management_router(
-        &deployment_application,
+    let management_router = management_router(ManagementRouterInputs {
+        deployments: &deployment_application,
         environments,
-        &dream_application,
-        &application_access,
+        dreams: &dream_application,
+        application_access: &application_access,
         sessions,
         managed_state,
-        default_workspace,
-    );
+        session_application: session_application.clone(),
+        clock: clock.clone(),
+        workspace: default_workspace,
+        client_base_url,
+    });
 
     register_application_access_retention(&service_lifecycle, application_access);
     start_coordinator_services(
@@ -446,44 +480,61 @@ pub async fn build_coordinator_component(
         private_router,
         management_router,
         work_session_access,
+        delegated_inference_tokens,
     })
 }
 
-/// Compose the four existing management surfaces over their exact applications.
-/// Only Deployment/Environment receive the Managed response context; the local
-/// Workspace scope encloses all four, in the same merge order as public startup.
-fn management_router(
-    deployments: &Arc<DeploymentApplication>,
+struct ManagementRouterInputs<'a> {
+    deployments: &'a Arc<DeploymentApplication>,
     environments: Arc<EnvironmentExecutionApplication>,
-    dreams: &Arc<awaken_dream_application::DreamApplication>,
-    application_access: &Arc<ApplicationAccessStore>,
+    dreams: &'a Arc<awaken_dream_application::DreamApplication>,
+    application_access: &'a Arc<ApplicationAccessStore>,
     sessions: Arc<dyn SessionRepository>,
     managed_state: Arc<ManagedState>,
+    session_application: Arc<SessionApplication>,
+    clock: Arc<dyn awaken_time::WallClock>,
     workspace: String,
-) -> Router {
+    client_base_url: Option<String>,
+}
+
+/// Compose the management surfaces over their exact applications.
+/// Only Deployment/Environment receive the Managed response context; the local
+/// Workspace scope encloses all of them, in the same merge order as public startup.
+fn management_router(inputs: ManagementRouterInputs<'_>) -> Router {
     let managed = awaken_protocol_managed::with_managed_response_context(
-        awaken_protocol_managed::deployments_router(deployments.clone()).merge(
+        awaken_protocol_managed::deployments_router(inputs.deployments.clone()).merge(
             awaken_protocol_managed::environment_work_router(
-                environments.work_queries(),
-                environments.work_consumer(),
-                environments.work_metadata(),
-                environments.session_work_leases(),
+                inputs.environments.work_queries(),
+                inputs.environments.work_consumer(),
+                inputs.environments.work_metadata(),
+                inputs.environments.session_work_leases(),
             ),
         ),
     );
     crate::with_local_workspace_scope(
         managed
-            .merge(awaken_protocol_awaken::dream_policy_router(dreams.clone()))
-            .merge(crate::application_access::router(
-                application_access.clone(),
-                sessions.clone(),
+            .merge(awaken_protocol_awaken::dream_policy_router(
+                inputs.dreams.clone(),
             ))
-            .merge(crate::client_tokens::router(
-                application_access.clone(),
-                sessions,
-                managed_state,
+            .merge(crate::application_access::router(
+                inputs.application_access.clone(),
+                inputs.sessions.clone(),
+            ))
+            .merge(crate::client_tokens::router_with_client_base_url(
+                inputs.application_access.clone(),
+                inputs.sessions.clone(),
+                inputs.managed_state.clone(),
+                inputs.client_base_url.clone(),
+            ))
+            .merge(crate::client_sessions::router_with_client_base_url(
+                inputs.application_access.clone(),
+                inputs.sessions,
+                inputs.managed_state,
+                inputs.session_application,
+                inputs.clock,
+                inputs.client_base_url,
             )),
-        workspace,
+        inputs.workspace,
     )
 }
 
@@ -576,6 +627,36 @@ mod tests {
             _lifecycle: DeploymentLifecycleFact,
         ) -> Result<ScheduledRunClaimOutcome, DeploymentRepositoryError> {
             unreachable!("restore never claims scheduled work")
+        }
+
+        async fn claim_pending_run_lease(
+            &self,
+            _run_id: &str,
+            _owner: &str,
+            _now_ms: u64,
+            _lease_until_ms: u64,
+        ) -> Result<awaken_deployment_contract::PendingRunLeaseOutcome, DeploymentRepositoryError>
+        {
+            unreachable!("restore never claims pending run leases")
+        }
+
+        async fn release_pending_run_lease(
+            &self,
+            _run_id: &str,
+            _owner: &str,
+            _fencing_token: awaken_lease_contract::fence::Epoch,
+        ) -> Result<(), DeploymentRepositoryError> {
+            unreachable!("restore never releases pending run leases")
+        }
+
+        async fn finish_leased_deployment_run(
+            &self,
+            _run: DeploymentRunView,
+            _owner: &str,
+            _fencing_token: awaken_lease_contract::fence::Epoch,
+            _lifecycle: Option<DeploymentLifecycleFact>,
+        ) -> Result<DeploymentWriteOutcome, DeploymentRepositoryError> {
+            unreachable!("restore never finishes leased runs")
         }
     }
 

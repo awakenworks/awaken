@@ -306,10 +306,26 @@ mod tests {
             session_configuration: Default::default(),
         };
         let mut agy_launch = AcpLaunch::from_catalog(agy, &agy_model, None, &[]).unwrap();
+        assert_eq!(
+            agy_launch.argv,
+            vec!["agy".to_string(), "acp".to_string(), "--stdio".to_string()],
+            "U2a default AGY launch omits unattended bypass so interactive Chat can approve tools"
+        );
         agy_launch.project_reasoning_effort(agy, "low");
         agy_launch.project_reasoning_effort(agy, "high"); // must not overwrite
-        agy_launch.project_unattended_mode(agy); // LaunchArgs -> no session_mode
+        agy_launch.project_unattended_mode(agy); // LaunchArgs -> appends flag, no session_mode
+        agy_launch.project_unattended_mode(agy); // idempotent: no duplicate flag
         assert!(agy_launch.session_mode.is_none());
+        assert_eq!(
+            agy_launch.argv,
+            vec![
+                "agy".to_string(),
+                "acp".to_string(),
+                "--stdio".to_string(),
+                "--dangerously-skip-permissions".to_string(),
+            ],
+            "U2b projecting unattended mode on AGY appends its declared LaunchArgs once"
+        );
         assert!(
             agy_launch
                 .session_config_options
@@ -325,7 +341,9 @@ mod tests {
             "U2 explicit option is preserved"
         );
 
-        // U3: Claude unattended policy maps to SessionMode("bypassPermissions").
+        // U3: Claude unattended policy maps to SessionMode("bypassPermissions")
+        // and capability-checked projection fails closed when the live adapter
+        // does not advertise that mode (no silent fallback).
         let claude = acp_cli("claude").unwrap();
         let claude_model = ResolvedModel::managed(
             "https://api.anthropic.com/v1",
@@ -335,7 +353,43 @@ mod tests {
         );
         let mut claude_launch =
             AcpLaunch::from_catalog(claude, &claude_model, Some(200_000), &[]).unwrap();
-        claude_launch.project_unattended_mode(claude);
+        assert!(claude_launch.session_mode.is_none());
+        let missing_mode_caps = awaken_acp_contract::NegotiatedAcpCapabilities {
+            protocol_version: "1".into(),
+            load_session: false,
+            prompt_image: false,
+            prompt_audio: false,
+            prompt_embedded_context: false,
+            mcp_http: false,
+            mcp_sse: false,
+            session_list: false,
+            modes: vec![awaken_acp_contract::AcpSessionModeDescriptor {
+                native_id: "default".into(),
+                name: "Default".into(),
+                description: None,
+                current: true,
+            }],
+            config_options: Vec::new(),
+        };
+        assert!(
+            claude_launch
+                .project_unattended_mode_with_capabilities(claude, Some(&missing_mode_caps))
+                .is_err(),
+            "U3a unadvertised unattended session_mode must fail closed"
+        );
+        assert!(claude_launch.session_mode.is_none());
+        let advertised_mode_caps = awaken_acp_contract::NegotiatedAcpCapabilities {
+            modes: vec![awaken_acp_contract::AcpSessionModeDescriptor {
+                native_id: "bypassPermissions".into(),
+                name: "Bypass".into(),
+                description: None,
+                current: false,
+            }],
+            ..missing_mode_caps
+        };
+        claude_launch
+            .project_unattended_mode_with_capabilities(claude, Some(&advertised_mode_caps))
+            .unwrap();
         assert_eq!(
             claude_launch.session_mode.as_deref(),
             Some("bypassPermissions")
@@ -352,5 +406,137 @@ mod tests {
                 .any(|e| e.name == "OPENAI_BASE_URL")
         );
         assert!(openclaw_launch.env.iter().any(|e| e.name == "OPENAI_MODEL"));
+    }
+
+    #[test]
+    fn unattended_mode_projection_decision_table_is_data_driven_and_fails_closed() {
+        // Decision table for `project_unattended_mode_with_capabilities`:
+        // | Rule | policy      | caller session_mode | negotiated caps      | Result |
+        // | D1   | SessionMode | None                | None                 | Ok, sets mode |
+        // | D2   | SessionMode | None                | Some(advertised)     | Ok, sets mode |
+        // | D3   | SessionMode | None                | Some(not advertised) | Err, unchanged |
+        // | D4   | SessionMode | Some("plan")        | Some(not advertised) | Ok, keeps "plan" |
+        // | D5   | LaunchArgs  | None                | Some(empty modes)    | Ok, appends flags once |
+        // | D6   | None        | None                | Some(empty modes)    | Ok, no-op |
+        // | D7   | relabeled id (data-driven negative control): policy datum, not cli.id, decides |
+        let empty_caps = awaken_acp_contract::NegotiatedAcpCapabilities {
+            protocol_version: "1".into(),
+            load_session: false,
+            prompt_image: false,
+            prompt_audio: false,
+            prompt_embedded_context: false,
+            mcp_http: false,
+            mcp_sse: false,
+            session_list: false,
+            modes: Vec::new(),
+            config_options: Vec::new(),
+        };
+        let advertised_caps = awaken_acp_contract::NegotiatedAcpCapabilities {
+            modes: vec![awaken_acp_contract::AcpSessionModeDescriptor {
+                native_id: "bypassPermissions".into(),
+                name: "Bypass".into(),
+                description: None,
+                current: false,
+            }],
+            ..empty_caps.clone()
+        };
+
+        let claude = *acp_cli("claude").unwrap();
+        let claude_model = ResolvedModel::managed(
+            "https://api.anthropic.com/v1",
+            "claude-sonnet-4-5",
+            Some(crate::ProcessSecretRequirement::new("secret://ant")),
+            None,
+        );
+
+        // D1: negotiated = None -> projects SessionMode directly
+        let mut d1 = AcpLaunch::from_catalog(&claude, &claude_model, None, &[]).unwrap();
+        d1.project_unattended_mode_with_capabilities(&claude, None)
+            .unwrap();
+        assert_eq!(d1.session_mode.as_deref(), Some("bypassPermissions"), "D1");
+
+        // D2: negotiated advertises mode -> projects SessionMode
+        let mut d2 = AcpLaunch::from_catalog(&claude, &claude_model, None, &[]).unwrap();
+        d2.project_unattended_mode_with_capabilities(&claude, Some(&advertised_caps))
+            .unwrap();
+        assert_eq!(d2.session_mode.as_deref(), Some("bypassPermissions"), "D2");
+
+        // D3: negotiated omits mode -> fails closed without mutating launch
+        let mut d3 = AcpLaunch::from_catalog(&claude, &claude_model, None, &[]).unwrap();
+        let err = d3
+            .project_unattended_mode_with_capabilities(&claude, Some(&empty_caps))
+            .unwrap_err();
+        assert!(err.0.contains("unattended_session_mode_unsupported"), "D3");
+        assert!(d3.session_mode.is_none(), "D3");
+
+        // D4: caller already pinned explicit session_mode -> preserved even when
+        // unattended mode is not advertised
+        let mut d4 = AcpLaunch::from_catalog(&claude, &claude_model, None, &[]).unwrap();
+        d4.session_mode = Some("plan".into());
+        d4.project_unattended_mode_with_capabilities(&claude, Some(&empty_caps))
+            .unwrap();
+        assert_eq!(d4.session_mode.as_deref(), Some("plan"), "D4");
+
+        // D5: LaunchArgs succeeds with empty negotiated modes and is idempotent
+        let agy = *acp_cli("agy").unwrap();
+        let agy_model = ResolvedModel::backend_owned(
+            awaken_runtime_contract::resolved::BackendModelSelection::Default,
+            "",
+            "agy",
+            "1.5.25",
+            "fp",
+            Default::default(),
+        );
+        let mut d5 = AcpLaunch::from_catalog(&agy, &agy_model, None, &[]).unwrap();
+        d5.project_unattended_mode_with_capabilities(&agy, Some(&empty_caps))
+            .unwrap();
+        d5.project_unattended_mode_with_capabilities(&agy, Some(&empty_caps))
+            .unwrap();
+        assert_eq!(
+            d5.argv
+                .iter()
+                .filter(|arg| arg.as_str() == "--dangerously-skip-permissions")
+                .count(),
+            1,
+            "D5"
+        );
+        assert!(d5.session_mode.is_none(), "D5");
+
+        // D6: None policy leaves argv and session_mode untouched
+        let gemini = *acp_cli("gemini").unwrap();
+        let gemini_model = ResolvedModel::managed(
+            "https://generativelanguage.googleapis.com",
+            "gemini-2.5-pro",
+            Some(crate::ProcessSecretRequirement::new("secret://gem")),
+            None,
+        );
+        let mut d6 = AcpLaunch::from_catalog(&gemini, &gemini_model, None, &[]).unwrap();
+        let before_argv = d6.argv.clone();
+        d6.project_unattended_mode_with_capabilities(&gemini, Some(&empty_caps))
+            .unwrap();
+        assert_eq!(d6.argv, before_argv, "D6");
+        assert!(d6.session_mode.is_none(), "D6");
+
+        // D7: negative control — relabeling cli.id never changes policy projection
+        let mut relabeled_none = gemini;
+        relabeled_none.id = "agy";
+        let mut d7_none =
+            AcpLaunch::from_catalog(&relabeled_none, &gemini_model, None, &[]).unwrap();
+        let d7_before = d7_none.argv.clone();
+        d7_none.project_unattended_mode(&relabeled_none);
+        assert_eq!(d7_none.argv, d7_before, "D7a id alone grants no flag");
+
+        let mut relabeled_launch_args = agy;
+        relabeled_launch_args.id = "custom";
+        let mut d7_args =
+            AcpLaunch::from_catalog(&relabeled_launch_args, &agy_model, None, &[]).unwrap();
+        d7_args.project_unattended_mode(&relabeled_launch_args);
+        assert!(
+            d7_args
+                .argv
+                .iter()
+                .any(|arg| arg == "--dangerously-skip-permissions"),
+            "D7b policy datum drives projection regardless of cli.id"
+        );
     }
 }

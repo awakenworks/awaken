@@ -15,6 +15,7 @@ import Anthropic from '@anthropic-ai/sdk';
 // @ts-ignore -- shared JavaScript harness intentionally serves TS scenarios.
 import {
   FAKE_KEY,
+  RECOVERY_CONVERGENCE_TIMEOUT_MS,
   realServerEnv,
   spawnServer,
   stopServer,
@@ -468,7 +469,7 @@ async function main(): Promise<void> {
         observed.child?.status === 'running' && observed.child.active_attempt_epoch !== null
         && observed.arrivals === priorChildArrivals + 1,
       'the exact Session child slot and in-flight provider request before SIGKILL',
-      { timeoutMs: 15_000, pollMs: 20 },
+      { timeoutMs: RECOVERY_CONVERGENCE_TIMEOUT_MS, pollMs: 20 },
     ) as { child: DispatchRow };
     const unknownStateDatabase = sqliteDatabaseForThread(
       storage, unknownChild.thread_id, 'runtime_state_command',
@@ -494,7 +495,7 @@ async function main(): Promise<void> {
         && row.lease_epoch > unknownChild.lease_epoch
         && row.active_attempt_epoch === unknownChild.active_attempt_epoch,
       'the replacement claim to retain the exact unconfirmed child attempt',
-      { timeoutMs: 10_000, pollMs: 20 },
+      { timeoutMs: RECOVERY_CONVERGENCE_TIMEOUT_MS, pollMs: 20 },
     ) as DispatchRow;
     assert.equal(fencedChild.thread_id, unknownChild.thread_id,
       'the unknown child keeps its stable Run/thread identity');

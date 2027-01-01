@@ -1,4 +1,5 @@
 //! The one Work-backend PostgreSQL fixture for unit and port-conformance callers.
+#![allow(unreachable_pub)]
 
 use std::str::FromStr as _;
 

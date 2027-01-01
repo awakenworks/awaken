@@ -24,8 +24,8 @@ use awaken_mcp_wire::{
     McpToolDefinition, TaskIdParams, TaskMetadata,
 };
 use serde_json::Value;
-use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::process::{Child, Command};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
+use tokio::process::{Child, ChildStderr, Command};
 use tokio::sync::{Mutex, broadcast, mpsc};
 
 use crate::jsonrpc::{JsonRpcPeer, ServerRequestHandler};
@@ -40,6 +40,87 @@ use crate::types::{
 /// Per-request timeout used when a caller does not supply one.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Maximum bytes retained from a spawned MCP subprocess's stderr stream.
+/// Draining stderr continuously prevents the OS pipe buffer (64 KiB on Linux)
+/// from stalling the child while capping host memory against stderr floods.
+const MAX_STDERR_RING_BYTES: usize = 8 * 1024;
+
+fn configure_process_group(command: &mut Command) {
+    #[cfg(not(unix))]
+    let _ = command;
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.as_std_mut().process_group(0);
+    }
+}
+
+/// Reaps the entire spawned MCP subprocess group (including grandchildren
+/// spawned by wrapper launchers like `npx`, `uvx`, or `sh -c`) on drop or
+/// explicit `stop()`.
+struct ProcessGroupGuard {
+    #[cfg(unix)]
+    group: Option<nix::unistd::Pid>,
+}
+
+impl ProcessGroupGuard {
+    fn new(pid: Option<u32>) -> Self {
+        #[cfg(not(unix))]
+        let _ = pid;
+        Self {
+            #[cfg(unix)]
+            group: pid
+                .and_then(|value| i32::try_from(value).ok())
+                .map(nix::unistd::Pid::from_raw),
+        }
+    }
+
+    fn kill_tree(&self) {
+        #[cfg(unix)]
+        if let Some(group) = self.group {
+            let _ = nix::sys::signal::killpg(group, nix::sys::signal::Signal::SIGKILL);
+        }
+    }
+}
+
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        self.kill_tree();
+    }
+}
+
+struct AbortOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+fn spawn_bounded_stderr_drain(mut stderr: ChildStderr) -> AbortOnDrop {
+    let handle = tokio::spawn(async move {
+        let mut ring = std::collections::VecDeque::<u8>::with_capacity(MAX_STDERR_RING_BYTES);
+        let mut buf = [0_u8; 4096];
+        while let Ok(read) = stderr.read(&mut buf).await {
+            if read == 0 {
+                break;
+            }
+            let slice = &buf[..read];
+            if slice.len() >= MAX_STDERR_RING_BYTES {
+                ring.clear();
+                ring.extend(&slice[slice.len() - MAX_STDERR_RING_BYTES..]);
+            } else {
+                let overflow = (ring.len() + slice.len()).saturating_sub(MAX_STDERR_RING_BYTES);
+                if overflow > 0 {
+                    ring.drain(..overflow);
+                }
+                ring.extend(slice);
+            }
+        }
+    });
+    AbortOnDrop(handle.abort_handle())
+}
+
 /// A stdio-spawned MCP server connection presented as an [`McpToolTransport`].
 pub struct StdioTransport {
     peer: JsonRpcPeer,
@@ -48,6 +129,11 @@ pub struct StdioTransport {
     /// The child is kept alive here (its stdio is owned by the peer's tasks);
     /// `kill_on_drop` reaps it when this transport is dropped.
     child: Option<Mutex<Child>>,
+    /// Dedicated process-group guard so dropping or stopping the transport
+    /// kills grandchild processes (e.g. `npx`/`uvx`/`sh -c`) as well.
+    process_group: Option<ProcessGroupGuard>,
+    /// Background task draining child stderr into a bounded ring buffer.
+    _stderr_drain: Option<AbortOnDrop>,
     /// Typed notification sinks fed by the background router.
     sinks: Arc<NotificationSinks>,
     /// Allocates a unique `progressToken` per progress-tracked call.
@@ -121,14 +207,17 @@ impl StdioTransport {
         cmd.args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
+            .stderr(Stdio::piped())
             .kill_on_drop(true);
+        configure_process_group(&mut cmd);
         for (key, value) in env {
             cmd.env(key, value);
         }
         let mut child = cmd.spawn().map_err(|e| {
             McpTransportError::TransportError(format!("failed to spawn '{command}': {e}"))
         })?;
+        let process_group = ProcessGroupGuard::new(child.id());
+        let stderr_drain = child.stderr.take().map(spawn_bounded_stderr_drain);
         let stdout = child
             .stdout
             .take()
@@ -138,7 +227,17 @@ impl StdioTransport {
             .take()
             .ok_or_else(|| McpTransportError::TransportError("child has no stdin".to_string()))?;
 
-        Self::initialize_stream(stdout, stdin, Some(child), config, timeout, request_handler).await
+        Self::initialize_stream(
+            stdout,
+            stdin,
+            Some(child),
+            Some(process_group),
+            stderr_drain,
+            config,
+            timeout,
+            request_handler,
+        )
+        .await
     }
 
     /// Connect MCP over an already-attached duplex process stream.
@@ -157,13 +256,26 @@ impl StdioTransport {
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         let (reader, writer) = tokio::io::split(stream);
-        Self::initialize_stream(reader, writer, None, config, timeout, request_handler).await
+        Self::initialize_stream(
+            reader,
+            writer,
+            None,
+            None,
+            None,
+            config,
+            timeout,
+            request_handler,
+        )
+        .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn initialize_stream<R, W>(
         reader: R,
         writer: W,
         child: Option<Child>,
+        process_group: Option<ProcessGroupGuard>,
+        stderr_drain: Option<AbortOnDrop>,
         config: Option<Value>,
         timeout: Duration,
         request_handler: Option<Arc<dyn ServerRequestHandler>>,
@@ -180,6 +292,8 @@ impl StdioTransport {
             timeout,
             tool_call_timeout: timeout,
             child: child.map(Mutex::new),
+            process_group,
+            _stderr_drain: stderr_drain,
             sinks,
             next_progress_token: AtomicI64::new(1),
             task_tools_call: AtomicBool::new(false),
@@ -232,15 +346,18 @@ impl StdioTransport {
         self
     }
 
-    /// Terminate the child process.
+    /// Terminate the child process and its entire spawned process group.
     pub async fn stop(&self) -> Result<(), McpTransportError> {
+        if let Some(group) = &self.process_group {
+            group.kill_tree();
+        }
         match &self.child {
-            Some(child) => child
-                .lock()
-                .await
-                .kill()
-                .await
-                .map_err(|e| McpTransportError::TransportError(e.to_string())),
+            Some(child) => {
+                let mut child = child.lock().await;
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+                Ok(())
+            }
             None => Ok(()),
         }
     }
@@ -708,5 +825,117 @@ mod stream_tests {
             awaken_mcp_wire::TaskStatus::Cancelled,
             "S1/E3"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stdio_drop_and_stop_reap_grandchild_process_tree() {
+        // Non-LLM F1 (Claude Code / MCP SDK zombie process multiplication):
+        // Wrapper launchers (`npx`, `uvx`, `sh -c`) spawn grandchild processes.
+        // Both `stop()` and `drop()` must reap the ENTIRE process group so no
+        // grandchild survives as an orphan with PPID=1.
+        for use_explicit_stop in [false, true] {
+            let pid_file = std::env::temp_dir().join(format!(
+                "awaken-mcp-grandchild-{}-{}.pid",
+                std::process::id(),
+                use_explicit_stop
+            ));
+            let _ = std::fs::remove_file(&pid_file);
+            let script = format!(
+                r#"sleep 60 &
+echo $! > "{pid_path}"
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":"2025-06-18","serverInfo":{{"name":"tree","version":"1"}},"capabilities":{{}}}}}}'
+      ;;
+  esac
+done"#,
+                pid_path = pid_file.display()
+            );
+
+            let transport = StdioTransport::connect(
+                "/bin/sh",
+                &["-c".to_string(), script],
+                Duration::from_secs(5),
+            )
+            .await
+            .expect("handshake succeeds");
+
+            let grandchild_pid: i32 = tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    if let Ok(text) = std::fs::read_to_string(&pid_file)
+                        && let Ok(pid) = text.trim().parse::<i32>()
+                    {
+                        return pid;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("grandchild pid recorded");
+            let _ = std::fs::remove_file(&pid_file);
+
+            let pid = nix::unistd::Pid::from_raw(grandchild_pid);
+            assert!(
+                nix::sys::signal::kill(pid, None).is_ok(),
+                "grandchild {grandchild_pid} should be alive while transport is open"
+            );
+
+            if use_explicit_stop {
+                transport.stop().await.expect("stop succeeds");
+            }
+            drop(transport);
+
+            // Wait boundedly for OS process-group reaping to finish.
+            let reaped = tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    match nix::sys::signal::kill(pid, None) {
+                        Err(nix::errno::Errno::ESRCH) => return true,
+                        _ => tokio::task::yield_now().await,
+                    }
+                }
+            })
+            .await
+            .unwrap_or(false);
+            assert!(
+                reaped,
+                "grandchild {grandchild_pid} must be reaped (explicit_stop={use_explicit_stop})"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stdio_bounded_stderr_drain_survives_multi_megabyte_flood() {
+        // Non-LLM F1 (stderr pipe buffer deadlock / OOM):
+        // A chatty MCP server writing >2 MiB to stderr (far exceeding the 64 KiB
+        // OS pipe buffer) must never stall handshake or tools/list.
+        let script = r#"
+dd if=/dev/zero bs=4096 count=512 2>/dev/null | tr '\0' 'E' >&2
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","serverInfo":{"name":"noisy","version":"1"},"capabilities":{}}}'
+      ;;
+    *'"method":"tools/list"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"tools":[]}}'
+      ;;
+  esac
+done
+"#;
+        let transport = StdioTransport::connect(
+            "/bin/sh",
+            &["-c".to_string(), script.to_string()],
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("handshake survives 2 MiB stderr flood");
+        let tools = transport
+            .list_tools()
+            .await
+            .expect("tools/list succeeds after stderr flood");
+        assert!(tools.is_empty());
+        transport.stop().await.expect("stop cleans up");
     }
 }

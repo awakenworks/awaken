@@ -475,6 +475,7 @@ fn project_deployment(view: DeploymentView, now_ms: u64) -> Result<Deployment, W
         id: view.id,
         object_type: "deployment",
         agent: crate::types::agent::AgentReference::new(record.agent.id, record.agent.version),
+        async_tools: crate::types::SessionAsyncTools::Disabled {},
         budget: record
             .budget_max_list_cost_minor
             .map(crate::types::BudgetLimit::from_minor),
@@ -557,11 +558,26 @@ fn validate_durable_resources(resources: &[ResourceInput]) -> Result<(), WireErr
     Ok(())
 }
 
+fn validate_async_tools(
+    async_tools: Option<crate::types::SessionAsyncTools>,
+) -> Result<(), WireError> {
+    if matches!(
+        async_tools,
+        Some(crate::types::SessionAsyncTools::Enabled {})
+    ) {
+        return Err(invalid(
+            "async_tools enabled is not supported on this service",
+        ));
+    }
+    Ok(())
+}
+
 async fn create_deployment(
     State(application): State<Arc<DeploymentApplication>>,
     RequiredWorkspaceScope(scope): RequiredWorkspaceScope,
     ManagedJson(params): ManagedJson<DeploymentCreateParams>,
 ) -> Result<Json<Deployment>, WireError> {
+    validate_async_tools(params.async_tools)?;
     validate_initial_events(&params.initial_events)?;
     validate_durable_resources(&params.resources)?;
     let command = CreateDeploymentCommand {
@@ -713,6 +729,7 @@ async fn update_deployment(
     RequiredWorkspaceScope(scope): RequiredWorkspaceScope,
     ManagedJson(params): ManagedJson<DeploymentUpdateParams>,
 ) -> Result<Json<Deployment>, WireError> {
+    validate_async_tools(params.async_tools)?;
     if let Some(events) = &params.initial_events {
         validate_initial_events(events)?;
     }

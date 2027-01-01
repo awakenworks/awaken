@@ -65,15 +65,20 @@ fn commit_task(
 }
 
 /// SQLite witness: while `first`'s commit waits on the database lock held by
-/// a third connection, a read through `second` must complete. A handle that
-/// shares `first`'s one connection queues behind it and cannot.
+/// a third connection, a deferred read transaction (`BEGIN` via
+/// `count_environment_phase`) through `second` must acquire its own writer
+/// connection and complete without needing the SQLite write lock. A handle that
+/// shares `first`'s one writer connection queues behind it and cannot.
 async fn second_client_reaches_database_while_first_waits(
     second: &dyn SessionStore,
-    race: &IndependentRace,
+    _race: &IndependentRace,
 ) -> bool {
-    tokio::time::timeout(Duration::from_secs(3), second.get(&race.session_id))
-        .await
-        .is_ok_and(|read| read.is_ok())
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        second.count_environment_phase(awaken_session_contract::SessionEnvironmentPhase::Resident),
+    )
+    .await
+    .is_ok_and(|read| read.is_ok())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -156,7 +161,15 @@ async fn sqlite_shared_handle_serialises_before_the_database() {
     );
     assert!(
         !second_client_reaches_database_while_first_waits(shared.as_ref(), &race).await,
-        "NC1 the witness detects a shared connection"
+        "NC1 the witness detects a shared writer connection"
+    );
+    // Pure WAL reads on the shared handle use the dedicated reader pool and
+    // still succeed concurrently while the writer connection is blocked.
+    assert!(
+        tokio::time::timeout(Duration::from_secs(3), shared.get(&race.session_id))
+            .await
+            .is_ok_and(|read| read.is_ok()),
+        "NC1 WAL reader pool still serves concurrent pure reads on a shared handle"
     );
     let second = commit_task(shared.clone(), race.commands[1].mutation.clone(), None);
     lock.rollback().await.expect("release the database lock");

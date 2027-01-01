@@ -29,6 +29,7 @@ mod model_routing;
 pub mod operator_input;
 pub mod pause;
 pub mod permission;
+pub mod permission_evaluation;
 pub mod plugin;
 pub mod resilience;
 pub mod resolution;

@@ -1,3 +1,5 @@
+// @formal surface requirement=product.admin_console.console_workflows
+// @formal reason: Embedded admin-plane migration bundle DDL registry enforcing portable secret-free table schemas across SQLite and PostgreSQL.
 //! The admin-config schema (ADR-0043). One portable [`MigrationBundle`] under
 //! the `admin` namespace with its own ledger, covering the aggregates the admin
 //! plane itself authors (inference profiles, webhook endpoints, and resource
@@ -209,6 +211,11 @@ pub(crate) fn converged_admin_bundle() -> Result<MigrationBundle, MigrationError
                 3,
                 "Workspace telemetry narrowing beneath the deployment capture ceiling",
                 include_str!("migrations/V0003__workspace_telemetry_configuration.sql").trim(),
+            )?,
+            Migration::new(
+                4,
+                "Workspace permission evaluation configuration",
+                include_str!("migrations/V0004__workspace_permission_configuration.sql").trim(),
             )?,
         ],
     )

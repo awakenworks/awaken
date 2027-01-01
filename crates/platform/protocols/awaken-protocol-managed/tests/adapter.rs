@@ -2729,6 +2729,7 @@ async fn create_session_defaults_to_empty_surface() {
         [
             "agent",
             "archived_at",
+            "async_tools",
             "budget",
             "created_at",
             "environment_id",

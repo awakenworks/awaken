@@ -52,6 +52,26 @@ pub(super) struct PhysicalAttemptRequest<'a> {
     pub execution_capacity: Option<&'a ExecutionCapacity>,
 }
 
+async fn defer_blocked_physical_attempt<S: Dispatch + 'static>(
+    store: &S,
+    claim: &RunClaim,
+    thread_id: &awaken_agent_contract::agent::thread::Id,
+) -> Result<(), Error> {
+    let retry_after = crate::pool::blocked_predecessor_retry_backoff(claim.epoch);
+    if claim.epoch >= crate::pool::BLOCKED_PREDECESSOR_HINT_ATTEMPT {
+        tracing::warn!(
+            run_id = %claim.run_id.0,
+            thread_id = %thread_id.0,
+            owner = %claim.owner,
+            epoch = claim.epoch,
+            retry_delay_ms = retry_after.as_millis(),
+            hint = "predecessor physical attempt remains occupied; if the owning worker is dead and effects can remain Indeterminate, retire it via POST /v1/durable/threads/{thread}/runs/{run_id}/retire-quarantined-attempt",
+            "physical attempt admission blocked by predecessor; deferring with escalated backoff"
+        );
+    }
+    crate::pool::defer_failed_claim(store, claim, retry_after.as_millis() as u64).await
+}
+
 impl<S: Dispatch + 'static> DispatchWorker<S> {
     /// Cross exactly one physical model/tool/Sandbox attempt boundary.
     ///
@@ -205,10 +225,12 @@ impl<S: Dispatch + 'static> DispatchWorker<S> {
                 // the retry budget, while one that never closes spends it; the
                 // budget never ends a Run over an occupied slot, only the
                 // slot's process-end evidence or operator quarantine does.
-                let retry_after_ms =
-                    crate::pool::claim_failure_backoff(claim.epoch).as_millis() as u64;
-                crate::pool::defer_failed_claim(self.store.as_ref(), &claim, retry_after_ms)
-                    .await?;
+                defer_blocked_physical_attempt(
+                    self.store.as_ref(),
+                    &claim,
+                    claimed.request.thread_id(),
+                )
+                .await?;
                 return Ok(PhysicalAttemptOutcome::Deferred);
             }
             AttemptAdmission::Fenced => {
@@ -397,9 +419,13 @@ struct UnconfirmedQuiescence {
 ///
 /// Deliberately omits `mark_uncertain()` and takes no logical `RunState`/`Error`
 /// so the worker host cannot conflate logical or `ResponseOnly` `Indeterminate`
-/// outcomes with physical uncertainty or short-circuit participant draining in
-/// `AttemptQuiescence::close_and_wait()`. Physical uncertainty is owned solely
-/// by executors and RAII guards (e.g. `OpaqueTurnGuard`, `observe_return`).
+/// outcomes with physical uncertainty. `AttemptQuiescence::close_and_wait()`
+/// always drains owned local participants before deciding whether to mint a
+/// [`QuiescenceProof`]: `Opaque` uncertainty or an unfinished/dropped participant
+/// withholds the proof (retaining the physical slot fail-closed), while
+/// `ResponseOnly` closes new local entry (`permits_execution() == false`) and
+/// still permits `StructuredReturnObserved` ACK once all local participants
+/// cleanly return (ADR-0024).
 struct QuiescenceGate {
     quiescence: AttemptQuiescence,
 }

@@ -27,6 +27,8 @@ use serde_json::{Value, json};
 
 use crate::erasure::erase_for;
 
+mod bocha;
+pub use bocha::BochaSearchProvider;
 mod brave;
 pub use brave::BraveSearchProvider;
 mod compiler;
@@ -44,6 +46,8 @@ pub use configuration::{
 };
 mod duckduckgo;
 pub use duckduckgo::DuckDuckGoProvider;
+mod extract;
+pub use extract::{ExtractedWebContent, WebFetchExtractMode, extract_web_content};
 mod managed;
 #[allow(unused_imports)]
 pub use managed::managed_web_route_ref;
@@ -55,12 +59,31 @@ mod configured_fetch;
 mod content_budget;
 use configured_fetch::{ConfiguredFetchTarget, RoutedWebFetchTool};
 mod providers;
+mod routing;
+pub use routing::{
+    AUTO_PROVIDER_ID, ActiveModelRoute, AutoFetchProviderOverrides, AutoSearchProviderOverrides,
+    AutoWebFetchOptions, AutoWebSearchOptions, NativeDomainEnforcement, NativeWebCapabilities,
+    OpenAiWebSearchOverrides, WebFallbackReason, WebRoutingDecision, decide_auto_fetch,
+    decide_auto_search, native_web_capabilities,
+};
+mod safety;
+pub use safety::{
+    ContentScreeningDecision, DefaultWebContentScreener, WebContentSafetyCategory,
+    WebContentSafetyMode, WebContentSafetySeverity, WebContentSafetySignal, WebContentScreener,
+    WebContentScreeningInput,
+};
+mod searxng;
+pub use searxng::SearxngSearchProvider;
+mod serper;
+pub use serper::SerperSearchProvider;
 mod sources;
+mod tavily;
 pub use providers::AwakenDirectFetchProvider;
 use providers::{
-    ProviderServerWebFetchTool, blocking, native_server_search_descriptors,
+    ProviderServerWebFetchTool, native_server_search_descriptors,
     openrouter_server_fetch_descriptor, openrouter_server_search_descriptor,
 };
+pub use tavily::TavilySearchProvider;
 
 pub const WEB_SEARCH_PLUGIN_ID: &str = "web_search";
 pub const WEB_SEARCH_TOOL_ID: &str = "web_search";
@@ -68,6 +91,10 @@ pub const WEB_FETCH_PLUGIN_ID: &str = "web_fetch";
 pub const WEB_FETCH_TOOL_ID: &str = "web_fetch";
 pub const DUCKDUCKGO_PROVIDER_ID: &str = "duckduckgo";
 pub const BRAVE_PROVIDER_ID: &str = "brave";
+pub const TAVILY_PROVIDER_ID: &str = "tavily";
+pub const BOCHA_PROVIDER_ID: &str = "bocha";
+pub const SERPER_PROVIDER_ID: &str = "serper";
+pub const SEARXNG_PROVIDER_ID: &str = "searxng";
 pub const AWAKEN_DIRECT_PROVIDER_ID: &str = "awaken-direct";
 pub const OPENROUTER_PROVIDER_ID: &str = "openrouter";
 pub const OPENAI_PROVIDER_ID: &str = "openai";
@@ -80,6 +107,52 @@ pub const AWAKEN_CLOUD_PROVIDER_ID: &str = "awaken-cloud";
 
 /// Cap on fetched bytes so a huge response cannot blow up the transcript.
 const MAX_BODY: u64 = 1 << 20;
+const MAX_SEARCH_RESPONSE_BYTES: usize = 1 << 20;
+const DEFAULT_WEB_SEARCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Push compact domain filters into search-engine `site:` / `-site:` syntax.
+/// Authoritative enforcement always remains the post-filter `url_matches_filters`.
+pub(super) fn query_with_domain_pushdown(query: &str, filters: &[WebDomainFilter]) -> String {
+    if filters.is_empty() {
+        return query.to_owned();
+    }
+    let mut allow = Vec::new();
+    let mut block = Vec::new();
+    for filter in filters {
+        match filter {
+            WebDomainFilter::Allow(domains) => allow.extend(domains.iter().cloned()),
+            WebDomainFilter::Block(domains) => block.extend(domains.iter().cloned()),
+        }
+    }
+    allow.sort();
+    allow.dedup();
+    block.sort();
+    block.dedup();
+
+    let mut out = query.trim().to_owned();
+    if !allow.is_empty() && allow.len() <= 5 {
+        let clause = allow
+            .iter()
+            .map(|domain| format!("site:{domain}"))
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        if allow.len() == 1 {
+            out.push(' ');
+            out.push_str(&clause);
+        } else {
+            out.push_str(" (");
+            out.push_str(&clause);
+            out.push(')');
+        }
+    }
+    if !block.is_empty() && block.len() <= 5 {
+        for domain in &block {
+            out.push_str(" -site:");
+            out.push_str(domain);
+        }
+    }
+    out
+}
 
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -119,6 +192,19 @@ pub trait WebFetchProvider: Send + Sync {
         credential: Option<&Credential>,
         domain_filters: &[WebDomainFilter],
     ) -> Result<String, ToolError>;
+
+    /// Optional structured extraction path carrying media type and stripped
+    /// hidden-element count into post-extraction content safety screening.
+    /// Providers that only return plain text leave this returning `Ok(None)`
+    /// so the caller explicitly falls back to [`fetch`](Self::fetch).
+    async fn try_fetch_extracted(
+        &self,
+        _request: &WebFetchRequest,
+        _credential: Option<&Credential>,
+        _domain_filters: &[WebDomainFilter],
+    ) -> Result<Option<ExtractedWebContent>, ToolError> {
+        Ok(None)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -163,6 +249,9 @@ pub enum WebSearchCredentialRequirement {
     /// contract. Other usage shapes belong to their own last-mile adapters and
     /// are rejected when a Web provider is registered.
     Exact(CredentialUsage),
+    /// Allow either credential-free operation or one exact outbound HTTP header
+    /// (for self-hosted backends such as SearXNG behind an optional auth proxy).
+    Optional(CredentialUsage),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -186,6 +275,7 @@ pub struct WebSearchRequest {
     pub count: usize,
     pub options: Value,
     pub user_location: Option<WebSearchUserLocation>,
+    pub domain_filters: Vec<WebDomainFilter>,
 }
 
 #[async_trait]
@@ -270,7 +360,10 @@ fn host_target_schema(
         ("options".into(), options_schema),
     ]);
     let mut required = vec!["provider_id"];
-    if let WebSearchCredentialRequirement::Exact(_) = credential {
+    if matches!(
+        credential,
+        WebSearchCredentialRequirement::Exact(_) | WebSearchCredentialRequirement::Optional(_)
+    ) {
         properties.insert(
             "credential".into(),
             json!({
@@ -284,7 +377,9 @@ fn host_target_schema(
                 "additionalProperties": false,
             }),
         );
-        required.push("credential");
+        if matches!(credential, WebSearchCredentialRequirement::Exact(_)) {
+            required.push("credential");
+        }
     }
     json!({
         "type": "object",
@@ -300,9 +395,12 @@ fn route_plan_schema(
     title: &str,
     host_variants: Vec<Value>,
     server_descriptors: Vec<WebServerToolProviderDescriptor>,
+    auto_variant: Option<Value>,
 ) -> Value {
     let fallback_items = json!({ "oneOf": host_variants });
-    let mut variants = fallback_items["oneOf"]
+    // Keep non-secret host-executed variants first so `oneOf[0]` remains a
+    // zero-prerequisite, immediately publishable default for UI and callers.
+    let mut variants: Vec<Value> = fallback_items["oneOf"]
         .as_array()
         .cloned()
         .unwrap_or_default()
@@ -321,7 +419,10 @@ fn route_plan_schema(
             }
             branch
         })
-        .collect::<Vec<_>>();
+        .collect();
+    if let Some(auto_branch) = auto_variant {
+        variants.push(auto_branch);
+    }
     variants.extend(server_descriptors.into_iter().map(|provider| {
         json!({
             "type": "object",
@@ -418,7 +519,11 @@ fn render_results(results: &[WebSearchResult]) -> String {
     }
     results
         .iter()
-        .map(|result| format!("- {}\n  {}\n  {}", result.title, result.url, result.snippet))
+        .map(|result| {
+            let title = safety::sanitize_search_text(&result.title);
+            let snippet = safety::sanitize_search_text(&result.snippet);
+            format!("- {title}\n  {}\n  {snippet}", result.url)
+        })
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -440,6 +545,17 @@ impl Tool for WebSearchTool {
                 "url_not_allowed: no domain is permitted by the combined web_search policy".into(),
             ));
         }
+        let requested_count = args.count.unwrap_or(8).clamp(1, 20);
+        let domain_filters = self
+            .execution_configuration
+            .as_ref()
+            .map(|configuration| configuration.domains.clone())
+            .unwrap_or_default();
+        let fetch_count = if domain_filters.is_empty() {
+            requested_count
+        } else {
+            (requested_count * 2).min(20)
+        };
         let mut last_unavailable = None;
         for target in &self.targets {
             let credential = resolve_credential(
@@ -455,33 +571,31 @@ impl Tool for WebSearchTool {
                 .search(
                     WebSearchRequest {
                         query: args.query.clone(),
-                        count: args.count.unwrap_or(8).clamp(1, 20),
+                        count: fetch_count,
                         options: target.config.options.clone(),
                         user_location: self
                             .execution_configuration
                             .as_ref()
                             .and_then(|configuration| configuration.user_location.clone()),
+                        domain_filters: domain_filters.clone(),
                     },
                     credential.as_ref(),
                 )
                 .await
             {
                 Ok(results) => {
-                    let results = match self
-                        .execution_configuration
-                        .as_ref()
-                        .map(|configuration| &configuration.domains)
-                        .filter(|domains| !domains.is_empty())
-                    {
-                        Some(filter) => results
+                    let mut results = if !domain_filters.is_empty() {
+                        results
                             .into_iter()
                             .filter(|result| {
                                 url::Url::parse(&result.url)
-                                    .is_ok_and(|url| url_matches_filters(&url, filter))
+                                    .is_ok_and(|url| url_matches_filters(&url, &domain_filters))
                             })
-                            .collect(),
-                        None => results,
+                            .collect()
+                    } else {
+                        results
                     };
+                    results.truncate(requested_count);
                     return Ok(render_results(&results));
                 }
                 Err(error @ ToolError::UnavailableBeforeDispatch(_)) => {
@@ -505,7 +619,8 @@ async fn resolve_credential(
 ) -> Result<Option<Credential>, ToolError> {
     match requirement {
         WebSearchCredentialRequirement::None => Ok(None),
-        WebSearchCredentialRequirement::Exact(_) => {
+        WebSearchCredentialRequirement::Optional(_) if access.is_none() => Ok(None),
+        WebSearchCredentialRequirement::Exact(_) | WebSearchCredentialRequirement::Optional(_) => {
             let access = access.ok_or_else(|| {
                 ToolError::DefinitiveFailure(format!(
                     "{tool} published credential access is missing"
@@ -530,6 +645,7 @@ pub struct WebSearchPlugin {
     registry: WebSearchProviderRegistry,
     credentials: Option<Arc<dyn WebSearchCredentialResolver>>,
     execution_configuration: Option<EffectiveWebSearchConfiguration>,
+    active_model_route: Option<ActiveModelRoute>,
 }
 
 enum ConfiguredWebRoute<T> {
@@ -555,7 +671,42 @@ impl WebSearchPlugin {
             registry,
             credentials,
             execution_configuration: None,
+            active_model_route: None,
         }
+    }
+
+    /// Supply the active model route for cross-model `auto` routing negotiation.
+    #[must_use]
+    pub fn with_active_model_route(mut self, route: Option<ActiveModelRoute>) -> Self {
+        self.active_model_route = route;
+        self
+    }
+
+    /// Inspect the deterministic `auto` routing decision for diagnostics or tests.
+    /// Returns `Ok(None)` when the configuration does not select `provider_id: "auto"`.
+    pub fn decide_auto_route(
+        &self,
+        config: Option<&Value>,
+    ) -> Result<Option<WebRoutingDecision>, PluginConfigError> {
+        let config: WebSearchConfig =
+            serde_json::from_value(config.cloned().ok_or_else(|| {
+                PluginConfigError::new(WEB_SEARCH_PLUGIN_ID, "config is required")
+            })?)
+            .map_err(|error| PluginConfigError::new(WEB_SEARCH_PLUGIN_ID, error.to_string()))?;
+        if config.provider_id != AUTO_PROVIDER_ID {
+            return Ok(None);
+        }
+        let options: AutoWebSearchOptions = serde_json::from_value(if config.options.is_null() {
+            json!({})
+        } else {
+            config.options
+        })
+        .map_err(|error| PluginConfigError::new(WEB_SEARCH_PLUGIN_ID, error.to_string()))?;
+        Ok(Some(decide_auto_search(
+            &options,
+            self.active_model_route.as_ref(),
+            self.execution_configuration.as_ref(),
+        )))
     }
 
     #[must_use]
@@ -594,6 +745,62 @@ impl WebSearchPlugin {
                 PluginConfigError::new(WEB_SEARCH_PLUGIN_ID, "config is required")
             })?)
             .map_err(|error| PluginConfigError::new(WEB_SEARCH_PLUGIN_ID, error.to_string()))?;
+        if config.provider_id == AUTO_PROVIDER_ID {
+            if config.credential.is_some() || config.credential_access.is_some() {
+                return Err(PluginConfigError::new(
+                    WEB_SEARCH_PLUGIN_ID,
+                    "auto routing does not accept a top-level credential; pin credentials on each fallback target",
+                ));
+            }
+            if config.fallbacks.is_empty() {
+                return Err(PluginConfigError::new(
+                    WEB_SEARCH_PLUGIN_ID,
+                    "auto WebSearch routing requires at least one governed host/broker fallback",
+                ));
+            }
+            let auto_options: AutoWebSearchOptions =
+                serde_json::from_value(if config.options.is_null() {
+                    json!({})
+                } else {
+                    config.options.clone()
+                })
+                .map_err(|error| PluginConfigError::new(WEB_SEARCH_PLUGIN_ID, error.to_string()))?;
+            let mut targets = Vec::new();
+            for target in &config.fallbacks {
+                let provider = self.registry.provider(&target.provider_id).ok_or_else(|| {
+                    PluginConfigError::new(
+                        WEB_SEARCH_PLUGIN_ID,
+                        format!("unknown host search provider `{}`", target.provider_id),
+                    )
+                })?;
+                validate_target(
+                    WEB_SEARCH_PLUGIN_ID,
+                    &provider.descriptor.credential,
+                    target,
+                    form,
+                    &target.options,
+                    |options| provider.provider.validate_options(options),
+                )?;
+                targets.push((provider, target.clone()));
+            }
+            match decide_auto_search(
+                &auto_options,
+                self.active_model_route.as_ref(),
+                self.execution_configuration.as_ref(),
+            ) {
+                WebRoutingDecision::ProviderNative {
+                    provider_server_id,
+                    projection,
+                } if self
+                    .registry
+                    .server_search_providers
+                    .contains_key(provider_server_id) =>
+                {
+                    return Ok(ConfiguredWebRoute::ProviderServer(projection));
+                }
+                _ => return Ok(ConfiguredWebRoute::Host(targets)),
+            }
+        }
         if self
             .registry
             .server_search_providers
@@ -604,6 +811,23 @@ impl WebSearchPlugin {
                     WEB_SEARCH_PLUGIN_ID,
                     "provider-server realization cannot mix host fallbacks or credentials",
                 ));
+            }
+            if config.provider_id == OPENAI_PROVIDER_ID {
+                let overrides: OpenAiWebSearchOverrides =
+                    serde_json::from_value(if config.options.is_null() {
+                        json!({})
+                    } else {
+                        config.options
+                    })
+                    .map_err(|error| {
+                        PluginConfigError::new(WEB_SEARCH_PLUGIN_ID, error.to_string())
+                    })?;
+                let projection = routing::compile_openai_search_projection(
+                    Some(&overrides),
+                    self.execution_configuration.as_ref(),
+                )
+                .map_err(|error| PluginConfigError::new(WEB_SEARCH_PLUGIN_ID, error))?;
+                return Ok(ConfiguredWebRoute::ProviderServer(projection));
             }
             if self
                 .execution_configuration
@@ -623,10 +847,6 @@ impl WebSearchPlugin {
                         })?;
                     ProviderServerTool::openrouter_web_search(parameters)
                 }
-                OPENAI_PROVIDER_ID => empty_native_search_options(
-                    config.options,
-                    ProviderServerTool::openai_web_search(),
-                )?,
                 DEEPSEEK_RESPONSES_PROVIDER_ID => empty_native_search_options(
                     config.options,
                     ProviderServerTool::deepseek_responses_web_search(),
@@ -687,11 +907,11 @@ impl WebSearchPlugin {
         let route = self.configured_provider(config, CredentialConfigForm::Published)?;
         let (descriptor, tool) = match route {
             ConfiguredWebRoute::Host(targets) => {
-                if targets.iter().any(|(provider, _)| {
+                if targets.iter().any(|(provider, target)| {
                     matches!(
                         provider.descriptor.credential,
                         WebSearchCredentialRequirement::Exact(_)
-                    )
+                    ) || target.credential_access.is_some()
                 }) && self.credentials.is_none()
                 {
                     return Err(PluginConfigError::new(
@@ -760,14 +980,16 @@ fn validate_target(
         &target.credential_access,
     ) {
         (WebSearchCredentialRequirement::None, _, None, None)
+        | (WebSearchCredentialRequirement::Optional(_), _, None, None)
         | (
-            WebSearchCredentialRequirement::Exact(_),
+            WebSearchCredentialRequirement::Exact(_) | WebSearchCredentialRequirement::Optional(_),
             CredentialConfigForm::Authoring,
             Some(_),
             None,
         ) => Ok(()),
         (
-            WebSearchCredentialRequirement::Exact(usage),
+            WebSearchCredentialRequirement::Exact(usage)
+            | WebSearchCredentialRequirement::Optional(usage),
             CredentialConfigForm::Published,
             None,
             Some(access),
@@ -795,18 +1017,24 @@ fn validate_target(
             plugin_id,
             "the selected provider does not consume a credential",
         )),
-        (WebSearchCredentialRequirement::Exact(_), CredentialConfigForm::Authoring, _, _) => {
-            Err(PluginConfigError::new(
-                plugin_id,
-                "the selected provider requires one exact credential source pin",
-            ))
-        }
-        (WebSearchCredentialRequirement::Exact(_), CredentialConfigForm::Published, _, _) => {
-            Err(PluginConfigError::new(
-                plugin_id,
-                "the selected provider requires one valid published credential access",
-            ))
-        }
+        (
+            WebSearchCredentialRequirement::Exact(_) | WebSearchCredentialRequirement::Optional(_),
+            CredentialConfigForm::Authoring,
+            _,
+            _,
+        ) => Err(PluginConfigError::new(
+            plugin_id,
+            "the selected provider requires one exact credential source pin",
+        )),
+        (
+            WebSearchCredentialRequirement::Exact(_) | WebSearchCredentialRequirement::Optional(_),
+            CredentialConfigForm::Published,
+            _,
+            _,
+        ) => Err(PluginConfigError::new(
+            plugin_id,
+            "the selected provider requires one valid published credential access",
+        )),
     }
 }
 
@@ -859,10 +1087,12 @@ impl Plugin for WebSearchPlugin {
 
 pub fn web_search_descriptor() -> ToolDescriptor {
     ToolDescriptor::for_tool::<WebSearchTool>("builtin")
+        .with_result_trust(awaken_runtime_contract::resolved::ToolResultTrust::UntrustedExternal)
 }
 
 pub fn web_fetch_descriptor() -> ToolDescriptor {
     ToolDescriptor::for_tool::<RoutedWebFetchTool>("builtin")
+        .with_result_trust(awaken_runtime_contract::resolved::ToolResultTrust::UntrustedExternal)
 }
 
 #[derive(Clone)]
@@ -871,6 +1101,10 @@ pub struct WebFetchPlugin {
     credentials: Option<Arc<dyn WebSearchCredentialResolver>>,
     execution_configuration: Option<EffectiveWebFetchConfiguration>,
     source_catalogue: Option<Arc<sources::SourceCatalogue>>,
+    content_screener: Arc<dyn safety::WebContentScreener>,
+    default_safety_mode: safety::WebContentSafetyMode,
+    has_custom_screener: bool,
+    active_model_route: Option<ActiveModelRoute>,
 }
 
 impl WebFetchPlugin {
@@ -883,7 +1117,60 @@ impl WebFetchPlugin {
             credentials,
             execution_configuration: None,
             source_catalogue: None,
+            content_screener: Arc::new(safety::DefaultWebContentScreener),
+            default_safety_mode: safety::WebContentSafetyMode::Annotate,
+            has_custom_screener: false,
+            active_model_route: None,
         }
+    }
+
+    /// Supply the active model route for cross-model `auto` routing negotiation.
+    #[must_use]
+    pub fn with_active_model_route(mut self, route: Option<ActiveModelRoute>) -> Self {
+        self.active_model_route = route;
+        self
+    }
+
+    /// Inspect the deterministic `auto` routing decision for diagnostics or tests.
+    pub fn decide_auto_route(
+        &self,
+        config: Option<&Value>,
+    ) -> Result<Option<WebRoutingDecision>, PluginConfigError> {
+        let value = config.cloned().unwrap_or_else(Self::default_config);
+        let config: WebFetchConfig = serde_json::from_value(value)
+            .map_err(|error| PluginConfigError::new(WEB_FETCH_PLUGIN_ID, error.to_string()))?;
+        if config.provider_id != AUTO_PROVIDER_ID {
+            return Ok(None);
+        }
+        let options: AutoWebFetchOptions = serde_json::from_value(if config.options.is_null() {
+            json!({})
+        } else {
+            config.options
+        })
+        .map_err(|error| PluginConfigError::new(WEB_FETCH_PLUGIN_ID, error.to_string()))?;
+        Ok(Some(decide_auto_fetch(
+            &options,
+            self.active_model_route.as_ref(),
+            self.execution_configuration.as_ref(),
+            self.default_safety_mode,
+            self.has_custom_screener,
+        )))
+    }
+
+    /// Inject a custom post-extraction content safety screener (for enterprise
+    /// compliance/DLP or cloud-hosted guardrails).
+    #[must_use]
+    pub fn with_content_screener(mut self, screener: Arc<dyn safety::WebContentScreener>) -> Self {
+        self.content_screener = screener;
+        self.has_custom_screener = true;
+        self
+    }
+
+    /// Set the default content safety posture when a target omits `options.content_safety`.
+    #[must_use]
+    pub fn with_default_safety_mode(mut self, mode: safety::WebContentSafetyMode) -> Self {
+        self.default_safety_mode = mode;
+        self
     }
 
     #[must_use]
@@ -933,6 +1220,85 @@ impl WebFetchPlugin {
         let value = config.cloned().unwrap_or_else(Self::default_config);
         let config: WebFetchConfig = serde_json::from_value(value)
             .map_err(|error| PluginConfigError::new(WEB_FETCH_PLUGIN_ID, error.to_string()))?;
+        if config.provider_id == AUTO_PROVIDER_ID {
+            if config.credential.is_some() || config.credential_access.is_some() {
+                return Err(PluginConfigError::new(
+                    WEB_FETCH_PLUGIN_ID,
+                    "auto routing does not accept a top-level credential; pin credentials on each fallback target",
+                ));
+            }
+            let auto_options: AutoWebFetchOptions =
+                serde_json::from_value(if config.options.is_null() {
+                    json!({})
+                } else {
+                    config.options.clone()
+                })
+                .map_err(|error| PluginConfigError::new(WEB_FETCH_PLUGIN_ID, error.to_string()))?;
+            let fallback_targets = if config.fallbacks.is_empty() {
+                vec![WebProviderTarget {
+                    provider_id: AWAKEN_DIRECT_PROVIDER_ID.into(),
+                    credential: None,
+                    credential_access: None,
+                    options: json!({}),
+                }]
+            } else {
+                config.fallbacks.clone()
+            };
+            let mut targets = Vec::new();
+            for target in fallback_targets {
+                let provider = self
+                    .registry
+                    .fetch_provider(&target.provider_id)
+                    .ok_or_else(|| {
+                        PluginConfigError::new(
+                            WEB_FETCH_PLUGIN_ID,
+                            format!("unknown host fetch provider `{}`", target.provider_id),
+                        )
+                    })?;
+                if self
+                    .execution_configuration
+                    .as_ref()
+                    .is_some_and(|configuration| !configuration.domains.is_empty())
+                    && !provider.provider.enforces_domain_filter()
+                {
+                    return Err(PluginConfigError::new(
+                        WEB_FETCH_PLUGIN_ID,
+                        format!(
+                            "host fetch provider `{}` cannot enforce the Agent WebFetch domain policy",
+                            target.provider_id
+                        ),
+                    ));
+                }
+                validate_target(
+                    WEB_FETCH_PLUGIN_ID,
+                    &provider.descriptor.credential,
+                    &target,
+                    form,
+                    &target.options,
+                    |options| provider.provider.validate_options(options),
+                )?;
+                targets.push((provider, target));
+            }
+            match decide_auto_fetch(
+                &auto_options,
+                self.active_model_route.as_ref(),
+                self.execution_configuration.as_ref(),
+                self.default_safety_mode,
+                self.has_custom_screener,
+            ) {
+                WebRoutingDecision::ProviderNative {
+                    provider_server_id,
+                    projection,
+                } if self
+                    .registry
+                    .server_fetch_providers
+                    .contains_key(provider_server_id) =>
+                {
+                    return Ok(ConfiguredWebRoute::ProviderServer(projection));
+                }
+                _ => return Ok(ConfiguredWebRoute::Host(targets)),
+            }
+        }
         if self
             .registry
             .server_fetch_providers
@@ -1011,11 +1377,11 @@ impl WebFetchPlugin {
     ) -> Result<(ToolDescriptor, Arc<dyn RawTool>), PluginConfigError> {
         match self.configured_route(config, CredentialConfigForm::Published)? {
             ConfiguredWebRoute::Host(targets) => {
-                if targets.iter().any(|(provider, _)| {
+                if targets.iter().any(|(provider, target)| {
                     matches!(
                         provider.descriptor.credential,
                         WebSearchCredentialRequirement::Exact(_)
-                    )
+                    ) || target.credential_access.is_some()
                 }) && self.credentials.is_none()
                 {
                     return Err(PluginConfigError::new(
@@ -1043,14 +1409,16 @@ impl WebFetchPlugin {
                         }
                         descriptor
                     },
-                    erase_for(
-                        RoutedWebFetchTool {
+                    Arc::new(configured_fetch::RoutedWebFetchRawTool {
+                        tool: RoutedWebFetchTool {
                             targets,
                             credentials: self.credentials.clone(),
                             execution_configuration: self.execution_configuration.clone(),
+                            content_screener: self.content_screener.clone(),
+                            default_safety_mode: self.default_safety_mode,
                         },
-                        ToolExecutionTarget::Brain,
-                    ),
+                        target: ToolExecutionTarget::Brain,
+                    }),
                 ))
             }
             ConfiguredWebRoute::ProviderServer(projection) => Ok((
@@ -1655,7 +2023,8 @@ mod tests {
         );
         assert_eq!(
             registry.config_schema()["oneOf"].as_array().unwrap().len(),
-            2
+            3,
+            "auto adaptive route plus the two registered host providers"
         );
         assert!(
             !registry
@@ -1942,6 +2311,70 @@ mod tests {
             .into_iter()
             .map(|descriptor| descriptor.id)
             .collect::<BTreeSet<_>>();
-        assert_eq!(ids, BTreeSet::from(["brave".into(), "duckduckgo".into()]));
+        assert_eq!(
+            ids,
+            BTreeSet::from([
+                "bocha".into(),
+                "brave".into(),
+                "duckduckgo".into(),
+                "searxng".into(),
+                "serper".into(),
+                "tavily".into(),
+            ])
+        );
+
+        // Schema/Console-UI compatibility contract:
+        // 1. `oneOf[0]` is always a zero-prerequisite `host_executed` provider
+        //    so `{ provider_id, options: {} }` validates cleanly out of the box.
+        // 2. `auto` carries `x-awaken-realization: "auto_adaptive"`.
+        // 3. `searxng` exposes an optional `credential` property (not in `required`).
+        let registry = WebSearchProviderRegistry::builtins();
+        let search_schema = registry.config_schema();
+        let search_branches = search_schema["oneOf"].as_array().unwrap();
+        let first_search = &search_branches[0];
+        assert_eq!(first_search["x-awaken-realization"], "host_executed");
+        assert_eq!(
+            first_search["properties"]["provider_id"]["const"],
+            "duckduckgo"
+        );
+        WebSearchPlugin::new(registry.clone(), None)
+            .validate_config(Some(&json!({
+                "provider_id": first_search["properties"]["provider_id"]["const"],
+                "options": {}
+            })))
+            .expect("first web_search schema branch must be immediately valid");
+
+        let auto_search = search_branches
+            .iter()
+            .find(|b| b["properties"]["provider_id"]["const"] == "auto")
+            .expect("auto branch present");
+        assert_eq!(auto_search["x-awaken-realization"], "auto_adaptive");
+
+        let searxng = search_branches
+            .iter()
+            .find(|b| b["properties"]["provider_id"]["const"] == "searxng")
+            .expect("searxng branch present");
+        assert!(searxng["properties"].get("credential").is_some());
+        assert!(
+            !searxng["required"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v == "credential"),
+            "searxng credential must remain optional in schema"
+        );
+
+        let fetch_schema = registry.fetch_config_schema();
+        let fetch_branches = fetch_schema["oneOf"].as_array().unwrap();
+        assert_eq!(fetch_branches[0]["x-awaken-realization"], "host_executed");
+        assert_eq!(
+            fetch_branches[0]["properties"]["provider_id"]["const"],
+            "awaken-direct"
+        );
+        let auto_fetch = fetch_branches
+            .iter()
+            .find(|b| b["properties"]["provider_id"]["const"] == "auto")
+            .expect("auto fetch branch present");
+        assert_eq!(auto_fetch["x-awaken-realization"], "auto_adaptive");
     }
 }

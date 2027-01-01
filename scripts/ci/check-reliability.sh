@@ -52,34 +52,9 @@ if [ "${1:-}" = "--session-observations" ]; then
   exit 0
 fi
 
-# Explicit live-provider qualification; no absent fixture can become a pass.
-if [ "$#" -eq 1 ] && [ "$1" = "--s3-live" ]; then
-  : "${AWAKEN_TEST_S3_ENDPOINT:?provide a live S3-compatible fixture}"
-  : "${AWAKEN_TEST_S3_BUCKET:?provide the isolated fixture bucket}"
-  source scripts/ci/_rust_test_execution.sh
-  for live_case in \
-    independent_clients_race_real_create_and_etag_conditions \
-    actual_tcp_loss_before_and_after_put_preserves_one_operation \
-    processes::process_death_after_real_put_reuses_postgres_lost_acknowledgement_contract \
-    processes::independent_process_takeover_preserves_the_unfinished_physical_slot \
-    load::long_session_survives_pack_gc_and_cold_frozen_pagination \
-    load::capacity_rejection_is_atomic_and_same_operation_recovers_after_packing \
-    load::concurrent_multimodal_producers_live_reader_and_cold_replay_agree; do
-    run_required_rust_tests -p awaken-store-s3 --test live_s3 "$live_case" \
-      --require-case="$live_case" -- --ignored --exact
-  done
-  run_required_rust_tests -p awaken-coordinator --lib \
-    live_object_cold_restart_recovers_session_dispatch_runtime_and_checkpoint_together \
-    --require-case=runtime_authority::object_tests::live_object_cold_restart_recovers_session_dispatch_runtime_and_checkpoint_together \
-    -- --ignored
-  exit 0
-fi
-
-# Live store traces are separate from the fixture-free formal gate.
+# Live PostgreSQL storage-observation traces are separate from the fixture-free formal gate.
 if [ "$#" -eq 1 ] && [ "$1" = "--storage-observations" ]; then
   : "${AWAKEN_TEST_DATABASE_URL:?provide an isolated PostgreSQL fixture}"
-  : "${AWAKEN_TEST_S3_ENDPOINT:?provide a live S3-compatible fixture}"
-  : "${AWAKEN_TEST_S3_BUCKET:?provide the fixture bucket}"
   : "${TLA2TOOLS_JAR:?provide tla2tools.jar}"
   test -f "$TLA2TOOLS_JAR"
   command -v java >/dev/null
@@ -89,17 +64,6 @@ if [ "$#" -eq 1 ] && [ "$1" = "--storage-observations" ]; then
   export AWAKEN_OBSERVATION_TRACE_DIR="$trace_dir/raw"
   export AWAKEN_TEST_REQUIRE_POSTGRES=1
   cargo test --locked -p awaken-coordinator --lib selected_postgres_shares_s3_
-  cargo test --locked -p awaken-store-s3 --test canonical_ports canonical_writer_shares_postgres_
-  source scripts/ci/_rust_test_execution.sh
-  run_required_rust_tests -p awaken-store-s3 --test live_s3 \
-    processes::process_death_after_real_put_reuses_postgres_lost_acknowledgement_contract \
-    --require-case=processes::process_death_after_real_put_reuses_postgres_lost_acknowledgement_contract \
-    -- --ignored --exact
-  run_required_rust_tests -p awaken-store-s3 --test live_s3 \
-    load::concurrent_multimodal_producers_live_reader_and_cold_replay_agree \
-    --require-case=load::concurrent_multimodal_producers_live_reader_and_cold_replay_agree \
-    -- --ignored --exact
-  cargo test --locked -p awaken-store-s3 --test session_protocol collection_fences_old_blob_pins_while_the_bytes_still_exist
   python3 scripts/ci/render_runtime_refinement_traces.py --projection storage-observations \
     "$AWAKEN_OBSERVATION_TRACE_DIR" "$trace_dir/rendered" --require-complete-transition-coverage
   for config in "$trace_dir"/rendered/RustTrace*.cfg; do
@@ -207,12 +171,20 @@ if ! cargo +nightly miri --version >/dev/null 2>&1; then
 fi
 
 fuzz_seconds="${AWAKEN_FUZZ_SECONDS:-15}"
+[[ "$fuzz_seconds" =~ ^[1-9][0-9]*$ ]] || {
+  echo "ERROR: AWAKEN_FUZZ_SECONDS must be a positive integer, got '$fuzz_seconds'" >&2
+  exit 2
+}
 # cargo-fuzz has no --locked switch. Resolve its separate workspace through
 # Cargo's existing locked reader before any fuzz build can rewrite source.
 (cd fuzz && cargo +nightly metadata --locked --format-version 1 > /dev/null)
-(cd fuzz && suite_step reliability.fuzz.sse-chunks cargo +nightly fuzz run sse_chunks -- -max_total_time="$fuzz_seconds")
-(cd fuzz && suite_step reliability.fuzz.thread-commit-wire cargo +nightly fuzz run thread_commit_wire -- -max_total_time="$fuzz_seconds")
-(cd fuzz && suite_step reliability.fuzz.tool-batch-transitions cargo +nightly fuzz run tool_batch_transitions -- -max_total_time="$fuzz_seconds")
+(cd fuzz && suite_step reliability.fuzz.sse-chunks cargo +nightly fuzz run sse_chunks -- -max_total_time="$fuzz_seconds" -rss_limit_mb=2048)
+(cd fuzz && suite_step reliability.fuzz.thread-commit-wire cargo +nightly fuzz run thread_commit_wire -- -max_total_time="$fuzz_seconds" -rss_limit_mb=2048)
+(cd fuzz && suite_step reliability.fuzz.tool-batch-transitions cargo +nightly fuzz run tool_batch_transitions -- -max_total_time="$fuzz_seconds" -rss_limit_mb=2048)
+(cd fuzz && suite_step reliability.fuzz.git-pkt-line cargo +nightly fuzz run git_pkt_line -- -max_total_time="$fuzz_seconds" -rss_limit_mb=2048)
+(cd fuzz && suite_step reliability.fuzz.skill-bundle-zip cargo +nightly fuzz run skill_bundle_zip -- -max_total_time="$fuzz_seconds" -rss_limit_mb=2048)
+(cd fuzz && suite_step reliability.fuzz.tool-pattern cargo +nightly fuzz run tool_pattern -- -max_total_time="$fuzz_seconds" -rss_limit_mb=2048)
+(cd fuzz && suite_step reliability.fuzz.protocol-wire-requests cargo +nightly fuzz run protocol_wire_requests -- -max_total_time="$fuzz_seconds" -rss_limit_mb=2048)
 # Miri interprets every mcp-wire unit test, so a test that is instant natively
 # can take hours here (a byte-by-byte 8 MiB frame test ran 6 h on 2026-11-16,
 # holding a host build slot the whole time). The suite's 53 tests take ~35 s
@@ -225,9 +197,10 @@ suite_step reliability.miri.mcp-wire python3 scripts/ci/deadline.py "$miri_secon
 sanitizer_target="$(rustc +nightly -vV | sed -n 's/^host: //p')"
 RUSTFLAGS="-Zsanitizer=address" suite_step reliability.asan.mcp-wire cargo +nightly test -p awaken-mcp-wire --lib \
   --target "$sanitizer_target" -Zbuild-std
-# T1 the exact existing production-cache workload runs under TSan; T2 zero
-# selected/ignored/failed tests or tool failure reject. CrashProcess is a helper
-# library with no tests, not a concurrent production workload.
+# T1 each exact existing production-cache / multi-thread Tokio concurrency
+# workload runs under TSan; T2 zero/mismatched/ignored/failed tests or tool
+# failure reject. CrashProcess is a helper library with no tests, not a
+# concurrent production workload.
 tsan_log="target/test-timings/worker-heartbeat-tsan.log"
 mkdir -p "$(dirname "$tsan_log")"
 RUSTFLAGS="-Zsanitizer=thread" suite_step reliability.tsan.worker cargo +nightly test -p awaken-worker --lib \
@@ -235,6 +208,20 @@ RUSTFLAGS="-Zsanitizer=thread" suite_step reliability.tsan.worker cargo +nightly
   credential_liveness::tests::heartbeat_snapshot_never_mixes_concurrent_publication_batches \
   -- --exact 2>&1 | tee "$tsan_log"
 suite_step reliability.tsan.worker python3 scripts/ci/check_reliability.py --tsan-log "$tsan_log"
+tsan_mcp_wire_log="target/test-timings/mcp-wire-tsan.log"
+RUSTFLAGS="-Zsanitizer=thread" suite_step reliability.tsan.mcp-wire cargo +nightly test -p awaken-mcp-wire --lib \
+  --target "$sanitizer_target" -Zbuild-std \
+  jsonrpc::owner_lifetime_tests:: 2>&1 | tee "$tsan_mcp_wire_log"
+suite_step reliability.tsan.mcp-wire python3 scripts/ci/check_reliability.py --tsan-log "$tsan_mcp_wire_log" --tsan-expected 2
+tsan_ext_mcp_log="target/test-timings/ext-mcp-tsan.log"
+RUSTFLAGS="-Zsanitizer=thread" suite_step reliability.tsan.ext-mcp cargo +nightly test -p awaken-ext-mcp --lib \
+  --target "$sanitizer_target" -Zbuild-std \
+  transport::lifetime_tests:: 2>&1 | tee "$tsan_ext_mcp_log"
+suite_step reliability.tsan.ext-mcp python3 scripts/ci/check_reliability.py --tsan-log "$tsan_ext_mcp_log" --tsan-expected 7
+tsan_ai_sdk_log="target/test-timings/ai-sdk-disconnect-tsan.log"
+RUSTFLAGS="-Zsanitizer=thread" suite_step reliability.tsan.ai-sdk cargo +nightly test -p awaken-protocol-ai-sdk --test disconnect_policy \
+  --target "$sanitizer_target" -Zbuild-std 2>&1 | tee "$tsan_ai_sdk_log"
+suite_step reliability.tsan.ai-sdk python3 scripts/ci/check_reliability.py --tsan-log "$tsan_ai_sdk_log" --tsan-expected 3
 mutation_evidence="${AWAKEN_RELIABILITY_EVIDENCE_DIR:-$CARGO_TARGET_DIR/reliability}"
 (
 # Keep BOTH Cargo directories isolated: a runner may configure build.build-dir

@@ -2,7 +2,7 @@
 // @formal reason: The compaction editor authors trigger and exact-suffix retention intent; browser
 // @formal reason: controls do not prove folding or semantic preservation.
 import { text as uiText, useTranslationUpdates } from "../../i18n";
-import { Card, Switch } from "@awaken/ui";
+import { Card, Switch } from "@awaken/ui/core";
 import type { AgentConfig, CompactionStrategy } from "../../lib/api/types";
 import { TextField } from "../ui";
 

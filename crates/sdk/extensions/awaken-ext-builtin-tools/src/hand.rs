@@ -18,7 +18,7 @@ use async_trait::async_trait;
 use awaken_agent_contract::agent::content::ContentBlock;
 use awaken_tool_contract::tool::{
     RawTool, Tool, ToolCall, ToolConcurrency, ToolError, ToolExecutionTarget, ToolOutput,
-    ToolRecoveryCapability, parse_tool_args,
+    ToolRecoveryCapability, ToolResource, ToolResourceAccess, parse_tool_args,
 };
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
@@ -34,7 +34,11 @@ use image_read::{
 };
 
 const DEFAULT_MAX_FILE_BYTES: u64 = 256 * 1024;
+/// Upper bound on total file size when `read` uses `view_range` to extract a
+/// bounded slice from a large log or spilled tool-output file.
+const MAX_RANGED_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const GREP_OUTPUT_LIMIT: usize = 100 * 1024;
+const GREP_MAX_LINE_BYTES: usize = 1024;
 const GREP_MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
 const GREP_TRUNCATION_NOTICE: &str = "[output truncated]";
 const GLOB_RESULT_LIMIT: usize = 200;
@@ -519,7 +523,7 @@ fn check_file_size(
         && size > limit
     {
         let advice = if operation == "read" {
-            "Use bash (head/tail/sed) to read a slice."
+            "Use view_range (e.g. [1, 200]) to read a bounded slice, or grep to search."
         } else {
             "Use bash (sed/awk) to edit a large file."
         };
@@ -582,7 +586,23 @@ impl ReadArgs {
     /// checked by the caller; this is the one text-read semantics for Hand and
     /// a frozen Skill bundle served before Hand exists.
     pub fn read_content(&self, bytes: &[u8], limit: Option<u64>) -> Result<String, ToolError> {
-        check_file_size("read", &self.path, bytes.len() as u64, limit)?;
+        let Some(range) = self.view_range else {
+            check_file_size("read", &self.path, bytes.len() as u64, limit)?;
+            let content = std::str::from_utf8(bytes).map_err(|_| {
+                file_error(
+                    "read",
+                    &self.path,
+                    &std::io::Error::from(std::io::ErrorKind::InvalidData),
+                )
+            })?;
+            return Ok(content.to_owned());
+        };
+        // A ranged read may inspect a larger multi-line file (such as a spilled
+        // tool result under `.awaken/tool-results/`) up to `MAX_RANGED_FILE_BYTES`,
+        // while enforcing `limit` on the returned slice itself so a single huge
+        // line or oversized slice still fails closed with the exact same error.
+        let file_cap = limit.map(|l| l.max(MAX_RANGED_FILE_BYTES));
+        check_file_size("read", &self.path, bytes.len() as u64, file_cap)?;
         let content = std::str::from_utf8(bytes).map_err(|_| {
             file_error(
                 "read",
@@ -590,9 +610,6 @@ impl ReadArgs {
                 &std::io::Error::from(std::io::ErrorKind::InvalidData),
             )
         })?;
-        let Some(range) = self.view_range else {
-            return Ok(content.to_owned());
-        };
         let lines = content.split('\n').collect::<Vec<_>>();
         let start = usize::try_from(range[0].saturating_sub(1).max(0)).unwrap_or(usize::MAX);
         let end = if range[1] > 0 {
@@ -600,10 +617,12 @@ impl ReadArgs {
         } else {
             lines.len()
         };
-        Ok(lines
+        let slice = lines
             .get(start..end.min(lines.len()))
             .unwrap_or(&[])
-            .join("\n"))
+            .join("\n");
+        check_file_size("read", &self.path, slice.len() as u64, limit)?;
+        Ok(slice)
     }
 }
 
@@ -664,7 +683,14 @@ impl ReadTool {
     /// The text read: same size check, same bytes, same errors for every file
     /// without a recognized binary signature.
     fn read_text(&self, path: &ConfinedPath, args: &ReadArgs) -> Result<ReadOutput, ToolError> {
-        regular_file(path, &args.path, "read", self.0.max_file_bytes())?;
+        let open_limit = if args.view_range.is_some() {
+            self.0
+                .max_file_bytes()
+                .map(|l| l.max(MAX_RANGED_FILE_BYTES))
+        } else {
+            self.0.max_file_bytes()
+        };
+        regular_file(path, &args.path, "read", open_limit)?;
         let content = path
             .directory
             .read(&path.relative)
@@ -897,9 +923,21 @@ impl Tool for GlobTool {
         if paths.is_empty() {
             return Ok("no matches".into());
         }
+        let total = paths.len();
+        if total > GLOB_RESULT_LIMIT {
+            let shown = GLOB_RESULT_LIMIT.saturating_sub(1);
+            let mut rendered: Vec<String> = paths
+                .into_iter()
+                .take(shown)
+                .map(|(_, path)| path)
+                .collect();
+            rendered.push(format!(
+                "[output truncated: showing {shown} of {total} matches; narrow pattern or path]"
+            ));
+            return Ok(rendered.join("\n"));
+        }
         Ok(paths
             .into_iter()
-            .take(GLOB_RESULT_LIMIT)
             .map(|(_, path)| path)
             .collect::<Vec<_>>()
             .join("\n"))
@@ -1326,11 +1364,35 @@ impl Tool for GrepTool {
             }
             let logical_path = root.logical_path_text(&file.search_relative);
             for (index, line) in content.split('\n').enumerate() {
-                if re.is_match(line) {
-                    let hit = if root_is_file {
-                        format!("{}:{}", index + 1, line)
+                if let Some(matched) = re.find(line) {
+                    let display_line = if line.len() > GREP_MAX_LINE_BYTES {
+                        // Center the capped window around the match so long
+                        // minified lines stay bounded without dropping the match.
+                        let half = GREP_MAX_LINE_BYTES / 2;
+                        let mut start = matched.start().saturating_sub(half);
+                        while start > 0 && !line.is_char_boundary(start) {
+                            start -= 1;
+                        }
+                        let mut end = (start + GREP_MAX_LINE_BYTES)
+                            .max(matched.end())
+                            .min(line.len());
+                        while end < line.len() && !line.is_char_boundary(end) {
+                            end += 1;
+                        }
+                        let prefix = if start > 0 { "..." } else { "" };
+                        let suffix = if end < line.len() {
+                            "... [line truncated]"
+                        } else {
+                            ""
+                        };
+                        format!("{prefix}{}{suffix}", &line[start..end])
                     } else {
-                        format!("{}:{}:{}", logical_path, index + 1, line)
+                        line.to_owned()
+                    };
+                    let hit = if root_is_file {
+                        format!("{}:{}", index + 1, display_line)
+                    } else {
+                        format!("{}:{}:{}", logical_path, index + 1, display_line)
                     };
                     if output_bytes + hit.len() + 1 > GREP_OUTPUT_LIMIT {
                         hits.push(GREP_TRUNCATION_NOTICE.to_owned());
@@ -1377,6 +1439,20 @@ impl Tool for WriteTool {
     type Output = String;
     const ID: &'static str = "write";
     const DESCRIPTION: &'static str = "Write a UTF-8 text file and create its parent directories.";
+
+    fn concurrency(&self, args: &WriteArgs) -> ToolConcurrency {
+        if args.path.is_empty() {
+            return ToolConcurrency::Serial;
+        }
+        let key = self
+            .0
+            .resolve(&args.path)
+            .map(|p| p.logical_absolute.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| args.path.clone());
+        ToolConcurrency::Resources(vec![ToolResourceAccess::Write(ToolResource::new(
+            "file", key,
+        ))])
+    }
 
     async fn call(&self, args: WriteArgs) -> Result<String, ToolError> {
         if args.path.is_empty() {
@@ -1430,6 +1506,20 @@ impl Tool for EditTool {
     type Output = String;
     const ID: &'static str = "edit";
     const DESCRIPTION: &'static str = "Edit a file by replacing text";
+
+    fn concurrency(&self, args: &EditArgs) -> ToolConcurrency {
+        if args.path.is_empty() {
+            return ToolConcurrency::Serial;
+        }
+        let key = self
+            .0
+            .resolve(&args.path)
+            .map(|p| p.logical_absolute.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| args.path.clone());
+        ToolConcurrency::Resources(vec![ToolResourceAccess::Write(ToolResource::new(
+            "file", key,
+        ))])
+    }
 
     async fn call(&self, args: EditArgs) -> Result<String, ToolError> {
         // An empty `old` is a degenerate anchor: `"".matches("")` is 1, so on an
@@ -1574,8 +1664,8 @@ mod write_tests {
     async fn write_creates_missing_parent_directories() {
         // A write to a nested path (e.g. `outputs/x.txt`) must succeed without a prior
         // mkdir — the artifact-write path (ADR-0038) relies on this.
-        let base = std::env::temp_dir().join(format!("awaken-write-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().join("awaken-write");
         let path = base.join("outputs/deep/result.txt");
         let out = WriteTool::new(&HandToolContext::new(&base))
             .call(WriteArgs {
@@ -1586,7 +1676,6 @@ mod write_tests {
             .expect("write into a missing dir tree");
         assert!(out.contains("wrote"));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "artifact-bytes");
-        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[cfg(unix)]

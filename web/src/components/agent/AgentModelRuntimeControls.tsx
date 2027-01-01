@@ -1,7 +1,7 @@
 import { fallbackModelChoices } from "../../lib/agent-model-selection";
 import { text as uiText, useTranslationUpdates } from "../../i18n";
 import { Info, Plus, X } from "@awaken/ui/icons";
-import { InlineNotice, Button, Card } from "@awaken/ui";
+import { Button, Card, InlineNotice } from "@awaken/ui/core";
 // Provider-neutral inference and fallback routing controls. These values are
 // authored with the Agent and frozen into its published revision; they are not
 // provider credentials and never belong on the model-connection page.

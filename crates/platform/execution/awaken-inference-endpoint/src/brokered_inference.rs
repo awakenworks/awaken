@@ -1996,4 +1996,72 @@ mod tests {
         );
         assert!(exhausted.readiness.lock().unwrap().is_empty());
     }
+
+    #[tokio::test]
+    async fn real_tcp_truncated_200_json_on_brokered_catalog_retries_and_fails_closed() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        // 1. Readiness OK, models returns truncated 200 JSON on attempt 1 ->
+        //    fetch_brokered_catalog retries and succeeds on attempt 2.
+        let model_hits = Arc::new(AtomicUsize::new(0));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn({
+            let model_hits = Arc::clone(&model_hits);
+            async move {
+                loop {
+                    let Ok((mut socket, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let model_hits = Arc::clone(&model_hits);
+                    tokio::spawn(async move {
+                        let mut buf = vec![0_u8; 4096];
+                        let n = socket.read(&mut buf).await.unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        if req.contains("/readiness") {
+                            let body = r#"{"ready":true,"workspace_id":"workspace-1","models_count":1,"route_publication_revision":7}"#;
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = socket.write_all(resp.as_bytes()).await;
+                        } else {
+                            let ordinal = model_hits.fetch_add(1, Ordering::SeqCst);
+                            if ordinal == 0 {
+                                // Truncated 200 OK body before full Content-Length.
+                                let _ = socket
+                                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 500\r\nConnection: close\r\n\r\n{\"data\":[{\"provider\":\"openai\"")
+                                    .await;
+                            } else {
+                                let body = r#"{"data":[{"provider":"openai","original_model_id":"gpt-5","native_protocol":"openai_responses","context_window":400000,"max_output_tokens":128000,"capabilities":[],"route_publication_revision":7}]}"#;
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                    body.len(),
+                                    body
+                                );
+                                let _ = socket.write_all(resp.as_bytes()).await;
+                            }
+                        }
+                    });
+                }
+            }
+        });
+
+        let client = HttpBrokeredInferenceClient::new(
+            url,
+            static_access_token("current"),
+            "workspace-1",
+            "client-1",
+        )
+        .unwrap();
+        let models = fetch_brokered_catalog(&client)
+            .await
+            .expect("truncated 200 catalog JSON on attempt 1 must recover on retry");
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].original_model_id, "gpt-5");
+        assert_eq!(model_hits.load(Ordering::SeqCst), 2);
+        server.abort();
+    }
 }

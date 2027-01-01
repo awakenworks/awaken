@@ -170,13 +170,17 @@ impl AttemptAcknowledgementRecord {
     }
 }
 
-/// The original trusted source's two different closure assertions. A retained
-/// value describes one attempt, never complete old-Worker-domain membership.
+/// Closure assertions recorded on an exact physical attempt. A retained value
+/// describes one attempt, never complete old-Worker-domain membership.
+/// `OperatorQuarantined` is strictly non-automated: it records an explicit
+/// operator acknowledgement that an unprovable/opaque attempt may be retired
+/// from the physical slot while keeping its external effects `Indeterminate`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AttemptClosureKind {
     AllExecutionStopped,
     ControlledExecutionClosed,
+    OperatorQuarantined,
 }
 
 /// Non-secret retained data accepted only through Coordinator attempt control.

@@ -29,7 +29,7 @@ full_gate=0
 record_full_gate=0
 original_arguments=("$@")
 usage() {
-  echo "usage: scripts/ci/check-all.sh [--group <name>|--groups <a,b,...>|--list-groups|--full-gate [--record]] [--formal-scope <all|kani|tla|tla-1|tla-2>] [--stage-receipt <path>]" >&2
+  echo "usage: scripts/ci/check-all.sh [--group <name>|--groups <a,b,...>|--list-groups|--full-gate [--record]] [--formal-scope <all|kani|kani-1|kani-2|tla|tla-1|tla-2>] [--stage-receipt <path>]" >&2
   exit 2
 }
 is_valid_group() {
@@ -88,7 +88,7 @@ while [ "$#" -gt 0 ]; do
         usage
       fi
       case "$2" in
-        all|kani|tla|tla-1|tla-2) ;;
+        all|kani|kani-1|kani-2|tla|tla-1|tla-2) ;;
         *) usage ;;
       esac
       formal_scope="$2"
@@ -242,15 +242,36 @@ environment_status() {
 }
 declare -A oom_at_submit=()
 
+ci_group_begin() {
+  if [ "${GITHUB_ACTIONS:-}" = "true" ]; then
+    printf '::group::%s\n' "$1"
+  fi
+}
+
+ci_group_end() {
+  if [ "${GITHUB_ACTIONS:-}" = "true" ]; then
+    printf '::endgroup::\n'
+  fi
+}
+
+ci_error_annotation() {
+  if [ "${GITHUB_ACTIONS:-}" = "true" ]; then
+    printf '::error title=%s::%s\n' "$1" "$2"
+  fi
+}
+
 parallel_checks_result() {
   local label="$1" status="$2" duration="$3" command="$4" log="$5" outcome=passed kind=none
+  ci_group_begin "static: $label (${duration}s)"
   echo "-> $label (${duration}s)"
   cat "$log"
   status="$(environment_status "$status" "$log" "${oom_at_submit[$label]:-}")"
+  ci_group_end
   if [ "$status" -ne 0 ]; then
     outcome=failed; failed+=("$label"); repro+=("$command")
     [ "$first_failure_status" -ne 0 ] || first_failure_status="$status"
     case "$status" in 75) kind=resource-unavailable ;; 124) kind=execution-timeout ;; *) kind=execution-failed ;; esac
+    ci_error_annotation "Static check failed: $label" "exit=$status kind=$kind; reproduce: $command"
   fi
   initialize_timing_file
   printf 'static\t%s\t%s\t%s\t%s\t%s\n' "$label" "$outcome" "$duration" "$status" "$kind" >> "$timing_file"
@@ -270,20 +291,33 @@ precheck_group() {
   local group="$1"
   [ -z "${prechecked[$group]:-}" ] || return 0
   prechecked[$group]=1
+  ci_group_begin "$group tool precheck"
   echo "-> $group tool precheck"
   # The floor every group needs to write its logs; below it the group would
   # crash on os error 28 mid-step instead of naming the disk. 75: rerun later.
   python3 scripts/ci/gate_tools.py disk --stage gate --disk-only || {
     local code=$?
+    ci_group_end
     [ "$code" -ne 75 ] || { echo "resource qualification unavailable; the $group group did not start" >&2; exit 75; }
     failed+=("$group disk precheck"); repro+=("python3 scripts/ci/gate_tools.py disk --stage gate --disk-only")
     return 1
   }
+  if [ "${AWAKEN_NO_PULL_IMAGES:-0}" != "1" ]; then
+    python3 scripts/ci/gate_tools.py pull-images --gate "$group" || {
+      local code=$?
+      ci_group_end
+      [ "$code" -ne 75 ] || { echo "required container image pre-pull unavailable; the $group group did not start" >&2; exit 75; }
+      failed+=("$group image pre-pull"); repro+=("python3 scripts/ci/gate_tools.py pull-images --gate $group")
+      return 1
+    }
+  fi
   if ! python3 scripts/ci/gate_tools.py require --gate "$group"; then
+    ci_group_end
     failed+=("$group tool precheck")
     repro+=("python3 scripts/ci/gate_tools.py require --gate $group")
     return 1
   fi
+  ci_group_end
 }
 
 # run "<group>" "<label>" <command...> — runs the check; on failure records its label and
@@ -306,6 +340,7 @@ run() {
     return 0
   fi
   parallel_checks_drain
+  ci_group_begin "$group: $label"
   echo "-> $label"
   started=$SECONDS
   # The step's output is kept so a failure can be checked for a host cause.
@@ -321,16 +356,21 @@ run() {
     code="$(environment_status "$code" "$step_log" "$oom_before")"
   fi
   [ "$step_log" = /dev/null ] || rm -f -- "$step_log"
+  ci_group_end
+  duration=$((SECONDS - started))
   if [ "$code" -eq 0 ]; then
     status=passed
+    if [ "${GITHUB_ACTIONS:-}" = "true" ]; then
+      echo "✓ $group: $label (${duration}s)"
+    fi
   else
     status=failed
     failed+=("$label")
     repro+=("$*")
     [ "$first_failure_status" -ne 0 ] || first_failure_status="$code"
     case "$code" in 75) kind=resource-unavailable ;; 124) kind=execution-timeout ;; *) kind=execution-failed ;; esac
+    ci_error_annotation "Gate failed ($group/$label)" "exit=$code kind=$kind; reproduce: $*"
   fi
-  duration=$((SECONDS - started))
   # A substrate runner may rotate its Cargo target directory. Timing telemetry
   # must never turn a completed release gate into an orchestration failure.
   initialize_timing_file
@@ -395,6 +435,8 @@ run_frontend_browsers() {
 
 run static "repository-hygiene self-test" python3 scripts/ci/check_repository_hygiene.py --self-test
 run static "repository-hygiene" python3 scripts/ci/check_repository_hygiene.py
+run static "git-dep-pins" python3 scripts/ci/check_git_dep_pins.py
+run static "tempdir-hygiene" python3 scripts/ci/check_tempdir_hygiene.py
 run static "dependency-sources self-test" python3 scripts/ci/check_dependency_sources.py --self-test
 run static "host failure classifier self-test" python3 scripts/ci/_environment_failure.py --self-test
 run static "TLC verdict store self-test" python3 scripts/ci/tlc_verdicts.py --self-test
@@ -413,6 +455,7 @@ run static "test-orchestration self-test" python3 scripts/ci/check_test_orchestr
 run static "test-orchestration" python3 scripts/ci/check_test_orchestration.py
 run static "quality stage aggregator self-test" python3 scripts/ci/aggregate_quality_stages.py --self-test
 run static "TLA+ shard planner self-test" python3 scripts/ci/tla_shards.py --self-test
+run static "CI stage summary self-test" python3 scripts/ci/ci_stage_summary.py --self-test
 run static "local fast-build env helper self-test" scripts/dev/fast-build-env.sh --self-test
 run static "affected Rust plan self-test" python3 scripts/ci/rust_test_plan.py --self-test
 run static "affected service plan self-test" python3 scripts/ci/service_test_plan.py --self-test
@@ -513,6 +556,7 @@ run static "reliability evidence contract" python3 scripts/ci/check_reliability.
 run static "Cargo target isolation self-test" scripts/ci/_cargo_target.sh --self-test
 run static "public API gate tests" python3 scripts/ci/test_public_api.py
 run static "Rust gate control-flow self-test" scripts/ci/check-rust.sh --self-test
+run static "Rust changed coverage runner self-test" scripts/ci/rust-changed-coverage.sh --self-test
 # The bootstrap owns the qualified Kani package. Its publication rules run
 # here as well as in the formal group, because a machine that cannot run the
 # formal group is exactly the one those rules exist to keep working.
@@ -543,7 +587,9 @@ run docs "documentation" scripts/ci/check-docs.sh
 # profile and Cargo resolve the full gate uses; its dry-run rows need cargo.
 run rust "crate test runner self-test" scripts/ci/test.sh --self-test
 run rust "rust" scripts/ci/check-rust.sh --full
+run rust "rust-changed-coverage" scripts/ci/rust-changed-coverage.sh --full
 run rust "dependency-advisories" cargo deny --log-level error check advisories
+run rust "dependency-licenses" cargo deny --log-level error check licenses
 run rust "dependency-policy" cargo deny --exclude-dev --log-level error check -D unused-wrapper bans sources
 run api "public-api" scripts/ci/check_public_api.sh --require-tools
 run api "sdk-semver" python3 scripts/ci/check_sdk_semver.py
@@ -557,9 +603,12 @@ run contracts "managed-sdk-oracle" pnpm --filter @awaken/managed-sdk-oracle chec
 # harness that restates its callee's body, and a free symbol standing in for a
 # fact production computes -- against the justified registry and the debts
 # tagged on harnesses, which may not outnumber those at the merge-base.
-if [ "$formal_scope" != kani ] && [ "$formal_scope" != tla-2 ]; then
+case "$formal_scope" in
+  kani|kani-1|kani-2|tla-2) ;;
+  *)
 run formal "proof-input-derivation" python3 scripts/ci/check_proof_input_derivation.py --require-complete --debt-ratchet
-fi
+    ;;
+esac
 # The Kani tier is the caller's: a pull request runs the pr tier, narrowed to
 # the packages its changes can alter (AWAKEN_FORMAL_TIER=pr with
 # AWAKEN_FORMAL_AFFECTED_BASE=<merge-base>); a push, a release and the

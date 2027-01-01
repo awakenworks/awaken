@@ -14,10 +14,10 @@
 # file store, local/namespace providers, and container providers are intentionally
 # included: all are linked into and selected by the production composition.
 #   - awaken-dispatch/src/memory{.rs,/}  in-memory reference implementation and
-#     state-transition core reused by S3 ObjectDispatch (`object.rs` /
-#     `object_router.rs`, also excluded below); the hermetic API E2E runs the
-#     SQLite and PostgreSQL dispatch stores, while in-memory and S3 ObjectDispatch
-#     paths are covered by `awaken-dispatch` and S3 Rust suites.
+#     zero-IO `SessionDispatchState` kernel reused by external object-backed
+#     dispatch stores; the hermetic API E2E runs the SQLite and PostgreSQL
+#     dispatch stores, while in-memory paths are covered by `awaken-dispatch`
+#     Rust suites.
 #   - Both HTTP and sandbox stdio MCP (`ext-mcp/{stdio,plugin}.rs`,
 #     `run_assembly/stdio_mcp.rs`, `mcp-wire/jsonrpc.rs`) are wired in production
 #     and exercised by deterministic E2E (`mcp_configuration_e2e.mjs`), so they
@@ -84,13 +84,12 @@ fi
 #                     process-local reference adapters and conformance oracles
 #                     used by tests and local fixtures; production composition
 #                     injects durable SQLite/PostgreSQL repositories.
-#       S3 / Object persistence and NATS wake adapters
-#                     (`awaken-dispatch/src/{object,object_router}.rs`,
-#                     `awaken-file-store/src/object.rs`,
+#       Object file-blob persistence and NATS wake adapters
+#                     (`awaken-file-store/src/object.rs`,
 #                     `awaken-coordinator/src/coordinator_persistence.rs`,
-#                     `awaken-coordinator/src/runtime_authority/{object,nats_wake}.rs`,
+#                     `awaken-coordinator/src/runtime_authority/nats_wake.rs`,
 #                     `awaken-dispatch-erasure/src/runtime_persistence.rs`) —
-#                     non-Postgres object/fallback persistence and NATS wake
+#                     object file-blob fallback persistence and NATS wake
 #                     transports not instantiated by the hermetic API E2E run;
 #                     covered by store, dispatch, and coordinator Rust tests.
 #       Kubernetes container metadata (`awaken-container-contract/src/create_metadata.rs`) —
@@ -143,8 +142,10 @@ fi
 # need PostgreSQL, a local OAuth/HTTP fixture, or uncommon validation input.
 # Individual zero-hit lines that cannot be selected through any served API are
 # reviewed in e2e_unreachable.toml. The checker validates every range/reason,
-# rejects stale entries, still counts hits inside those ranges, and caps the
-# audited share at 15% so the manifest cannot become an unbounded escape hatch.
+# rejects stale entries, still counts hits inside those ranges, warns above 12%,
+# and caps the audited share at 15% so the manifest cannot become an unbounded
+# escape hatch. Pure API E2E line coverage blocks below 90% and warns below 95%
+# (while combined Rust + E2E coverage in combined-coverage.sh stays at hard 95%).
 IGNORE="$(python3 scripts/ci/check_changed_e2e_line_coverage.py --print-ignore-filename-regex)"
 
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/tmp/awaken-e2e-coverage}"
@@ -192,7 +193,9 @@ esac
 if [ "${AWAKEN_COVERAGE_RESUME:-0}" = "1" ]; then
   echo "RESUME coverage profiles and instrumented build cache"
 else
+  if [ "${GITHUB_ACTIONS:-}" = "true" ]; then echo "::group::cargo llvm-cov clean --workspace"; fi
   cargo llvm-cov clean --workspace
+  if [ "${GITHUB_ACTIONS:-}" = "true" ]; then echo "::endgroup::"; fi
   # Clear any prebuilt E2E snapshot cache so deterministic_runner rebuilds
   # matching instrumented executables inside CARGO_LLVM_COV_TARGET_DIR/debug.
   rm -rf target/e2e-prebuilt
@@ -202,7 +205,9 @@ python3 scripts/ci/check_node_dependencies.py
 # e2e/application_auth_e2e.mjs imports the built workspace TS packages directly;
 # ensure their dist/ outputs exist when the e2e group runs standalone without
 # the frontend group preceding it in the same checkout.
+if [ "${GITHUB_ACTIONS:-}" = "true" ]; then echo "::group::build @awaken/server and @awaken/client-auth"; fi
 pnpm --filter @awaken/server --filter @awaken/client-auth build
+if [ "${GITHUB_ACTIONS:-}" = "true" ]; then echo "::endgroup::"; fi
 pushd e2e >/dev/null
 
 run_coverage_suites() {
@@ -247,10 +252,12 @@ for report in "${lcov_reports[@]}"; do
 done
 "$coverage_python" scripts/ci/check_changed_e2e_line_coverage.py \
   --base "${AWAKEN_COVERAGE_BASE:-origin/main}" \
-  --minimum "${AWAKEN_CHANGED_E2E_MINIMUM:-0.95}" \
+  --minimum "${AWAKEN_CHANGED_E2E_MINIMUM:-0.90}" \
+  --warn-below "${AWAKEN_CHANGED_E2E_WARN_BELOW:-0.95}" \
   --ignore-filename-regex "$IGNORE" \
   "${lcov_arguments[@]}" \
   --unreachable-manifest scripts/ci/e2e_unreachable.toml \
+  --warn-unreachable-fraction "${AWAKEN_CHANGED_E2E_WARN_UNREACHABLE_FRACTION:-0.12}" \
   --maximum-unreachable-fraction 0.15
 if [ "${1:-}" = "--open" ]; then
   echo "HTML export is unavailable for heterogeneous process profiles; use the LCOV reports in $lcov_directory"

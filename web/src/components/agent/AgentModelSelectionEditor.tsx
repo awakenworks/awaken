@@ -3,7 +3,7 @@
 // @formal reason: availability.
 import { text as uiText, useTranslationUpdates, RichText as UiText } from "../../i18n";
 import { ExternalLink, LoaderCircle, TriangleAlert } from "@awaken/ui/icons";
-import { InlineNotice, Button as SharedButton } from "@awaken/ui";
+import { Button as SharedButton, InlineNotice } from "@awaken/ui/core";
 import type { AgentConfig, ExecutableModelOption, ModelSelection, RuntimeCap } from "../../lib/api/types";
 import {
   acpModelChoices,

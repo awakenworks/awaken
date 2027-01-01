@@ -715,7 +715,7 @@ async fn dispatch_store_topology_keeps_one_physical_execution_owner() {
     assert!(ephemeral.dispatch.pool().is_some(), "T1/E1");
 
     let local_store = Arc::new(
-        awaken_dispatch::open_sqlite_dispatch_store(":memory:", system_clock())
+        awaken_dispatch_store::open_sqlite_dispatch_store(":memory:", system_clock())
             .await
             .unwrap(),
     );
@@ -745,7 +745,7 @@ async fn dispatch_store_topology_keeps_one_physical_execution_owner() {
     assert!(local.dispatch.pool().is_some(), "T2/E1");
 
     let coordinator_store = Arc::new(
-        awaken_dispatch::open_sqlite_dispatch_store(":memory:", system_clock())
+        awaken_dispatch_store::open_sqlite_dispatch_store(":memory:", system_clock())
             .await
             .unwrap(),
     );

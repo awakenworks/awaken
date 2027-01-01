@@ -63,6 +63,10 @@ impl Drop for OwnedCheckDirectory {
     }
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "top-level #[tokio::main] process entrypoint"
+)]
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();

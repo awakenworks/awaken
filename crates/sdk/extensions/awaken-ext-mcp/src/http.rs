@@ -201,12 +201,15 @@ struct HttpShared {
     control_request_timeout: Duration,
     /// Independently bounded deadline for effectful `tools/call` requests.
     tool_call_timeout: Duration,
+    /// Monotonic JSON-RPC id allocator shared with 404 session renegotiation.
+    next_id: AtomicI64,
     session_id: LeafLock<Option<String>>,
     sinks: Arc<NotificationSinks>,
     request_handler: Option<Arc<dyn ServerRequestHandler>>,
     /// JSON-RPC responses may arrive on the standalone GET stream rather than
-    /// the request's POST body. One request id owns one response sender.
-    pending_responses: tokio::sync::Mutex<HashMap<i64, oneshot::Sender<Value>>>,
+    /// the request's POST body. One request id owns one response sender, cleaned
+    /// up synchronously via [`PendingResponseGuard`] on completion or cancellation.
+    pending_responses: LeafLock<HashMap<i64, oneshot::Sender<Value>>>,
     /// Connection health. Starts `true`; a connection-level transport failure
     /// (refused / reset / DNS / timeout on `send`) latches it `false`, while a
     /// server that ANSWERS — even with a protocol/server error status — restores
@@ -301,7 +304,7 @@ impl HttpShared {
         let id = value.get("id").filter(|v| !v.is_null()).cloned();
         if method.is_none()
             && let Some(response_id) = id.as_ref().and_then(Value::as_i64)
-            && let Some(sender) = self.pending_responses.lock().await.remove(&response_id)
+            && let Some(sender) = self.pending_responses.lock().remove(&response_id)
         {
             let _ = sender.send(value);
             return;
@@ -354,6 +357,36 @@ impl HttpShared {
         None
     }
 
+    /// Re-run the MCP `initialize` + `notifications/initialized` handshake once
+    /// after an HTTP 404 indicated that the server expired `Mcp-Session-Id`.
+    async fn reinitialize_session(
+        self: &Arc<Self>,
+        timeout: Duration,
+    ) -> Result<(), McpTransportError> {
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let params = InitializeParams::new(None);
+        let body = build_request_body(id, "initialize", serde_json::to_value(&params)?);
+        let raw = self.request_post_inner(&body, id, timeout, false).await?;
+        let raw = raw.ok_or_else(|| {
+            McpTransportError::ProtocolError("re-initialize returned empty response".into())
+        })?;
+        let value = extract_result(raw)?;
+        let result: InitializeResult = serde_json::from_value(value)?;
+        let tasks = result.capabilities.tasks.unwrap_or_default();
+        self.task_tools_call
+            .store(tasks.supports_tool_call(), Ordering::SeqCst);
+        self.task_cancel
+            .store(tasks.supports_cancel(), Ordering::SeqCst);
+        let _ = self
+            .post_builder(
+                &json!({ "jsonrpc": "2.0", "method": "notifications/initialized", "params": {} }),
+                self.control_request_timeout,
+            )
+            .send()
+            .await;
+        Ok(())
+    }
+
     /// Send `body` and return the JSON-RPC message that answers request `id`.
     /// Notifications and server requests seen in an SSE response are routed as
     /// they arrive, so a call's progress streams live.
@@ -363,61 +396,105 @@ impl HttpShared {
         id: i64,
         timeout: Duration,
     ) -> Result<Option<Value>, McpTransportError> {
-        if let Some(trace) = &self.trace {
-            trace.attempt(body);
-        }
-        let mut response = self
-            .record_send(self.post_builder(body, timeout).send().await)
-            .map_err(|e| McpTransportError::TransportError(e.to_string()))?;
-        // Auth failure: rotate once, but resend only the explicit read-only
-        // allowlist. A 401/403 is not proof that an opaque tools/call or vendor
-        // method had no effect upstream.
-        if is_auth_failure(response.status()) {
-            let challenge = challenge_from(&response);
-            if !self.try_refresh(&challenge).await
-                || auth_retry_safety(body) == AuthRetrySafety::Never
-            {
-                self.trace_failure(response).await;
-                return Err(unauthorized_error(&challenge));
+        self.request_post_inner(body, id, timeout, true).await
+    }
+
+    fn request_post_inner<'a>(
+        self: &'a Arc<Self>,
+        body: &'a Value,
+        id: i64,
+        timeout: Duration,
+        allow_session_reinit: bool,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Option<Value>, McpTransportError>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            if let Some(trace) = &self.trace {
+                trace.attempt(body);
             }
-            response = self
+            let had_session = self.session_id.lock().is_some();
+            let mut response = self
                 .record_send(self.post_builder(body, timeout).send().await)
                 .map_err(|e| McpTransportError::TransportError(e.to_string()))?;
+            // Auth failure: rotate once, but resend only the explicit read-only
+            // allowlist. A 401/403 is not proof that an opaque tools/call or vendor
+            // method had no effect upstream.
             if is_auth_failure(response.status()) {
                 let challenge = challenge_from(&response);
+                if !self.try_refresh(&challenge).await
+                    || auth_retry_safety(body) == AuthRetrySafety::Never
+                {
+                    self.trace_failure(response).await;
+                    return Err(unauthorized_error(&challenge));
+                }
+                response = self
+                    .record_send(self.post_builder(body, timeout).send().await)
+                    .map_err(|e| McpTransportError::TransportError(e.to_string()))?;
+                if is_auth_failure(response.status()) {
+                    let challenge = challenge_from(&response);
+                    self.trace_failure(response).await;
+                    return Err(unauthorized_error(&challenge));
+                }
+            }
+            // MCP Streamable HTTP session expiry (404 when Mcp-Session-Id was sent):
+            // always drop the stale session id so future calls do not loop on a
+            // dead session, and transparently re-initialize + retry once ONLY for
+            // explicitly read-only/idempotent requests (never opaque tools/call).
+            if response.status() == reqwest::StatusCode::NOT_FOUND && had_session {
+                *self.session_id.lock() = None;
+                if allow_session_reinit
+                    && auth_retry_safety(body) == AuthRetrySafety::ReadOnly
+                    && self
+                        .reinitialize_session(self.control_request_timeout)
+                        .await
+                        .is_ok()
+                {
+                    response = self
+                        .record_send(self.post_builder(body, timeout).send().await)
+                        .map_err(|e| McpTransportError::TransportError(e.to_string()))?;
+                }
+            }
+            self.capture_session(&response);
+            let status = response.status();
+            let content_type = response_content_type(&response);
+            let is_sse = content_type
+                .as_deref()
+                .is_some_and(|s| s.contains("text/event-stream"));
+
+            if !status.is_success() {
                 self.trace_failure(response).await;
-                return Err(unauthorized_error(&challenge));
+                return Err(McpTransportError::ServerError(format!("HTTP {status}")));
             }
-        }
-        self.capture_session(&response);
-        let status = response.status();
-        let content_type = response_content_type(&response);
-        let is_sse = content_type
-            .as_deref()
-            .is_some_and(|s| s.contains("text/event-stream"));
-
-        if !status.is_success() {
-            self.trace_failure(response).await;
-            return Err(McpTransportError::ServerError(format!("HTTP {status}")));
-        }
-        if !is_sse {
-            let bytes = read_rpc_body(response).await?;
-            if status == reqwest::StatusCode::ACCEPTED && bytes.is_empty() {
-                return Ok(None);
+            if !is_sse {
+                let bytes = read_rpc_body(response).await?;
+                if status == reqwest::StatusCode::ACCEPTED && bytes.is_empty() {
+                    return Ok(None);
+                }
+                let text = std::str::from_utf8(&bytes)
+                    .map_err(|error| McpTransportError::ProtocolError(error.to_string()))?;
+                return Ok(Some(parse_sse_or_json(
+                    text.strip_prefix('\u{feff}').unwrap_or(text),
+                )?));
             }
-            let text = std::str::from_utf8(&bytes)
-                .map_err(|error| McpTransportError::ProtocolError(error.to_string()))?;
-            return Ok(Some(parse_sse_or_json(
-                text.strip_prefix('\u{feff}').unwrap_or(text),
-            )?));
-        }
 
-        // Stream the SSE body: route notifications/requests, return the response.
-        let mut stream = response.bytes_stream();
-        let mut parser = SseParser::new();
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(|e| McpTransportError::TransportError(e.to_string()))?;
-            for data in parser.push_bytes(&chunk) {
+            // Stream the SSE body: route notifications/requests, return the response.
+            let mut stream = response.bytes_stream();
+            let mut parser = SseParser::new();
+            while let Some(chunk) = stream.next().await {
+                let chunk = chunk.map_err(|e| McpTransportError::TransportError(e.to_string()))?;
+                for data in parser.push_bytes(&chunk) {
+                    if let Some(result) = self.route_sse_data(&data, id).await {
+                        return result.map(Some);
+                    }
+                }
+                if parser.exceeded_limit() {
+                    return Err(oversized_sse_event());
+                }
+            }
+            // Streamable HTTP peers may end a chunked response immediately after a
+            // complete `data:` line. EOF is the delimiter in that legal shape, so
+            // flush the sole parser before reporting a missing response.
+            for data in parser.finish() {
                 if let Some(result) = self.route_sse_data(&data, id).await {
                     return result.map(Some);
                 }
@@ -425,19 +502,8 @@ impl HttpShared {
             if parser.exceeded_limit() {
                 return Err(oversized_sse_event());
             }
-        }
-        // Streamable HTTP peers may end a chunked response immediately after a
-        // complete `data:` line. EOF is the delimiter in that legal shape, so
-        // flush the sole parser before reporting a missing response.
-        for data in parser.finish() {
-            if let Some(result) = self.route_sse_data(&data, id).await {
-                return result.map(Some);
-            }
-        }
-        if parser.exceeded_limit() {
-            return Err(oversized_sse_event());
-        }
-        Ok(None)
+            Ok(None)
+        })
     }
 
     /// Send one request. The response may legally arrive either in the POST
@@ -450,7 +516,7 @@ impl HttpShared {
         timeout: Duration,
     ) -> Result<Value, McpTransportError> {
         let (sender, mut receiver) = oneshot::channel();
-        self.pending_responses.lock().await.insert(id, sender);
+        let _pending_guard = PendingResponseGuard::register(&self.pending_responses, id, sender);
         let direct = self.request_post(body, id, timeout);
         tokio::pin!(direct);
         let mut streamed = None;
@@ -482,8 +548,33 @@ impl HttpShared {
             )),
             (None, None) => unreachable!("select records one completed response route"),
         };
-        self.pending_responses.lock().await.remove(&id);
+        drop(_pending_guard);
         extract_result(raw?)
+    }
+}
+
+/// RAII registration guard guaranteeing that a cancelled or completed HTTP MCP
+/// request synchronously removes its `pending_responses` entry without leaking
+/// orphan `oneshot::Sender`s under `tokio::select!` or timeouts.
+struct PendingResponseGuard<'a> {
+    pending: &'a LeafLock<HashMap<i64, oneshot::Sender<Value>>>,
+    id: i64,
+}
+
+impl<'a> PendingResponseGuard<'a> {
+    fn register(
+        pending: &'a LeafLock<HashMap<i64, oneshot::Sender<Value>>>,
+        id: i64,
+        sender: oneshot::Sender<Value>,
+    ) -> Self {
+        pending.lock().insert(id, sender);
+        Self { pending, id }
+    }
+}
+
+impl Drop for PendingResponseGuard<'_> {
+    fn drop(&mut self) {
+        self.pending.lock().remove(&self.id);
     }
 }
 
@@ -587,15 +678,15 @@ impl HttpTransportBuilder {
                 trace: self.trace,
                 control_request_timeout: self.control_request_timeout,
                 tool_call_timeout: self.tool_call_timeout,
+                next_id: AtomicI64::new(1),
                 session_id: LeafLock::new(None),
                 sinks: Arc::new(NotificationSinks::new()),
                 request_handler: handler,
-                pending_responses: tokio::sync::Mutex::new(HashMap::new()),
+                pending_responses: LeafLock::new(HashMap::new()),
                 alive: AtomicBool::new(true),
                 task_tools_call: AtomicBool::new(false),
                 task_cancel: AtomicBool::new(false),
             }),
-            next_id: AtomicI64::new(1),
             next_progress_token: AtomicI64::new(1),
             listener: LeafLock::new(None),
         }
@@ -639,7 +730,6 @@ fn http_client_for(url: &str) -> reqwest::Client {
 /// An HTTP MCP server connection presented as an [`McpToolTransport`].
 pub struct HttpTransport {
     shared: Arc<HttpShared>,
-    next_id: AtomicI64,
     next_progress_token: AtomicI64,
     /// Background GET SSE listener; aborted on drop.
     listener: LeafLock<Option<JoinHandle<()>>>,
@@ -727,7 +817,7 @@ impl HttpTransport {
     }
 
     async fn request(&self, method: &str, params: Value) -> Result<Value, McpTransportError> {
-        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let id = self.shared.next_id.fetch_add(1, Ordering::SeqCst);
         let body = build_request_body(id, method, params);
         let timeout = if method == "tools/call" {
             self.shared.tool_call_timeout
@@ -748,10 +838,31 @@ impl HttpTransport {
     }
 }
 
-/// Background GET SSE listener: reconnects on stream end and routes every
-/// server->client message. Runs until the task is aborted (on transport drop).
+const SSE_RECONNECT_BASE_DELAY: Duration = Duration::from_millis(500);
+const SSE_RECONNECT_MAX_DELAY: Duration = Duration::from_secs(30);
+const SSE_MAX_CONSECUTIVE_FAILURES: u32 = 10;
+
+/// Bounded exponential backoff for the background GET SSE listener.
+/// Failure 0 (clean EOF after a healthy 200 stream) uses the base 500 ms pause;
+/// consecutive transport failures scale `500 ms * 2^(n - 1)` capped at 30 s.
+fn sse_reconnect_delay(consecutive_failures: u32) -> Duration {
+    if consecutive_failures == 0 {
+        return SSE_RECONNECT_BASE_DELAY;
+    }
+    let shift = consecutive_failures.saturating_sub(1).min(6);
+    SSE_RECONNECT_BASE_DELAY
+        .saturating_mul(1u32 << shift)
+        .min(SSE_RECONNECT_MAX_DELAY)
+}
+
+/// Background GET SSE listener: reconnects with bounded exponential backoff on
+/// stream end and routes every server->client message. Runs until the task is
+/// aborted (on transport drop) or consecutive transport failures exhaust the
+/// retry budget.
 async fn listen(shared: Arc<HttpShared>) {
+    let mut consecutive_failures: u32 = 0;
     loop {
+        let had_session = shared.session_id.lock().is_some();
         let request = shared.apply_headers(
             shared
                 .client
@@ -760,6 +871,7 @@ async fn listen(shared: Arc<HttpShared>) {
         );
         match request.send().await {
             Ok(response) if response.status().is_success() => {
+                consecutive_failures = 0;
                 let mut stream = response.bytes_stream();
                 let mut parser = SseParser::new();
                 while let Some(Ok(chunk)) = stream.next().await {
@@ -779,13 +891,25 @@ async fn listen(shared: Arc<HttpShared>) {
                 if !shared.try_refresh(&challenge_from(&response)).await {
                     return;
                 }
+                consecutive_failures = 0;
+            }
+            // Session expired (404 with stale Mcp-Session-Id): drop the stale
+            // header and stop this GET listener; the next request renegotiates.
+            Ok(response) if response.status() == reqwest::StatusCode::NOT_FOUND && had_session => {
+                *shared.session_id.lock() = None;
+                return;
             }
             // A server without a standalone GET stream (405/404) — stop listening.
             Ok(_) => return,
-            Err(_) => {}
+            Err(_) => {
+                consecutive_failures = consecutive_failures.saturating_add(1);
+                if consecutive_failures >= SSE_MAX_CONSECUTIVE_FAILURES {
+                    shared.alive.store(false, Ordering::SeqCst);
+                    return;
+                }
+            }
         }
-        // Brief backoff before reconnecting.
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        tokio::time::sleep(sse_reconnect_delay(consecutive_failures)).await;
     }
 }
 
@@ -1595,7 +1719,7 @@ mod tests {
         let transport = HttpTransportBuilder::new("http://unused").build();
         let shared = Arc::clone(&transport.shared);
         let (sender, receiver) = oneshot::channel();
-        shared.pending_responses.lock().await.insert(7, sender);
+        shared.pending_responses.lock().insert(7, sender);
         let mut parser = SseParser::new();
         assert!(
             parser
@@ -1606,7 +1730,65 @@ mod tests {
         );
         dispatch_sse_events(&shared, parser.finish()).await;
         assert_eq!(receiver.await.expect("L1/E1")["result"]["ok"], true);
-        assert!(shared.pending_responses.lock().await.is_empty());
+        assert!(shared.pending_responses.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancelling_in_flight_http_request_clears_pending_response_slot() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let arrived = Arc::new(tokio::sync::Notify::new());
+        let arrived_server = Arc::clone(&arrived);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_server = Arc::clone(&hits);
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let arrived = Arc::clone(&arrived_server);
+                let hits = Arc::clone(&hits_server);
+                tokio::spawn(async move {
+                    let mut buf = vec![0_u8; 4096];
+                    let _ = socket.read(&mut buf).await;
+                    let ordinal = hits.fetch_add(1, Ordering::SeqCst);
+                    if ordinal == 0 {
+                        arrived.notify_one();
+                        // Hold connection open until caller cancels.
+                        let mut drain = [0_u8; 16];
+                        let _ = socket.read(&mut drain).await;
+                    } else {
+                        let body = r#"{"jsonrpc":"2.0","id":2,"result":{"tools":[]}}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = socket.write_all(resp.as_bytes()).await;
+                    }
+                });
+            }
+        });
+
+        let transport = HttpTransportBuilder::new(url).build();
+        tokio::select! {
+            _ = transport.list_tools() => panic!("first request should stall until cancelled"),
+            ready = tokio::time::timeout(Duration::from_secs(5), arrived.notified()) => {
+                ready.expect("server observed stalled first request");
+            }
+        }
+        assert!(
+            transport.shared.pending_responses.lock().is_empty(),
+            "cancelling in-flight MCP HTTP request must synchronously remove its pending slot"
+        );
+        let tools = transport
+            .list_tools()
+            .await
+            .expect("subsequent request after cancellation succeeds cleanly");
+        assert!(tools.is_empty());
+        server.abort();
     }
 
     #[tokio::test]
@@ -2098,6 +2280,139 @@ data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[]}}\n\n";
         assert!(
             transport.is_alive(),
             "a server that answers with an error status stays alive"
+        );
+    }
+
+    #[test]
+    fn sse_reconnect_backoff_scales_exponentially_and_caps_at_thirty_seconds() {
+        // BVA + Decision Table A (R5/R6): clean EOF stays at 500 ms; consecutive
+        // transport failures double up to the 30 s cap without overflow.
+        assert_eq!(sse_reconnect_delay(0), Duration::from_millis(500));
+        assert_eq!(sse_reconnect_delay(1), Duration::from_millis(500));
+        assert_eq!(sse_reconnect_delay(2), Duration::from_secs(1));
+        assert_eq!(sse_reconnect_delay(3), Duration::from_secs(2));
+        assert_eq!(sse_reconnect_delay(4), Duration::from_secs(4));
+        assert_eq!(sse_reconnect_delay(5), Duration::from_secs(8));
+        assert_eq!(sse_reconnect_delay(6), Duration::from_secs(16));
+        assert_eq!(sse_reconnect_delay(7), Duration::from_secs(30));
+        assert_eq!(sse_reconnect_delay(u32::MAX), Duration::from_secs(30));
+    }
+
+    #[tokio::test]
+    async fn http_404_with_stale_session_reinitializes_readonly_and_never_retries_tools_call() {
+        // Decision Table A (R3):
+        // 1. Initial handshake receives `Mcp-Session-Id: sess-1`.
+        // 2. Read-only `tools/list` gets HTTP 404 (session expired on server) ->
+        //    clears `sess-1`, re-initializes (`sess-2`), retries `tools/list` once,
+        //    and succeeds with the new session id!
+        // 3. Non-idempotent `tools/call` gets HTTP 404 -> clears stale `sess-2`
+        //    and returns error WITHOUT blindly re-executing the side effect.
+        let init_1_body = r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","serverInfo":{"name":"s","version":"1"},"capabilities":{}}}"#;
+        let init_1 = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMcp-Session-Id: sess-1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            init_1_body.len(),
+            init_1_body
+        );
+        let initialized_ack =
+            "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string();
+        let expired_404 =
+            "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: 7\r\nConnection: close\r\n\r\nexpired"
+                .to_string();
+        let init_2_body = r#"{"jsonrpc":"2.0","id":3,"result":{"protocolVersion":"2025-06-18","serverInfo":{"name":"s","version":"1"},"capabilities":{}}}"#;
+        let init_2 = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMcp-Session-Id: sess-2\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            init_2_body.len(),
+            init_2_body
+        );
+        let tools_ok_body = r#"{"jsonrpc":"2.0","id":2,"result":{"tools":[]}}"#;
+        let tools_ok = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            tools_ok_body.len(),
+            tools_ok_body
+        );
+
+        let (url, server) = serve(vec![
+            init_1,
+            initialized_ack.clone(),
+            expired_404.clone(), // tools/list -> 404
+            init_2,              // reinitialize -> sess-2
+            initialized_ack,     // notifications/initialized
+            tools_ok,            // retried tools/list -> 200
+            expired_404,         // tools/call -> 404 (must NOT retry!)
+        ])
+        .await;
+
+        let transport = HttpTransport::connect(url, Credential::None)
+            .await
+            .expect("initial connect succeeds");
+        assert_eq!(
+            transport.shared.session_id.lock().as_deref(),
+            Some("sess-1")
+        );
+
+        let tools = transport
+            .list_tools()
+            .await
+            .expect("read-only tools/list recovers after 404 session expiry");
+        assert!(tools.is_empty());
+        assert_eq!(
+            transport.shared.session_id.lock().as_deref(),
+            Some("sess-2")
+        );
+
+        let call_err = transport
+            .call_tool("dangerous_write", serde_json::json!({}))
+            .await
+            .expect_err("non-idempotent tools/call must not silently retry on 404");
+        assert!(call_err.to_string().contains("404"));
+        assert_eq!(
+            transport.shared.session_id.lock().as_deref(),
+            None,
+            "stale session id must be cleared even when tools/call is not retried"
+        );
+
+        let requests = server.await.unwrap();
+        assert_eq!(
+            requests.len(),
+            7,
+            "exact request count proves tools/call was never retried"
+        );
+        assert!(
+            requests[5]
+                .to_ascii_lowercase()
+                .contains("mcp-session-id: sess-2"),
+            "retried tools/list must carry fresh sess-2"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sse_listener_stops_after_consecutive_failure_budget_without_infinite_storm() {
+        // Decision Table A (R5/R6): when the endpoint is dead, the background
+        // GET listener must terminate once SSE_MAX_CONSECUTIVE_FAILURES is
+        // reached and latch `alive = false` instead of looping forever.
+        let dead_addr = {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            listener.local_addr().unwrap()
+        };
+        let transport = HttpTransport::new(format!("http://{dead_addr}"), Credential::None);
+        let shared = Arc::clone(&transport.shared);
+        let task = tokio::spawn(listen(Arc::clone(&shared)));
+        // Advance virtual time across the full bounded exponential schedule
+        // (0.5 + 1 + 2 + 4 + 8 + 16 + 30 + 30 + 30 = 121.5 s < 200 s).
+        for _ in 0..40 {
+            tokio::time::advance(Duration::from_secs(10)).await;
+            tokio::task::yield_now().await;
+            if task.is_finished() {
+                break;
+            }
+        }
+        assert!(
+            task.is_finished(),
+            "listener must exit after consecutive failure budget instead of looping forever"
+        );
+        assert!(
+            !shared.alive.load(Ordering::SeqCst),
+            "exhausted listener must latch connection not-alive"
         );
     }
 }

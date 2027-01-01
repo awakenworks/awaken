@@ -1,4 +1,5 @@
 //! One real SecretStore crash boundary fixture for both publication envelopes.
+#![allow(unreachable_pub)]
 use awaken_agent_contract::RedactedString;
 use awaken_credential_store::{
     SealedAeadSecretStore,

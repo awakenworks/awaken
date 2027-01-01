@@ -179,6 +179,57 @@ fn observation_batch_is_single_generation_and_never_wraps() {
     }
 }
 
+const PROBE_FAILURE_SUMMARY_EVERY: u64 = 180;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProbeFailureLogDecision {
+    EmitFirst,
+    Suppress,
+    EmitRepeated { suppressed: u64 },
+}
+
+/// Deduplicates consecutive identical observation probe errors (such as a
+/// permanently exhausted ACP capability probe) so stderr stays legible while
+/// still surfacing error transitions and periodic heartbeat summaries.
+#[derive(Debug)]
+pub(crate) struct ProbeFailureLogGate {
+    summary_every: u64,
+    last_error: Option<String>,
+    consecutive_same: u64,
+}
+
+impl ProbeFailureLogGate {
+    pub(crate) fn new(summary_every: u64) -> Self {
+        Self {
+            summary_every: summary_every.max(1),
+            last_error: None,
+            consecutive_same: 0,
+        }
+    }
+
+    pub(crate) fn record_success(&mut self) {
+        self.last_error = None;
+        self.consecutive_same = 0;
+    }
+
+    pub(crate) fn record_failure(&mut self, error: &str) -> ProbeFailureLogDecision {
+        if self.last_error.as_deref() == Some(error) {
+            self.consecutive_same = self.consecutive_same.saturating_add(1);
+            if self.consecutive_same.is_multiple_of(self.summary_every) {
+                ProbeFailureLogDecision::EmitRepeated {
+                    suppressed: self.summary_every.saturating_sub(1),
+                }
+            } else {
+                ProbeFailureLogDecision::Suppress
+            }
+        } else {
+            self.last_error = Some(error.to_owned());
+            self.consecutive_same = 1;
+            ProbeFailureLogDecision::EmitFirst
+        }
+    }
+}
+
 pub(crate) fn spawn_probe(
     cache: Arc<WorkerObservationCache>,
     resolver: Option<Arc<dyn WorkerLocalCredentialResolver>>,
@@ -192,9 +243,10 @@ pub(crate) fn spawn_probe(
         // A slow bounded probe batch must not cause Tokio's default burst mode
         // to replay every missed tick and immediately launch another batch.
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut log_gate = ProbeFailureLogGate::new(PROBE_FAILURE_SUMMARY_EVERY);
         loop {
             interval.tick().await;
-            if let Err(error) = cache
+            match cache
                 .refresh(
                     resolver.as_deref(),
                     capability_source.as_deref(),
@@ -203,9 +255,20 @@ pub(crate) fn spawn_probe(
                 )
                 .await
             {
-                eprintln!(
-                    "worker_observation_probe_failed: {error}; prior observations retain their original deadlines"
-                );
+                Ok(()) => log_gate.record_success(),
+                Err(error) => match log_gate.record_failure(&error) {
+                    ProbeFailureLogDecision::EmitFirst => {
+                        eprintln!(
+                            "worker_observation_probe_failed: {error}; prior observations retain their original deadlines"
+                        );
+                    }
+                    ProbeFailureLogDecision::EmitRepeated { suppressed } => {
+                        eprintln!(
+                            "worker_observation_probe_failed (repeated, suppressed={suppressed}): {error}; prior observations retain their original deadlines"
+                        );
+                    }
+                    ProbeFailureLogDecision::Suppress => {}
+                },
             }
         }
     })
@@ -755,5 +818,57 @@ mod tests {
             );
             assert_eq!(cache.snapshot(), before);
         }
+    }
+
+    #[test]
+    fn probe_failure_log_gate_deduplicates_repeated_errors_at_exact_boundaries() {
+        // State transition + boundary value table (FMECA #5b):
+        // S0: production cadence >= 180 ticks (<= 2 summaries/hr/pod at 10s interval)
+        // S1: initial error -> EmitFirst
+        // S2: identical error ticks 2..=179 -> Suppress
+        // S3: identical error tick 180 -> EmitRepeated { suppressed: 179 }
+        // S4: different error -> EmitFirst (resets counter)
+        // S5: success then same error -> EmitFirst (recovery clears state)
+        const {
+            assert!(
+                super::PROBE_FAILURE_SUMMARY_EVERY >= 180,
+                "S0: production summary interval must cap repeated probe logs <= 2/hr/pod"
+            );
+        }
+        let n = super::PROBE_FAILURE_SUMMARY_EVERY;
+        let mut gate = super::ProbeFailureLogGate::new(n);
+        assert_eq!(
+            gate.record_failure("probe exhausted"),
+            super::ProbeFailureLogDecision::EmitFirst,
+            "S1: first error"
+        );
+        for tick in 2..n {
+            assert_eq!(
+                gate.record_failure("probe exhausted"),
+                super::ProbeFailureLogDecision::Suppress,
+                "S2: tick {tick} suppressed"
+            );
+        }
+        assert_eq!(
+            gate.record_failure("probe exhausted"),
+            super::ProbeFailureLogDecision::EmitRepeated { suppressed: n - 1 },
+            "S3: tick {n} emits periodic summary"
+        );
+        assert_eq!(
+            gate.record_failure("probe exhausted"),
+            super::ProbeFailureLogDecision::Suppress,
+            "tick 21 suppressed again"
+        );
+        assert_eq!(
+            gate.record_failure("different error"),
+            super::ProbeFailureLogDecision::EmitFirst,
+            "S4: new error emits immediately"
+        );
+        gate.record_success();
+        assert_eq!(
+            gate.record_failure("different error"),
+            super::ProbeFailureLogDecision::EmitFirst,
+            "S5: error after recovery emits as fresh"
+        );
     }
 }

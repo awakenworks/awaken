@@ -48,6 +48,8 @@ pub(super) struct ControlStores {
     pub(super) mcp_config: Arc<dyn awaken_agent_config::mcp_config::McpConfigurationRepository>,
     /// Workspace narrowing of the content-capture ceiling (ADR-0050 D3).
     pub(super) telemetry_config: Arc<dyn awaken_config_resolver::WorkspaceTelemetryRepository>,
+    /// Workspace permission evaluation configuration (`/v1/config/permission`).
+    pub(super) permission_config: Arc<dyn awaken_config_resolver::WorkspacePermissionRepository>,
     pub(super) profiles: Arc<dyn awaken_config_resolver::InferenceProfileStore>,
     pub(super) resources: Arc<dyn awaken_config_resolver::AgentInputBindingRepository>,
     /// Authored webhook endpoints are an id-addressed config resource beside
@@ -103,6 +105,7 @@ impl EnvironmentStore {
 pub(super) struct AdminStoreViews {
     pub(super) mcp: Arc<dyn awaken_agent_config::mcp_config::McpConfigurationRepository>,
     pub(super) telemetry: Arc<dyn awaken_config_resolver::WorkspaceTelemetryRepository>,
+    pub(super) permission: Arc<dyn awaken_config_resolver::WorkspacePermissionRepository>,
     pub(super) profiles: Arc<dyn awaken_config_resolver::InferenceProfileStore>,
     pub(super) resources: Arc<dyn awaken_config_resolver::AgentInputBindingRepository>,
     pub(super) webhooks: Arc<dyn awaken_config_resolver::WebhookStore>,
@@ -112,6 +115,7 @@ impl AdminStoreViews {
     where
         T: awaken_agent_config::mcp_config::McpConfigurationRepository
             + awaken_config_resolver::WorkspaceTelemetryRepository
+            + awaken_config_resolver::WorkspacePermissionRepository
             + awaken_config_resolver::InferenceProfileStore
             + awaken_config_resolver::AgentInputBindingRepository
             + awaken_config_resolver::WebhookStore
@@ -121,6 +125,7 @@ impl AdminStoreViews {
         Self {
             mcp: store.clone(),
             telemetry: store.clone(),
+            permission: store.clone(),
             profiles: store.clone(),
             resources: store.clone(),
             webhooks: store,
@@ -945,6 +950,7 @@ pub(super) async fn open_process_stores(
                 secrets: secrets.expect("Control role opens SecretStore"),
                 mcp_config: admin.mcp,
                 telemetry_config: admin.telemetry,
+                permission_config: admin.permission,
                 profiles: admin.profiles,
                 resources: admin.resources,
                 webhooks: admin.webhooks,

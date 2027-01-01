@@ -136,67 +136,11 @@ struct RootGate {
     committed: Option<CommittedReadObservation>,
 }
 
-/// Bounded retries for a fresh `REPEATABLE READ` transaction when PostgreSQL
-/// aborts an uncommitted lock or statement with `SQLSTATE 40001`.
-const PG_SERIALIZATION_RETRY_ATTEMPTS: usize = 4;
-
-enum TxAttemptError<E> {
-    SerializationConflict(String),
-    Terminal(E),
-}
-
-impl<E> TxAttemptError<E> {
-    fn map_terminal<U>(self, f: impl FnOnce(E) -> U) -> TxAttemptError<U> {
-        match self {
-            Self::SerializationConflict(detail) => TxAttemptError::SerializationConflict(detail),
-            Self::Terminal(error) => TxAttemptError::Terminal(f(error)),
-        }
-    }
-}
-
-fn is_pg_serialization_failure(error: &sqlx::Error) -> bool {
-    error
-        .as_database_error()
-        .is_some_and(|database| database.code().as_deref() == Some("40001"))
-}
-
-fn commit_tx_error<E>(
-    error: sqlx::Error,
-    map_non_serialization: impl FnOnce(sqlx::Error) -> E,
-) -> TxAttemptError<E> {
-    if is_pg_serialization_failure(&error) {
-        TxAttemptError::SerializationConflict(error.to_string())
-    } else {
-        TxAttemptError::Terminal(map_non_serialization(error))
-    }
-}
-
-async fn retry_serialization_conflict<T, E, F, Fut>(
-    exhausted: impl Fn(String) -> E,
-    mut attempt_fn: F,
-) -> Result<T, E>
-where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = Result<T, TxAttemptError<E>>>,
-{
-    for attempt in 0..PG_SERIALIZATION_RETRY_ATTEMPTS {
-        match attempt_fn().await {
-            Ok(value) => return Ok(value),
-            Err(TxAttemptError::SerializationConflict(detail)) => {
-                if attempt + 1 < PG_SERIALIZATION_RETRY_ATTEMPTS {
-                    // awaken-allow(wait): bounded backoff after PostgreSQL
-                    // SQLSTATE 40001 aborts an uncommitted REPEATABLE READ
-                    // transaction before retrying in a fresh snapshot.
-                    tokio::time::sleep(std::time::Duration::from_millis(5 << attempt)).await;
-                    continue;
-                }
-                return Err(exhausted(detail));
-            }
-            Err(TxAttemptError::Terminal(error)) => return Err(error),
-        }
-    }
-    unreachable!("PG_SERIALIZATION_RETRY_ATTEMPTS is non-zero")
-}
+use awaken_sql_storage::{
+    PG_RETRYABLE_TX_ATTEMPTS as PG_SERIALIZATION_RETRY_ATTEMPTS,
+    PgTxAttemptError as TxAttemptError, classify_pg_tx_error as commit_tx_error,
+    retry_pg_transaction as retry_serialization_conflict,
+};
 
 fn unavailable(error: impl std::fmt::Display) -> RunError {
     RunError::unavailable(error.to_string())
@@ -219,6 +163,7 @@ impl PostgresWorkerClaims {
         // Recovery and Model/Activity prefix witnesses retain one Repeatable
         // Read snapshot, established before the first claim FOR UPDATE.
         if !matches!(purpose, ClaimPurpose::Resume | ClaimPurpose::ResumeBegin) {
+            // awaken-allow(writable-repeatable-read): every REPEATABLE READ caller runs inside retry_pg_transaction (40001/40P01).
             sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
                 .execute(&mut *transaction)
                 .await
@@ -235,7 +180,7 @@ impl PostgresWorkerClaims {
     ) -> Result<CommitEpochObservation, SessionAdmissionFailure> {
         match self.observe_in_tx(connection, claim, purpose).await {
             Ok(observation) => Ok(observation),
-            Err(TxAttemptError::SerializationConflict(detail)) => Err(unavailable(detail).into()),
+            Err(TxAttemptError::RetryableConflict(detail)) => Err(unavailable(detail).into()),
             Err(TxAttemptError::Terminal(error)) => Err(error),
         }
     }
@@ -248,15 +193,15 @@ impl PostgresWorkerClaims {
     ) -> Result<CommitEpochObservation, TxAttemptError<SessionAdmissionFailure>> {
         let observation = match purpose {
             ClaimPurpose::Activity(_) => {
-                awaken_dispatch::lock_session_run_reservation_checked(connection, claim).await
+                awaken_dispatch_store::lock_session_run_reservation_checked(connection, claim).await
             }
-            _ => awaken_dispatch::lock_running_claim_checked(connection, claim).await,
+            _ => awaken_dispatch_store::lock_running_claim_checked(connection, claim).await,
         }
         .map_err(|error| match error {
-            awaken_dispatch::PostgresClaimLockError::SerializationConflict(detail) => {
-                TxAttemptError::SerializationConflict(detail)
+            awaken_dispatch_store::PostgresClaimLockError::SerializationConflict(detail) => {
+                TxAttemptError::RetryableConflict(detail)
             }
-            awaken_dispatch::PostgresClaimLockError::Dispatch(error) => {
+            awaken_dispatch_store::PostgresClaimLockError::Dispatch(error) => {
                 TxAttemptError::Terminal(internal(error).into())
             }
         })?
@@ -343,7 +288,7 @@ impl PostgresWorkerClaims {
             .await
         {
             Ok(()) => Ok(()),
-            Err(TxAttemptError::SerializationConflict(detail)) => Err(unavailable(detail)),
+            Err(TxAttemptError::RetryableConflict(detail)) => Err(unavailable(detail)),
             Err(TxAttemptError::Terminal(error)) => Err(error),
         }
     }
@@ -431,7 +376,7 @@ impl PostgresWorkerClaims {
                     .map_err(|error| match error {
                         awaken_work_store::PostgresSessionWorkError::SerializationConflict(
                             detail,
-                        ) => TxAttemptError::SerializationConflict(detail),
+                        ) => TxAttemptError::RetryableConflict(detail),
                         awaken_work_store::PostgresSessionWorkError::Work(error) => {
                             TxAttemptError::Terminal(unavailable(error))
                         }
@@ -677,7 +622,7 @@ mod serialization_retry_tests {
         let transient_calls = AtomicUsize::new(0);
         let value = retry_serialization_conflict(unavailable, || async {
             if transient_calls.fetch_add(1, Ordering::SeqCst) < 2 {
-                Err(TxAttemptError::SerializationConflict(
+                Err(TxAttemptError::RetryableConflict(
                     "could not serialize access due to concurrent update".into(),
                 ))
             } else {
@@ -692,7 +637,7 @@ mod serialization_retry_tests {
         let exhausted_calls = AtomicUsize::new(0);
         let exhausted = retry_serialization_conflict(unavailable, || async {
             exhausted_calls.fetch_add(1, Ordering::SeqCst);
-            Err::<(), _>(TxAttemptError::SerializationConflict("40001".into()))
+            Err::<(), _>(TxAttemptError::RetryableConflict("40001".into()))
         })
         .await
         .unwrap_err();
@@ -719,5 +664,182 @@ mod serialization_retry_tests {
             awaken_runtime_contract::runs::RunErrorKind::BadRequest
         );
         assert_eq!(fenced_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn stateful_proptest_worker_claim_retry_and_fence_invariants() {
+        use proptest::prelude::*;
+
+        // Stateful property-based model of Worker Claim verbs running through
+        // `retry_pg_transaction`: verifies that transient 40001/40P01 conflicts
+        // always recover with linearizable checkpoint state, while stale epochs
+        // and expired leases fail closed on attempt 1 with ZERO retries.
+        #[derive(Clone, Debug)]
+        enum Action {
+            PutCheckpoint { seq: u64, conflicts: usize },
+            LoadCheckpoint { conflicts: usize },
+            DeleteCheckpoint { conflicts: usize },
+            ExhaustedConflict,
+            AdvanceEpochFence,
+            ExpireLease,
+            RenewLeaseRestore,
+        }
+
+        let action_strategy = prop_oneof![
+            (1u64..100u64, 0usize..=3usize)
+                .prop_map(|(seq, conflicts)| Action::PutCheckpoint { seq, conflicts }),
+            (0usize..=3usize).prop_map(|conflicts| Action::LoadCheckpoint { conflicts }),
+            (0usize..=3usize).prop_map(|conflicts| Action::DeleteCheckpoint { conflicts }),
+            Just(Action::ExhaustedConflict),
+            Just(Action::AdvanceEpochFence),
+            Just(Action::ExpireLease),
+            Just(Action::RenewLeaseRestore),
+        ];
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        proptest!(ProptestConfig::with_cases(32), |(actions in prop::collection::vec(action_strategy, 8..=20))| {
+            rt.block_on(async {
+                let mut stored_checkpoint: Option<u64> = None;
+                let mut claim_fence: u64 = 1;
+                let mut server_fence: u64 = 1;
+                let mut lease_live = true;
+
+                for action in actions {
+                    match action {
+                        Action::PutCheckpoint { seq, conflicts } => {
+                            let calls = AtomicUsize::new(0);
+                            let mut pending_write = None;
+                            let res = retry_serialization_conflict(unavailable, || {
+                                let attempt_idx = calls.fetch_add(1, Ordering::SeqCst);
+                                async move {
+                                    if claim_fence != server_fence {
+                                        return Err(TxAttemptError::Terminal(
+                                            RunError::bad_request("Session claim is stale"),
+                                        ));
+                                    }
+                                    if !lease_live {
+                                        return Err(TxAttemptError::Terminal(
+                                            RunError::bad_request("Session claim lease has expired"),
+                                        ));
+                                    }
+                                    if attempt_idx < conflicts {
+                                        return Err(TxAttemptError::RetryableConflict(
+                                            if attempt_idx.is_multiple_of(2) {
+                                                "40001"
+                                            } else {
+                                                "40P01"
+                                            }
+                                            .into(),
+                                        ));
+                                    }
+                                    Ok(seq)
+                                }
+                            })
+                            .await;
+                            if claim_fence != server_fence || !lease_live {
+                                prop_assert!(res.is_err());
+                                prop_assert_eq!(
+                                    calls.load(Ordering::SeqCst),
+                                    1,
+                                    "fenced/expired claim must fail on attempt 1 with zero retries"
+                                );
+                            } else {
+                                let committed = res.expect("transient conflicts < 4 must succeed");
+                                pending_write = Some(committed);
+                                prop_assert_eq!(calls.load(Ordering::SeqCst), conflicts + 1);
+                            }
+                            if let Some(val) = pending_write {
+                                stored_checkpoint = Some(val);
+                            }
+                        }
+                        Action::LoadCheckpoint { conflicts } => {
+                            let calls = AtomicUsize::new(0);
+                            let snapshot = stored_checkpoint;
+                            let res = retry_serialization_conflict(unavailable, || {
+                                let attempt_idx = calls.fetch_add(1, Ordering::SeqCst);
+                                async move {
+                                    if claim_fence != server_fence || !lease_live {
+                                        return Err(TxAttemptError::Terminal(
+                                            RunError::conflict("checkpoint claim is no longer current"),
+                                        ));
+                                    }
+                                    if attempt_idx < conflicts {
+                                        return Err(TxAttemptError::RetryableConflict("40001".into()));
+                                    }
+                                    Ok(snapshot)
+                                }
+                            })
+                            .await;
+                            if claim_fence != server_fence || !lease_live {
+                                prop_assert!(res.is_err());
+                                prop_assert_eq!(calls.load(Ordering::SeqCst), 1);
+                            } else {
+                                prop_assert_eq!(res.unwrap(), stored_checkpoint);
+                                prop_assert_eq!(calls.load(Ordering::SeqCst), conflicts + 1);
+                            }
+                        }
+                        Action::DeleteCheckpoint { conflicts } => {
+                            let calls = AtomicUsize::new(0);
+                            let res = retry_serialization_conflict(unavailable, || {
+                                let attempt_idx = calls.fetch_add(1, Ordering::SeqCst);
+                                async move {
+                                    if claim_fence != server_fence || !lease_live {
+                                        return Err(TxAttemptError::Terminal(
+                                            RunError::bad_request("Session claim is stale"),
+                                        ));
+                                    }
+                                    if attempt_idx < conflicts {
+                                        return Err(TxAttemptError::RetryableConflict("40P01".into()));
+                                    }
+                                    Ok(())
+                                }
+                            })
+                            .await;
+                            if claim_fence != server_fence || !lease_live {
+                                prop_assert!(res.is_err());
+                                prop_assert_eq!(calls.load(Ordering::SeqCst), 1);
+                            } else {
+                                prop_assert!(res.is_ok());
+                                stored_checkpoint = None;
+                                prop_assert_eq!(calls.load(Ordering::SeqCst), conflicts + 1);
+                            }
+                        }
+                        Action::ExhaustedConflict => {
+                            let calls = AtomicUsize::new(0);
+                            let res = retry_serialization_conflict(unavailable, || {
+                                calls.fetch_add(1, Ordering::SeqCst);
+                                async {
+                                    Err::<(), _>(TxAttemptError::RetryableConflict("40001".into()))
+                                }
+                            })
+                            .await;
+                            prop_assert_eq!(
+                                res.unwrap_err().kind,
+                                awaken_runtime_contract::runs::RunErrorKind::Unavailable
+                            );
+                            prop_assert_eq!(
+                                calls.load(Ordering::SeqCst),
+                                PG_SERIALIZATION_RETRY_ATTEMPTS
+                            );
+                        }
+                        Action::AdvanceEpochFence => {
+                            server_fence = server_fence.checked_add(1).unwrap();
+                        }
+                        Action::ExpireLease => {
+                            lease_live = false;
+                        }
+                        Action::RenewLeaseRestore => {
+                            claim_fence = server_fence;
+                            lease_live = true;
+                        }
+                    }
+                }
+                Ok(())
+            })?;
+        });
     }
 }

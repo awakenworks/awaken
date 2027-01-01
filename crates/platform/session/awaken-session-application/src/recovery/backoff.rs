@@ -75,11 +75,56 @@ pub(crate) fn next_session_recovery_delay(
     }
 }
 
+/// Pure admission predicate for refreshing the full-scan Event-batch cutover
+/// validation projection at the end of a recovery cycle.
+///
+/// Scheduled cycles (including startup `t = 0` and the periodic 30s sweep)
+/// always publish a fresh cutover snapshot. External-wake cycles publish when
+/// no baseline snapshot exists yet, when this cycle settled durable work, or
+/// when Event-batch reconciliation reported failures. Empty external wakes that
+/// settled nothing after a baseline already exists skip the redundant second
+/// full scan of `sessions.db`.
+#[must_use]
+pub(crate) const fn should_refresh_cutover_validation(
+    trigger: SessionRecoveryTrigger,
+    settled: usize,
+    event_batch_failures: usize,
+    has_published_snapshot: bool,
+) -> bool {
+    matches!(trigger, SessionRecoveryTrigger::Scheduled)
+        || !has_published_snapshot
+        || settled > 0
+        || event_batch_failures > 0
+}
+
+/// Pure predicate deciding whether a synchronous Session hot path (Event-batch
+/// admission/drive or Run-boundary settlement) must wake the background
+/// [`SessionRecovery`](super::SessionRecovery) supervisor.
+///
+/// Any incomplete drive, error, remaining Event/Outcome/Resource work, or
+/// retained User-Event fallback MUST wake recovery. Only when synchronous
+/// handling completed cleanly with zero pending follow-up work on the Session
+/// root may the redundant full-table recovery wake be suppressed.
+#[must_use]
+pub(crate) const fn session_hot_path_needs_recovery_wake(
+    drive_succeeded_and_drained: bool,
+    needs_event_reconciliation: bool,
+    needs_outcome_reconciliation: bool,
+    needs_resource_reconciliation: bool,
+) -> bool {
+    !drive_succeeded_and_drained
+        || needs_event_reconciliation
+        || needs_outcome_reconciliation
+        || needs_resource_reconciliation
+}
+
 #[cfg(kani)]
 mod proofs {
     use super::{
         EXTERNAL_WAKE_COOLDOWN, SessionRecoveryTrigger, external_wake_coalescing_delay,
-        next_external_wake_cooldown, next_session_recovery_delay, session_recovery_delay,
+        next_external_wake_cooldown, next_session_recovery_delay,
+        session_hot_path_needs_recovery_wake, session_recovery_delay,
+        should_refresh_cutover_validation,
     };
     use std::time::Duration;
 
@@ -166,13 +211,60 @@ mod proofs {
             assert_eq!(armed, Duration::ZERO);
         }
     }
+
+    /// @obligation session_realization.recovery_backoff_is_bounded_and_dependency_wakes_never_postpone_the_existing_deadline
+    #[kani::proof]
+    fn cutover_validation_refresh_never_skips_scheduled_initial_progress_or_failure() {
+        let is_scheduled: bool = kani::any();
+        let trigger = if is_scheduled {
+            SessionRecoveryTrigger::Scheduled
+        } else {
+            SessionRecoveryTrigger::ExternalWake
+        };
+        let settled: usize = kani::any();
+        let event_batch_failures: usize = kani::any();
+        let has_published_snapshot: bool = kani::any();
+        let refresh = should_refresh_cutover_validation(
+            trigger,
+            settled,
+            event_batch_failures,
+            has_published_snapshot,
+        );
+        if is_scheduled || !has_published_snapshot || settled > 0 || event_batch_failures > 0 {
+            assert!(refresh);
+        } else {
+            assert!(!refresh);
+        }
+    }
+
+    /// @obligation session_realization.recovery_backoff_is_bounded_and_dependency_wakes_never_postpone_the_existing_deadline
+    #[kani::proof]
+    fn session_hot_path_wake_predicate_never_drops_pending_work() {
+        let drive_succeeded_and_drained: bool = kani::any();
+        let needs_event: bool = kani::any();
+        let needs_outcome: bool = kani::any();
+        let needs_resource: bool = kani::any();
+        let wake = session_hot_path_needs_recovery_wake(
+            drive_succeeded_and_drained,
+            needs_event,
+            needs_outcome,
+            needs_resource,
+        );
+        if !drive_succeeded_and_drained || needs_event || needs_outcome || needs_resource {
+            assert!(wake);
+        } else {
+            assert!(!wake);
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
         EXTERNAL_WAKE_COOLDOWN, SessionRecoveryTrigger, external_wake_coalescing_delay,
-        next_external_wake_cooldown, next_session_recovery_delay, session_recovery_delay,
+        next_external_wake_cooldown, next_session_recovery_delay,
+        session_hot_path_needs_recovery_wake, session_recovery_delay,
+        should_refresh_cutover_validation,
     };
 
     #[test]
@@ -297,5 +389,62 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn cutover_validation_refresh_decision_table_covers_every_cause_combination() {
+        /* Causes: C1 trigger (Scheduled/ExternalWake); C2 settled > 0;
+         * C3 event_batch_failures > 0; C4 has_published_snapshot.
+         * Only an empty ExternalWake with zero failures after a baseline
+         * already exists may skip the redundant full-table cutover scan. */
+        assert!(should_refresh_cutover_validation(
+            SessionRecoveryTrigger::Scheduled,
+            0,
+            0,
+            true
+        ));
+        assert!(should_refresh_cutover_validation(
+            SessionRecoveryTrigger::ExternalWake,
+            0,
+            0,
+            false
+        ));
+        assert!(should_refresh_cutover_validation(
+            SessionRecoveryTrigger::ExternalWake,
+            1,
+            0,
+            true
+        ));
+        assert!(should_refresh_cutover_validation(
+            SessionRecoveryTrigger::ExternalWake,
+            0,
+            1,
+            true
+        ));
+        assert!(!should_refresh_cutover_validation(
+            SessionRecoveryTrigger::ExternalWake,
+            0,
+            0,
+            true
+        ));
+    }
+
+    #[test]
+    fn hot_path_wake_suppression_requires_complete_clean_session_state() {
+        assert!(!session_hot_path_needs_recovery_wake(
+            true, false, false, false
+        ));
+        assert!(session_hot_path_needs_recovery_wake(
+            false, false, false, false
+        ));
+        assert!(session_hot_path_needs_recovery_wake(
+            true, true, false, false
+        ));
+        assert!(session_hot_path_needs_recovery_wake(
+            true, false, true, false
+        ));
+        assert!(session_hot_path_needs_recovery_wake(
+            true, false, false, true
+        ));
     }
 }

@@ -818,3 +818,118 @@ async fn unscheduled_pod_absence_and_replacement_require_current_response_author
         }
     }
 }
+
+#[tokio::test]
+async fn unscheduled_create_disposes_unbound_pending_claim_and_preserves_bound_or_rebuild_claim() {
+    for (scenario, bound_volume, pass_fence, expect_claim_deleted) in [
+        ("create-unbound-pending", false, true, true),
+        ("create-bound-volume", true, true, false),
+        ("rebuild-no-claim-grant", false, false, false),
+    ] {
+        let fence =
+            pc::SandboxEffectFence::new("create", "owner", "boot", 1, u64::MAX - 1).unwrap();
+        let authority = Arc::new(EffectAuthority::new(&fence));
+        let (runtime, state, _, _, server) = fixture(0, false).await;
+        {
+            let mut guard = state.lock().unwrap();
+            guard.projected.clear();
+            let pod = guard.pod.as_mut().unwrap();
+            fixture_original_participants(pod, &runtime.namespace, std::iter::empty());
+            mark_original_pending_unschedulable(pod);
+            let claim = guard.claim.as_mut().unwrap();
+            claim.metadata.finalizers = None;
+            crate::stamp_effect_fence(claim, &fence);
+            if bound_volume {
+                claim.spec.get_or_insert_with(Default::default).volume_name =
+                    Some("pv-bound-1".into());
+                claim.status = Some(serde_json::from_value(json!({ "phase": "Bound" })).unwrap());
+            } else {
+                claim.spec.get_or_insert_with(Default::default).volume_name = None;
+                claim.status = Some(serde_json::from_value(json!({ "phase": "Pending" })).unwrap());
+            }
+        }
+        let admit = || {
+            pc::with_current_sandbox_effect(&fence, authority.as_ref(), |_| Ok(())).map_err(backend)
+        };
+        let disposition = if pass_fence {
+            creation::UnscheduledClaimDisposition::from_realization(
+                &ContainerRealizationIntent::Create,
+                true,
+                Some(&fence),
+            )
+        } else {
+            creation::UnscheduledClaimDisposition::from_realization(
+                &ContainerRealizationIntent::Rebuild {
+                    source_incarnation: "inc-prev".into(),
+                    source_runtime_handle: None,
+                },
+                true,
+                Some(&fence),
+            )
+        };
+        creation::dispose_unscheduled_pod_with_claim(
+            &runtime,
+            "awaken-cleanup",
+            "pod-uid",
+            "attempt",
+            disposition,
+            &admit,
+        )
+        .await
+        .expect(scenario);
+        server.abort();
+        let _ = server.await;
+        let guard = state.lock().unwrap();
+        assert!(guard.pod.is_none(), "{scenario}: Pod must be deleted");
+        assert_eq!(
+            guard.claim.is_none(),
+            expect_claim_deleted,
+            "{scenario}: unexpected claim retention state"
+        );
+    }
+}
+
+#[test]
+fn unscheduled_claim_disposition_and_observed_claim_decision_table_is_exhaustive() {
+    let fence = pc::SandboxEffectFence::new("create", "owner", "boot", 1, u64::MAX - 1).unwrap();
+    let rebuild = ContainerRealizationIntent::Rebuild {
+        source_incarnation: "inc-0".into(),
+        source_runtime_handle: None,
+    };
+    for is_create in [false, true] {
+        let intent = if is_create {
+            &ContainerRealizationIntent::Create
+        } else {
+            &rebuild
+        };
+        for claim_required in [false, true] {
+            for has_fence in [false, true] {
+                let d = creation::UnscheduledClaimDisposition::from_realization(
+                    intent,
+                    claim_required,
+                    has_fence.then_some(&fence),
+                );
+                let expected = is_create && claim_required && has_fence;
+                assert_eq!(d.disposal_fence().is_some(), expected);
+            }
+        }
+    }
+    for matches_uid in [false, true] {
+        for volume_bound in [false, true] {
+            for is_pending in [false, true] {
+                for fence_matches in [false, true] {
+                    let delete = creation::should_dispose_observed_claim(
+                        matches_uid,
+                        volume_bound,
+                        is_pending,
+                        fence_matches,
+                    );
+                    assert_eq!(
+                        delete,
+                        matches_uid && !volume_bound && is_pending && fence_matches
+                    );
+                }
+            }
+        }
+    }
+}

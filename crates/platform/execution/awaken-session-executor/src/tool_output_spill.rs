@@ -104,11 +104,37 @@ fn stable_output_path(run_id: &RunId, call_id: &str) -> String {
 }
 
 fn truncated_preview(content: &str, visible_path: &str) -> String {
+    let total_chars = content.chars().count();
+    let total_lines = content.bytes().filter(|&b| b == b'\n').count() + 1;
     let notice = format!(
-        "\n\n[Tool output truncated: the complete output was written to {visible_path}. Read that file to access the full result.]"
+        "\n\n[Tool output truncated ({total_chars} chars, {total_lines} lines): the complete output was written to {visible_path}. Use `read` with `view_range` or `grep` on that file to inspect omitted sections.]"
     );
     let kept = MAX_INLINE_TOOL_OUTPUT_CHARS.saturating_sub(notice.chars().count());
-    let mut preview: String = content.chars().take(kept).collect();
+    let head_budget = kept / 3;
+    let mut marker = String::new();
+    let mut tail_budget = kept.saturating_sub(head_budget);
+    // Reserve space for a mid-truncation marker when we have room to show both
+    // head and tail (so build errors / test failures at the tail stay visible).
+    if head_budget >= 64 && tail_budget >= 128 {
+        let omitted_est = total_chars.saturating_sub(kept);
+        let candidate = format!("\n\n... [{omitted_est} chars omitted] ...\n\n");
+        let candidate_chars = candidate.chars().count();
+        if tail_budget > candidate_chars + 64 {
+            marker = candidate;
+            tail_budget -= candidate_chars;
+        }
+    }
+    let mut preview = String::with_capacity(MAX_INLINE_TOOL_OUTPUT_CHARS);
+    if marker.is_empty() {
+        preview.extend(content.chars().take(kept));
+    } else {
+        let chars: Vec<char> = content.chars().collect();
+        let head_end = head_budget.min(chars.len());
+        let tail_start = chars.len().saturating_sub(tail_budget).max(head_end);
+        preview.extend(&chars[..head_end]);
+        preview.push_str(&marker);
+        preview.extend(&chars[tail_start..]);
+    }
     preview.push_str(&notice);
     preview
 }
@@ -195,7 +221,10 @@ mod tests {
             "S1/S2 do not create the spill file in the provider-owned layout"
         );
 
-        let oversized = format!("{}界", "x".repeat(MAX_INLINE_TOOL_OUTPUT_CHARS));
+        let oversized = format!(
+            "HEAD_START_{}_TAIL_ERROR_MARKER界",
+            "x".repeat(MAX_INLINE_TOOL_OUTPUT_CHARS)
+        );
         let preview = spiller
             .spill(&run_id, call_id, oversized.clone())
             .await
@@ -208,6 +237,15 @@ mod tests {
         );
         assert_eq!(preview.chars().count(), MAX_INLINE_TOOL_OUTPUT_CHARS, "S3");
         assert!(preview.contains(&logical), "S3");
+        assert!(preview.contains("HEAD_START_"), "S3 preserves head");
+        assert!(
+            preview.contains("TAIL_ERROR_MARKER界"),
+            "S3 preserves tail diagnostics"
+        );
+        assert!(
+            preview.contains("chars omitted]"),
+            "S3 marks omitted middle"
+        );
         assert!(!logical.contains(".."), "S4/S5");
         let bash = environment
             .agent_tools()

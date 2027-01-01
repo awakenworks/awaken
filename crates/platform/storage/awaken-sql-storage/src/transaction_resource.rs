@@ -98,6 +98,7 @@ impl PgTransactionOwner {
             // cancellation/close, so failure during BEGIN cannot return a dirty
             // connection while retained views still exist.
             PgTransactionManager::begin(&mut connection, None).await?;
+            // awaken-allow(writable-repeatable-read): PgTransactionOwner callers retry SQLSTATE 40001/40P01 in a fresh owner.
             sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
                 .execute(&mut *connection)
                 .await?;

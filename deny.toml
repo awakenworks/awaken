@@ -46,6 +46,10 @@ deny = [
         # content-types (`application/x-git-*-request`); construction still uses
         # the authority's `awaken_outbound_http::rustls_client_builder`.
         "awaken-git-smart-http",
+        # The stateless LLM Gateway streams provider-native SSE responses and
+        # mirrors provider headers/status codes; construction still uses the
+        # authority's `awaken_outbound_http::rustls_client_builder` and SSRF checks.
+        "awaken-protocol-llm-gateway",
         # Second transport authority, for the Worker-to-Coordinator plane: owns
         # the signed `RequestBuilder` seam and the private-CA client, and takes
         # its provider selection from awaken-outbound-http.
@@ -115,4 +119,25 @@ ignore = [
     { id = "RUSTSEC-2026-0542", reason = "Unmaintained, not vulnerable, no maintained release. Reached only through object_store 0.14's duration parsing; no workspace crate depends on humantime directly." },
     { id = "RUSTSEC-2026-0381", reason = "Immutable webpki-roots 0.26.11 only re-exports v1 certificate data. check_trust_roots.py pins its registry checksum and forwarding edge, rejects actual data below 1.0.10, and refuses this exception once the last shim is removed." },
     { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4.1.3 is affected only when compiled with nightly Rust and AVX-512; this workspace pins stable rustc 1.96.0 in rust-toolchain.toml (explicitly listed as unaffected by the advisory). Reached via ed25519-dalek 2.2.0 (^4 constraint from awaken-iam-contract and nkeys/async-nats) until upstream moves to curve25519-dalek >=5.1.0." },
+]
+
+# Permissive license allowlist for an Apache-2.0 workspace and published SDK.
+# Every entry below is Apache-2.0 compatible and required by the locked graph
+# (no copyleft-only crates exist; dual-licensed crates such as `r-efi` satisfy
+# this policy via MIT/Apache-2.0). `unused-allowed-license = "deny"` ensures
+# retired licenses are pruned when the last crate using them leaves the graph.
+[licenses]
+confidence-threshold = 0.8
+unused-allowed-license = "deny"
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "MIT-0",
+    "Unicode-3.0",
+    "Zlib",
 ]

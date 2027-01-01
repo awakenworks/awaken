@@ -1065,6 +1065,8 @@ pub(crate) mod tests {
             session_activity_admission_required: false,
             sandbox: Some("sbx-opaque-ref".into()),
             assignment: None,
+            initial_recovery_snapshot: None,
+            initial_session_directive: None,
         };
         let back: Claimed =
             serde_json::from_str(&serde_json::to_string(&claimed).expect("serializes"))

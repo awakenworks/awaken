@@ -184,6 +184,10 @@
 /v1/capabilities @ws | 405 allow=GET,HEAD h=anthropic-workspace-id,content-length,request-id | 404 | 401 allow=GET,HEAD h=content-length,content-type,request-id | 404 h=content-length | 404
 /v1/card | 405 allow=GET,HEAD h=content-length | 404 | 403 allow=GET,HEAD h=content-length,content-type,request-id | 405 allow=GET,HEAD h=content-length | 404
 /v1/card @ws | 405 allow=GET,HEAD h=content-length | 404 | 403 allow=GET,HEAD h=content-length,content-type,request-id | 405 allow=GET,HEAD h=content-length | 404
+/v1/client/threads/{thread_id}/attachments | 401 allow=POST h=content-length,content-type | 404 | 401 allow=POST h=content-length,content-type | 401 allow=POST h=content-length,content-type | 404
+/v1/client/threads/{thread_id}/attachments @ws | 401 allow=POST h=content-length,content-type | 404 | 401 allow=POST h=content-length,content-type | 401 allow=POST h=content-length,content-type | 404
+/v1/client/threads/{thread_id}/attachments/{resource_id} | 401 allow=DELETE h=content-length,content-type | 404 | 401 allow=DELETE h=content-length,content-type | 401 allow=DELETE h=content-length,content-type | 404
+/v1/client/threads/{thread_id}/attachments/{resource_id} @ws | 401 allow=DELETE h=content-length,content-type | 404 | 401 allow=DELETE h=content-length,content-type | 401 allow=DELETE h=content-length,content-type | 404
 /v1/config/agent-previews/{preview_id} | 405 allow=POST,DELETE h=anthropic-workspace-id,content-length,request-id | 404 | 401 allow=POST,DELETE h=content-length,content-type,request-id | 404 | 404
 /v1/config/agent-previews/{preview_id} @ws | 405 allow=POST,DELETE h=anthropic-workspace-id,content-length,request-id | 404 | 401 allow=POST,DELETE h=content-length,content-type,request-id | 404 h=content-length | 404
 /v1/config/agents | 405 allow=GET,HEAD h=anthropic-workspace-id,content-length,request-id | 404 | 401 allow=GET,HEAD h=content-length,content-type,request-id | 404 | 404
@@ -200,6 +204,8 @@
 /v1/config/agents/{id}/validate @ws | 405 allow=POST h=anthropic-workspace-id,content-length,request-id | 404 | 401 allow=POST h=content-length,content-type,request-id | 404 h=content-length | 404
 /v1/config/application-mcp-credentials | 405 allow=POST h=anthropic-workspace-id,content-length,request-id | 404 | 401 allow=POST h=content-length,content-type,request-id | 404 | 404
 /v1/config/application-mcp-credentials @ws | 405 allow=POST h=anthropic-workspace-id,content-length,request-id | 404 | 401 allow=POST h=content-length,content-type,request-id | 404 h=content-length | 404
+/v1/config/assist/suggest | 405 allow=POST h=anthropic-workspace-id,content-length,request-id | 404 | 401 allow=POST h=content-length,content-type,request-id | 404 | 404
+/v1/config/assist/suggest @ws | 405 allow=POST h=anthropic-workspace-id,content-length,request-id | 404 | 401 allow=POST h=content-length,content-type,request-id | 404 h=content-length | 404
 /v1/config/brokered-models/refresh | 405 allow=POST h=anthropic-workspace-id,content-length,request-id | 404 | 401 allow=POST h=content-length,content-type,request-id | 404 | 404
 /v1/config/brokered-models/refresh @ws | 405 allow=POST h=anthropic-workspace-id,content-length,request-id | 404 | 401 allow=POST h=content-length,content-type,request-id | 404 h=content-length | 404
 /v1/config/capabilities | 405 allow=GET,HEAD h=anthropic-workspace-id,content-length,request-id | 404 | 401 allow=GET,HEAD h=content-length,content-type,request-id | 404 | 404
@@ -374,8 +380,8 @@
 /v1/memory_stores/{id}/memory_versions/{vid} @ws | 405 allow=GET,HEAD h=anthropic-workspace-id,content-length,request-id | 404 | 401 allow=GET,HEAD h=content-length,content-type,request-id | 405 allow=GET,HEAD h=anthropic-workspace-id,content-length,request-id | 404
 /v1/memory_stores/{id}/memory_versions/{vid}/redact | 405 allow=POST h=anthropic-workspace-id,content-length,request-id | 404 | 401 allow=POST h=content-length,content-type,request-id | 405 allow=POST h=anthropic-workspace-id,content-length,request-id | 404
 /v1/memory_stores/{id}/memory_versions/{vid}/redact @ws | 405 allow=POST h=anthropic-workspace-id,content-length,request-id | 404 | 401 allow=POST h=content-length,content-type,request-id | 405 allow=POST h=anthropic-workspace-id,content-length,request-id | 404
-/v1/messages | 404 | 404 | 404 | 404 | 404
-/v1/messages @ws | 404 h=content-length | 404 | 404 h=content-length | 404 h=content-length | 404
+/v1/messages | 405 allow=POST h=content-length | 404 | 401 allow=POST h=content-length,content-type,request-id | 405 allow=POST h=content-length | 404
+/v1/messages @ws | 405 allow=POST h=content-length | 404 | 401 allow=POST h=content-length,content-type,request-id | 405 allow=POST h=content-length | 404
 /v1/message:send | 405 allow=POST h=content-length | 404 | 401 allow=POST h=content-length,content-type,request-id | 405 allow=POST h=content-length | 404
 /v1/message:send @ws | 405 allow=POST h=content-length | 404 | 401 allow=POST h=content-length,content-type,request-id | 405 allow=POST h=content-length | 404
 /v1/message:stream | 405 allow=POST h=content-length | 404 | 401 allow=POST h=content-length,content-type,request-id | 405 allow=POST h=content-length | 404
@@ -656,3 +662,20 @@
 /v1/awaken/client-tokens/{id} @ws | 405 allow=DELETE h=anthropic-workspace-id,content-length,request-id | 404 | 401 allow=DELETE h=content-length,content-type,request-id | 405 allow=DELETE h=anthropic-workspace-id,content-length,request-id | 404
 /v1/awaken/sessions/{id}/sandbox/suspend | 405 allow=POST h=anthropic-workspace-id,content-length,request-id | 404 | 401 allow=POST h=content-length,content-type,request-id | 405 allow=POST h=anthropic-workspace-id,content-length,request-id | 404
 /v1/awaken/sessions/{id}/sandbox/suspend @ws | 405 allow=POST h=anthropic-workspace-id,content-length,request-id | 404 | 401 allow=POST h=content-length,content-type,request-id | 405 allow=POST h=anthropic-workspace-id,content-length,request-id | 404
+/v1/messages/count_tokens | 405 allow=POST h=content-length | 404 | 401 allow=POST h=content-length,content-type,request-id | 405 allow=POST h=content-length | 404
+/v1/messages/count_tokens @ws | 405 allow=POST h=content-length | 404 | 401 allow=POST h=content-length,content-type,request-id | 405 allow=POST h=content-length | 404
+/v1/openai/chat/completions | 405 allow=POST h=content-length | 404 | 401 allow=POST h=content-length,content-type,request-id | 405 allow=POST h=content-length | 404
+/v1/openai/chat/completions @ws | 405 allow=POST h=content-length | 404 | 401 allow=POST h=content-length,content-type,request-id | 405 allow=POST h=content-length | 404
+/v1/openai/responses | 405 allow=POST h=content-length | 404 | 401 allow=POST h=content-length,content-type,request-id | 405 allow=POST h=content-length | 404
+/v1/openai/responses @ws | 405 allow=POST h=content-length | 404 | 401 allow=POST h=content-length,content-type,request-id | 405 allow=POST h=content-length | 404
+/v1/openai/models | 405 allow=GET,HEAD h=content-length | 404 | 401 allow=GET,HEAD h=content-length,content-type,request-id | 405 allow=GET,HEAD h=content-length | 404
+/v1/openai/models @ws | 405 allow=GET,HEAD h=content-length | 404 | 401 allow=GET,HEAD h=content-length,content-type,request-id | 405 allow=GET,HEAD h=content-length | 404
+/v1/openai/models/{id} | 405 allow=GET,HEAD h=content-length | 404 | 401 allow=GET,HEAD h=content-length,content-type,request-id | 405 allow=GET,HEAD h=content-length | 404
+/v1/openai/models/{id} @ws | 405 allow=GET,HEAD h=content-length | 404 | 401 allow=GET,HEAD h=content-length,content-type,request-id | 405 allow=GET,HEAD h=content-length | 404
+/v1/chat/completions | 405 allow=POST h=content-length | 404 | 401 allow=POST h=content-length,content-type,request-id | 405 allow=POST h=content-length | 404
+/v1/chat/completions @ws | 405 allow=POST h=content-length | 404 | 401 allow=POST h=content-length,content-type,request-id | 405 allow=POST h=content-length | 404
+/v1/responses | 405 allow=POST h=content-length | 404 | 401 allow=POST h=content-length,content-type,request-id | 405 allow=POST h=content-length | 404
+/v1/responses @ws | 405 allow=POST h=content-length | 404 | 401 allow=POST h=content-length,content-type,request-id | 405 allow=POST h=content-length | 404
+/openai/v1/chat/completions | 405 allow=POST h=content-length | 404 | 401 allow=POST h=content-length,content-type,request-id | 405 allow=POST h=content-length | 404
+/openai/v1/responses | 405 allow=POST h=content-length | 404 | 401 allow=POST h=content-length,content-type,request-id | 405 allow=POST h=content-length | 404
+/openai/v1/models | 405 allow=GET,HEAD h=content-length | 404 | 401 allow=GET,HEAD h=content-length,content-type,request-id | 405 allow=GET,HEAD h=content-length | 404

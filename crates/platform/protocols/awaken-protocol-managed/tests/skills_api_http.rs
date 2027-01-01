@@ -341,7 +341,7 @@ async fn ga_skill_projection_and_query_only_selector_match_official_sdk() {
     assert_eq!(response.status(), StatusCode::OK, "G5/archive");
     assert_eq!(
         response.headers()["content-type"],
-        "application/x-tar",
+        "application/zip",
         "G5/E4"
     );
 
@@ -413,6 +413,10 @@ async fn ga_skill_projection_and_query_only_selector_match_official_sdk() {
         .await
         .expect_for(StatusCode::OK, "G3/delete");
     assert_eq!(deleted_version["id"], created_version_id, "G3/delete");
+    assert_eq!(
+        deleted_version["skill_version_id"], created_version_id,
+        "G3/delete"
+    );
 
     let mut request = Request::builder()
         .method("DELETE")
@@ -426,6 +430,7 @@ async fn ga_skill_projection_and_query_only_selector_match_official_sdk() {
         .await
         .expect_for(StatusCode::OK, "G1/delete");
     assert_eq!(deleted_skill["id"], id, "G1/delete");
+    assert_eq!(deleted_skill["skill_id"], id, "G1/delete");
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -782,17 +787,21 @@ async fn sdk_multipart_create_list_retrieve_and_version_lifecycle() {
         .expect(StatusCode::OK);
     assert!(one.contains(&vid));
 
-    // Delete the newer version → receipt; the skill survives.
+    // Delete the newer version → legacy capability-beta receipt omits `skill_version_id`.
     let receipt = delete(&router, &format!("/v1/skills/{id}/versions/{vid}"))
         .await
         .expect(StatusCode::OK);
     assert_eq!(receipt["type"], "skill_version_deleted");
+    assert_eq!(receipt["id"], vid);
+    assert!(receipt.get("skill_version_id").is_none());
 
-    // Delete the skill → receipt.
+    // Delete the skill → legacy capability-beta receipt omits `skill_id`.
     let receipt = delete(&router, &format!("/v1/skills/{id}"))
         .await
         .expect(StatusCode::OK);
     assert_eq!(receipt["type"], "skill_deleted");
+    assert_eq!(receipt["id"], id);
+    assert!(receipt.get("skill_id").is_none());
 
     let _ = get(&router, &format!("/v1/skills/{id}"))
         .await

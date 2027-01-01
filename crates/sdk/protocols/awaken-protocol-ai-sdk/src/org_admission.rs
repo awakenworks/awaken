@@ -19,7 +19,14 @@ pub fn org_admission_class(method: &Method, path: &str) -> Option<(OrgOperation,
         {
             Some((OrgOperation::Create, "runs"))
         }
-        ["v1", "ai-sdk", "threads", _, "messages" | "stream"]
+        [
+            "v1",
+            "ai-sdk",
+            "threads",
+            _,
+            "messages" | "stream" | "children",
+        ]
+        | ["v1", "ai-sdk", "chat", _, "stream"]
             if method == Method::GET || method == Method::HEAD =>
         {
             Some((OrgOperation::Read, "threads"))
@@ -52,7 +59,9 @@ mod tests {
         for method in [Method::GET, Method::HEAD] {
             for path in [
                 "/v1/ai-sdk/threads/t_1/messages",
+                "/v1/ai-sdk/threads/t_1/children",
                 "/v1/ai-sdk/threads/t_1/stream",
+                "/v1/ai-sdk/chat/t_1/stream",
             ] {
                 assert_eq!(
                     org_admission_class(&method, path),

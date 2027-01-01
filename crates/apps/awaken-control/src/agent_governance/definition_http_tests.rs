@@ -39,7 +39,8 @@ async fn unadopted_governance_preserves_managed_crud_and_the_original_iam_guard(
         plane.clone(),
         awaken_time::system_clock(),
     ));
-    let raw = crate::config_routes::agent_registry_routers(repository, None, None);
+    let raw = crate::config_routes::agent_registry_routers(repository, None, None)
+        .merge(crate::config_routes::config_router(plane.clone()));
     let guarded = crate::protect_management_router(
         raw,
         plane.management_audit_plane(),
@@ -113,6 +114,65 @@ async fn unadopted_governance_preserves_managed_crud_and_the_original_iam_guard(
     )
     .await;
     assert_eq!(status, StatusCode::OK, "R1 update: {updated}");
+    let ext_route = format!("/v1/awaken/agents/{id}/extensions");
+    // Unadopted governance: ManagementAuthz enforces WORKSPACE_READ on GET and WORKSPACE_WRITE on PATCH.
+    // Grant `person-b` (`tokens[1]`) read-only Workspace access to verify read vs write separation.
+    awaken_iam_server::PolicyAdminApi::new(native.store.clone())
+        .issue_grant(
+            Grant {
+                id: GrantId("existing-workspace-read-person-b".into()),
+                subject: GrantSubject::Principal(principal("person-b")),
+                action_pattern: ActionPattern("awaken.workspace::workspace.read".into()),
+                scope: ScopeRef::Workspace {
+                    workspace_id: WorkspaceId("workspace".into()),
+                },
+                effect: Effect::Allow,
+            },
+            at(),
+        )
+        .unwrap();
+    assert_eq!(
+        raw_call(&app, "sk-invalid-for-account-management", &ext_route)
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED,
+        "R2 extensions GET unauthenticated"
+    );
+    assert_eq!(
+        raw_call(&app, &native.tokens[1], &ext_route).await.0,
+        StatusCode::OK,
+        "R1 extensions GET with read-only grant"
+    );
+    assert_eq!(
+        invoke(
+            &app,
+            &native.tokens[1],
+            "PATCH",
+            &ext_route,
+            json!({ "max_steps": 16 }),
+            "ext-no-write"
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN,
+        "R2 extensions PATCH denied for read-only grant"
+    );
+    let (ext_status, ext_patched) = invoke(
+        &app,
+        &native.tokens[0],
+        "PATCH",
+        &ext_route,
+        json!({ "version": updated["version"], "max_steps": 16 }),
+        "ext-write",
+    )
+    .await;
+    assert_eq!(
+        ext_status,
+        StatusCode::OK,
+        "R1 extensions PATCH: {ext_patched}"
+    );
+    assert_eq!(ext_patched["max_steps"], 16);
+    assert_eq!(ext_patched["published"], true);
     let (status, archived) = invoke(
         &app,
         &native.tokens[0],
@@ -660,6 +720,8 @@ where
         ("POST", "/v1/config/agents/a-visible/publish"),
         ("POST", "/v1/config/agent-previews/preview-unreviewed"),
         ("GET", "/v1/awaken/agents/execution-evidence"),
+        ("GET", "/v1/awaken/agents/a-visible/extensions"),
+        ("PATCH", "/v1/awaken/agents/a-visible/extensions"),
     ] {
         let before = configs.agent_catalog_epoch(&scope).await.unwrap();
         assert_eq!(

@@ -192,8 +192,9 @@ where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<Option<RunState>, AgentRunError>>,
 {
-    const SETTLE_TIMEOUT: Duration = Duration::from_secs(60);
-    const POLL_INTERVAL: Duration = Duration::from_millis(10);
+    const SETTLE_TIMEOUT: Duration = Duration::from_secs(300);
+    const INITIAL_POLL_INTERVAL: Duration = Duration::from_millis(10);
+    const MAX_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
     let cancelled = || {
         AgentRunError::Runtime(awaken_runtime_contract::execution::Error::Execution(
@@ -201,6 +202,7 @@ where
         ))
     };
     let settled = async {
+        let mut poll_interval = INITIAL_POLL_INTERVAL;
         loop {
             let state = if let Some(cancellation) = cancellation {
                 tokio::select! {
@@ -220,11 +222,12 @@ where
             if let Some(cancellation) = cancellation {
                 tokio::select! {
                     () = cancellation.cancelled() => return Err(cancelled()),
-                    () = tokio::time::sleep(POLL_INTERVAL) => {}
+                    () = tokio::time::sleep(poll_interval) => {}
                 }
             } else {
-                tokio::time::sleep(POLL_INTERVAL).await;
+                tokio::time::sleep(poll_interval).await;
             }
+            poll_interval = (poll_interval * 2).min(MAX_POLL_INTERVAL);
         }
     };
 
@@ -1313,7 +1316,7 @@ mod tests {
                     recovery_history: None,
                     clock: clock.clone(),
                     binding: awaken_dispatch_erasure::DispatchBinding::local(Arc::new(
-                        awaken_dispatch::open_sqlite_dispatch_store_in_memory(clock.clone())
+                        awaken_dispatch_store::open_sqlite_dispatch_store_in_memory(clock.clone())
                             .await
                             .unwrap(),
                     )),

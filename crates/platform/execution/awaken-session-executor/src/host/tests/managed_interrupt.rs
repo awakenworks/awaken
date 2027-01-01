@@ -147,7 +147,7 @@ async fn interrupt_with_admission_suspended(
 ) -> InterruptedManagedRun {
     let run_id = RunId(format!("{thread}-run"));
     let dispatch = Arc::new(
-        awaken_dispatch::open_sqlite_dispatch_store_in_memory(awaken_time::system_clock())
+        awaken_dispatch_store::open_sqlite_dispatch_store_in_memory(awaken_time::system_clock())
             .await
             .expect("dispatch store"),
     );

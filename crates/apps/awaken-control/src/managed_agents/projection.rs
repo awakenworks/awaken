@@ -40,6 +40,7 @@ pub(super) fn client_tools(tools: &[AgentTool]) -> Vec<ToolDescriptor> {
                 name,
                 description,
                 input_schema,
+                ..
             } => Some(ToolDescriptor::client_executed(
                 name,
                 description,
@@ -289,7 +290,7 @@ fn managed_model_id(selection: &ModelSelection) -> Result<String, ManagedAgentEr
     render_managed_model_id(selection).map_err(|error| {
         ManagedAgentError::Invalid(format!(
             "Agent model selection has no Managed model-id representation ({error}); \
-             read or edit this Agent through the config plane"
+             use GET/PUT /v1/awaken/agents/{{id}}/spec or the config plane for lossless access"
         ))
     })
 }
@@ -327,6 +328,7 @@ pub(super) fn wire_tools(
                     ))
                 },
             )?,
+            permission_policy: None,
         });
     }
     Ok(tools)

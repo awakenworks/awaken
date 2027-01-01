@@ -5,6 +5,7 @@
 //! dispatch claim authority remains in `awaken-dispatch`.
 
 mod artifact_publication_http;
+mod bounded_http;
 mod file_content_http;
 mod memory_transport;
 mod repository_binding_http;

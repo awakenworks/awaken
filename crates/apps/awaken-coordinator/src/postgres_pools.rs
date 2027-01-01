@@ -58,17 +58,23 @@ pub(crate) async fn open_postgres_pools(
         .max_connections(storage.postgres_max_connections.get())
         .min_connections(storage.postgres_min_connections);
     if storage.postgres_min_connections == storage.postgres_max_connections.get() {
-        // A fixed-size pool should keep warm connections even across bursts.
-        // Checkout still verifies each connection and replaces failures.
-        options = options.idle_timeout(None).max_lifetime(None);
+        // A fixed-size pool keeps warm connections across bursts while still
+        // rotating sockets on a 30-minute max_lifetime to avoid silent SLB/NAT drops.
+        options = options
+            .idle_timeout(None)
+            .max_lifetime(Some(std::time::Duration::from_secs(1800)));
     }
+    let connect_options: sqlx::postgres::PgConnectOptions = url
+        .parse()
+        .map_err(|error| format!("parse Coordinator Postgres URL: {error}"))?;
+    let connect_options = awaken_sql_storage::apply_oltp_session_guards(connect_options);
     let pool = options
         .clone()
-        .connect(url)
+        .connect_with(connect_options.clone())
         .await
         .map_err(|error| format!("connect process-owned Coordinator Postgres pool: {error}"))?;
     let read_pool = options
-        .connect(url)
+        .connect_with(connect_options)
         .await
         .map_err(|error| format!("connect Coordinator Postgres dependency read pool: {error}"))?;
     Ok((Some(pool), Some(read_pool)))

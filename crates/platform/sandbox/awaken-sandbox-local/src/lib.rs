@@ -1145,7 +1145,10 @@ pub use handle::{
     FilesystemHandleCodec, LocalSandboxHandleV1, LocalSandboxHandleV2, NamespaceProviderKind,
     NamespaceSandboxHandleV1, NamespaceSandboxHandleV2,
 };
-pub use namespace::{NamespaceProvider, NamespaceSandbox, bubblewrap_argv, sandbox_exec_argv};
+pub use namespace::{
+    NamespaceProvider, NamespaceSandbox, WarmNamespacePool, WarmNamespacePoolConfig,
+    bubblewrap_argv, sandbox_exec_argv,
+};
 pub use provider::{LocalProvider, LocalSandbox};
 pub use realization_marker::{LocalSandboxProcessBinding, observe_realization_quiescence};
 pub use repo_bundle::{clone_repo_bundle, push_repo_bundle};

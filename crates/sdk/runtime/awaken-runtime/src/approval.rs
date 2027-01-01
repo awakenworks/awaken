@@ -114,7 +114,7 @@ where
             }
             Some(RunState::Running) | None => {
                 crate::configuration::validate_for(runtime, &activation.snapshot, &context)?;
-                runtime.execute(activation.clone(), context.clone()).await?
+                Box::pin(runtime.execute(activation.clone(), context.clone())).await?
             }
             Some(RunState::Ended(_)) => return Err(ApprovalError::InconsistentRecord.into()),
         },
@@ -165,14 +165,14 @@ where
             answer = wait => answer?,
         };
         let command = ResumeCommand::from_ticket(&ticket, answer, clock.now_ms());
-        state = crate::engine::run_commands::resume_with_continuation(
+        state = Box::pin(crate::engine::run_commands::resume_with_continuation(
             runtime,
             command,
             reader,
             context.clone(),
             crate::engine::ResumeContinuation::NativeLoop,
             Some(&activation),
-        )
+        ))
         .await?;
     }
     Ok(state)

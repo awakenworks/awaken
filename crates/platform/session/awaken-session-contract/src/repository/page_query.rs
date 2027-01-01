@@ -37,6 +37,39 @@ pub fn session_effective_created_at_nanos(session: &PersistedSession) -> i128 {
     i128::from(session_effective_created_at_ms(session)) * 1_000_000
 }
 
+/// Effective last-update epoch milliseconds for ordering and cursor pagination.
+#[must_use]
+pub fn session_effective_updated_at_ms(session: &PersistedSession) -> u64 {
+    session
+        .updated_at_unix_ms
+        .unwrap_or(LEGACY_UNRECORDED_EPOCH_MS)
+}
+
+/// Effective last-update instant in UTC nanoseconds for exact comparison
+/// against RFC 3339 sub-millisecond cursors.
+#[must_use]
+pub fn session_effective_updated_at_nanos(session: &PersistedSession) -> i128 {
+    i128::from(session_effective_updated_at_ms(session)) * 1_000_000
+}
+
+/// Canonical owner user identifier recorded on a persisted Session root, if any.
+#[must_use]
+pub fn session_owner_user_id(session: &PersistedSession) -> Option<&str> {
+    session
+        .metadata
+        .get("awaken.owner.user_id")
+        .map(String::as_str)
+}
+
+/// Canonical owner tenant identifier recorded on a persisted Session root, if any.
+#[must_use]
+pub fn session_owner_tenant_id(session: &PersistedSession) -> Option<&str> {
+    session
+        .metadata
+        .get("awaken.owner.tenant_id")
+        .map(String::as_str)
+}
+
 /// Canonical `(agent_id, agent_version)` pin extracted from a persisted Session root.
 #[must_use]
 pub fn session_agent_pin(session: &PersistedSession) -> (Option<&str>, Option<u64>) {
@@ -99,6 +132,14 @@ pub fn private_binding_canonical_key(binding: &SessionPrivateBinding) -> String 
     )
 }
 
+/// Sort timestamp field for [`SessionPageQuery`] and [`SessionPageCursor`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SessionPageSortField {
+    #[default]
+    CreatedAt,
+    UpdatedAt,
+}
+
 /// Sort direction for [`SessionPageQuery`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SessionPageOrder {
@@ -117,6 +158,7 @@ pub enum SessionPageCursorDirection {
 /// Opaque-cursor boundary decoded into comparable instant and Session identity.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionPageCursor {
+    sort_field: SessionPageSortField,
     order: SessionPageOrder,
     direction: SessionPageCursorDirection,
     created_at: String,
@@ -133,11 +175,31 @@ impl SessionPageCursor {
         created_at_nanos: i128,
         session_id: SessionId,
     ) -> Self {
-        Self {
+        Self::new_for_sort_field(
+            SessionPageSortField::CreatedAt,
             order,
             direction,
-            created_at: created_at.into(),
+            created_at,
             created_at_nanos,
+            session_id,
+        )
+    }
+
+    #[must_use]
+    pub fn new_for_sort_field(
+        sort_field: SessionPageSortField,
+        order: SessionPageOrder,
+        direction: SessionPageCursorDirection,
+        sort_at: impl Into<String>,
+        sort_at_nanos: i128,
+        session_id: SessionId,
+    ) -> Self {
+        Self {
+            sort_field,
+            order,
+            direction,
+            created_at: sort_at.into(),
+            created_at_nanos: sort_at_nanos,
             session_id,
         }
     }
@@ -148,17 +210,50 @@ impl SessionPageCursor {
         direction: SessionPageCursorDirection,
         session: &PersistedSession,
     ) -> Self {
-        let created_at = session
-            .created_at_unix_ms
-            .map(awaken_time::utc::epoch_millis_to_rfc3339)
-            .unwrap_or_else(legacy_unrecorded_rfc3339);
-        Self {
+        Self::from_session_for_sort_field(
+            SessionPageSortField::CreatedAt,
             order,
             direction,
-            created_at,
-            created_at_nanos: session_effective_created_at_nanos(session),
+            session,
+        )
+    }
+
+    #[must_use]
+    pub fn from_session_for_sort_field(
+        sort_field: SessionPageSortField,
+        order: SessionPageOrder,
+        direction: SessionPageCursorDirection,
+        session: &PersistedSession,
+    ) -> Self {
+        let (sort_at, sort_at_nanos) = match sort_field {
+            SessionPageSortField::CreatedAt => (
+                session
+                    .created_at_unix_ms
+                    .map(awaken_time::utc::epoch_millis_to_rfc3339)
+                    .unwrap_or_else(legacy_unrecorded_rfc3339),
+                session_effective_created_at_nanos(session),
+            ),
+            SessionPageSortField::UpdatedAt => (
+                session
+                    .updated_at_unix_ms
+                    .map(awaken_time::utc::epoch_millis_to_rfc3339)
+                    .unwrap_or_else(legacy_unrecorded_rfc3339),
+                session_effective_updated_at_nanos(session),
+            ),
+        };
+        Self {
+            sort_field,
+            order,
+            direction,
+            created_at: sort_at,
+            created_at_nanos: sort_at_nanos,
             session_id: session.session_id.clone(),
         }
+    }
+
+    #[must_use]
+    pub const fn sort_field(&self) -> SessionPageSortField {
+        self.sort_field
     }
 
     #[must_use]
@@ -182,6 +277,11 @@ impl SessionPageCursor {
     }
 
     #[must_use]
+    pub const fn sort_at_nanos(&self) -> i128 {
+        self.created_at_nanos
+    }
+
+    #[must_use]
     pub fn session_id(&self) -> &SessionId {
         &self.session_id
     }
@@ -197,12 +297,15 @@ pub struct SessionPageQuery {
     agent_version: Option<u64>,
     deployment_id: Option<String>,
     memory_store_id: Option<String>,
+    owner_user_id: Option<String>,
+    owner_tenant_id: Option<String>,
     statuses: BTreeSet<SessionPublicStatus>,
     created_gt_nanos: Option<i128>,
     created_gte_nanos: Option<i128>,
     created_lt_nanos: Option<i128>,
     created_lte_nanos: Option<i128>,
     require_known_created_time: bool,
+    sort_field: SessionPageSortField,
     order: SessionPageOrder,
     cursor: Option<SessionPageCursor>,
     limit: usize,
@@ -219,12 +322,15 @@ impl SessionPageQuery {
             agent_version: None,
             deployment_id: None,
             memory_store_id: None,
+            owner_user_id: None,
+            owner_tenant_id: None,
             statuses: BTreeSet::new(),
             created_gt_nanos: None,
             created_gte_nanos: None,
             created_lt_nanos: None,
             created_lte_nanos: None,
             require_known_created_time: false,
+            sort_field: SessionPageSortField::CreatedAt,
             order: SessionPageOrder::Desc,
             cursor: None,
             limit,
@@ -264,6 +370,24 @@ impl SessionPageQuery {
     #[must_use]
     pub fn with_memory_store_id(mut self, memory_store_id: Option<String>) -> Self {
         self.memory_store_id = memory_store_id;
+        self
+    }
+
+    #[must_use]
+    pub fn with_owner_user_id(mut self, owner_user_id: Option<String>) -> Self {
+        self.owner_user_id = owner_user_id;
+        self
+    }
+
+    #[must_use]
+    pub fn with_owner_tenant_id(mut self, owner_tenant_id: Option<String>) -> Self {
+        self.owner_tenant_id = owner_tenant_id;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_sort_field(mut self, sort_field: SessionPageSortField) -> Self {
+        self.sort_field = sort_field;
         self
     }
 
@@ -348,6 +472,21 @@ impl SessionPageQuery {
     #[must_use]
     pub fn memory_store_id(&self) -> Option<&str> {
         self.memory_store_id.as_deref()
+    }
+
+    #[must_use]
+    pub fn owner_user_id(&self) -> Option<&str> {
+        self.owner_user_id.as_deref()
+    }
+
+    #[must_use]
+    pub fn owner_tenant_id(&self) -> Option<&str> {
+        self.owner_tenant_id.as_deref()
+    }
+
+    #[must_use]
+    pub const fn sort_field(&self) -> SessionPageSortField {
+        self.sort_field
     }
 
     #[must_use]

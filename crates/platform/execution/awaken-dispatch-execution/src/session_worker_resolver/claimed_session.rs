@@ -147,47 +147,100 @@ impl SessionWorkerResolver {
         // admitted Work/Run owner may advance its realization lease. Serializing
         // before the first Control mutation prevents a later entrant from fencing a
         // slow earlier effect between directive creation and installation.
-        let dispatch: Arc<dyn awaken_dispatch_contract::DispatchClaimOwnership> =
-            self.queue.clone();
-        let ownership = crate::claim_bound_ownership_verifier(dispatch, claim.clone());
-        ownership.verify_current().await.map_err(|error| {
-            execution_error(format!(
-                "run {} lost ownership before Session realization: {error}",
-                claimed.lease.run_id().0
-            ))
-        })?;
-        let request_started = awaken_authority_clock::authority_proof_started()
+        //
+        // Fast path: when the Coordinator piggybacked a valid frozen Session
+        // realization directive inside `Claimed`, verify its exact Work receipt
+        // and continuation generation locally and skip the redundant
+        // `/v1/worker/dispatch/claim_is_current` + `/v1/worker/session/resume`
+        // round-trips. Deduct a 1s skew margin from `remaining_ms` so the local
+        // monotonic proof never overestimates the Control clock horizon.
+        let piggybacked_started = awaken_authority_clock::authority_proof_started()
             .map_err(|error| execution_error(error.to_string()))?;
-        let directive = control
-            .resume_frozen(
-                &claim,
-                &thread_id.0,
-                claimed.session_work_authority.as_ref(),
-                continuation.as_ref(),
-            )
-            .await
-            .map_err(|error| map_claimed_session_control_error(&claimed.lease.run_id().0, error))?
-            .ok_or_else(|| {
-                execution_error("WorkQueue dispatched a Session whose creation was not finalized")
+        let piggybacked_directive = claimed
+            .initial_session_directive
+            .as_ref()
+            .and_then(|raw| {
+                serde_json::from_value::<
+                    awaken_session_execution_contract::SessionRealizationDirective,
+                >(raw.clone())
+                .ok()
+            })
+            .and_then(|mut directive| {
+                let continuation_authorized = continuation.as_ref().is_none_or(|asserted| {
+                    awaken_session_configuration_contract::resource::realization_lease_generation_authorizes(
+                        &directive.authority.lease,
+                        asserted,
+                    )
+                });
+                let work_receipt_bound = claimed.session_work_authority.as_ref().is_none_or(|receipt| {
+                    receipt.binds_realization(
+                        &thread_id.0,
+                        &directive.authority.lease.runtime_incarnation,
+                        directive.projection.baseline.environment.self_hosted,
+                        &directive.projection.baseline.environment.environment_id,
+                    )
+                });
+                let safe_remaining = piggybacked_directive_effective_remaining_ms(
+                    directive.authority.remaining_ms.get(),
+                    continuation.is_some(),
+                    continuation_authorized,
+                    work_receipt_bound,
+                )
+                .and_then(std::num::NonZeroU64::new)?;
+                directive.authority.remaining_ms = safe_remaining;
+                Some(directive)
+            });
+
+        let (request_started, directive) = if let Some(directive) = piggybacked_directive {
+            (piggybacked_started, directive)
+        } else {
+            let dispatch: Arc<dyn awaken_dispatch_contract::DispatchClaimOwnership> =
+                self.queue.clone();
+            let ownership = crate::claim_bound_ownership_verifier(dispatch, claim.clone());
+            ownership.verify_current().await.map_err(|error| {
+                execution_error(format!(
+                    "run {} lost ownership before Session realization: {error}",
+                    claimed.lease.run_id().0
+                ))
             })?;
-        if let Some(receipt) = claimed.session_work_authority.as_ref()
-            && !receipt.binds_realization(
-                &thread_id.0,
-                &directive.authority.lease.runtime_incarnation,
-                directive.projection.baseline.environment.self_hosted,
-                &directive.projection.baseline.environment.environment_id,
-            )
-        {
-            return Err(execution_error(
-                "Session realization directive identity does not match claimed Work authority",
-            ));
-        }
-        ownership.verify_current().await.map_err(|error| {
-            execution_error(format!(
-                "run {} lost ownership during frozen Session resume: {error}",
-                claimed.lease.run_id().0
-            ))
-        })?;
+            let request_started = awaken_authority_clock::authority_proof_started()
+                .map_err(|error| execution_error(error.to_string()))?;
+            let directive = control
+                .resume_frozen(
+                    &claim,
+                    &thread_id.0,
+                    claimed.session_work_authority.as_ref(),
+                    continuation.as_ref(),
+                )
+                .await
+                .map_err(|error| {
+                    map_claimed_session_control_error(&claimed.lease.run_id().0, error)
+                })?
+                .ok_or_else(|| {
+                    execution_error(
+                        "WorkQueue dispatched a Session whose creation was not finalized",
+                    )
+                })?;
+            if let Some(receipt) = claimed.session_work_authority.as_ref()
+                && !receipt.binds_realization(
+                    &thread_id.0,
+                    &directive.authority.lease.runtime_incarnation,
+                    directive.projection.baseline.environment.self_hosted,
+                    &directive.projection.baseline.environment.environment_id,
+                )
+            {
+                return Err(execution_error(
+                    "Session realization directive identity does not match claimed Work authority",
+                ));
+            }
+            ownership.verify_current().await.map_err(|error| {
+                execution_error(format!(
+                    "run {} lost ownership during frozen Session resume: {error}",
+                    claimed.lease.run_id().0
+                ))
+            })?;
+            (request_started, directive)
+        };
         if let Some(dispatched) = dispatched_resources {
             let exact = control_projection_matches_dispatched_manifest(
                 &directive.projection,
@@ -218,5 +271,134 @@ impl SessionWorkerResolver {
                 &realization,
             )
             .await
+    }
+}
+
+/// Conservative transport skew margin subtracted from a piggybacked directive's
+/// Control-clock `remaining_ms` so the Worker's local monotonic proof never
+/// overestimates the Coordinator horizon even over high-latency networks.
+pub const PIGGYBACK_SKEW_MARGIN_MS: u64 = 1_000;
+
+/// Minimum post-margin TTL required to reuse a piggybacked directive on an
+/// existing continuation without triggering explicit `/v1/worker/session/resume`
+/// lease renewal.
+pub const PIGGYBACK_MIN_CONTINUATION_REMAINING_MS: u64 = 5_000;
+
+/// Pure fail-closed admission decision for a piggybacked frozen Session
+/// realization directive. Returns `Some(effective_remaining_ms)` strictly less
+/// than `wire_remaining_ms`, or `None` to fall back to explicit `session/resume`.
+#[must_use]
+pub const fn piggybacked_directive_effective_remaining_ms(
+    wire_remaining_ms: u64,
+    has_continuation: bool,
+    continuation_generation_authorized: bool,
+    work_receipt_bound: bool,
+) -> Option<u64> {
+    if !work_receipt_bound {
+        return None;
+    }
+    let safe_remaining = wire_remaining_ms.saturating_sub(PIGGYBACK_SKEW_MARGIN_MS);
+    if safe_remaining == 0 {
+        return None;
+    }
+    if has_continuation
+        && (!continuation_generation_authorized
+            || safe_remaining < PIGGYBACK_MIN_CONTINUATION_REMAINING_MS)
+    {
+        return None;
+    }
+    Some(safe_remaining)
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    /// @obligation session_realization.renewal_preserves_owner_incarnation_epoch_and_expiry_fence
+    #[kani::proof]
+    fn piggybacked_directive_never_overestimates_horizon_or_bypasses_fencing() {
+        let wire_remaining_ms: u64 = kani::any();
+        let continuation: Option<u64> = if kani::any() { Some(kani::any()) } else { None };
+        let has_continuation = continuation.is_some();
+        let continuation_generation_authorized: bool = kani::any();
+        let work_receipt_bound: bool = kani::any();
+
+        let decision = piggybacked_directive_effective_remaining_ms(
+            wire_remaining_ms,
+            continuation.is_some(),
+            continuation_generation_authorized,
+            work_receipt_bound,
+        );
+
+        match decision {
+            Some(safe) => {
+                assert!(work_receipt_bound);
+                assert!(safe > 0);
+                assert!(safe < wire_remaining_ms);
+                assert_eq!(safe, wire_remaining_ms - PIGGYBACK_SKEW_MARGIN_MS);
+                if has_continuation {
+                    assert!(continuation_generation_authorized);
+                    assert!(safe >= PIGGYBACK_MIN_CONTINUATION_REMAINING_MS);
+                }
+            }
+            None => {
+                assert!(
+                    !work_receipt_bound
+                        || wire_remaining_ms <= PIGGYBACK_SKEW_MARGIN_MS
+                        || (has_continuation
+                            && (!continuation_generation_authorized
+                                || wire_remaining_ms
+                                    < PIGGYBACK_SKEW_MARGIN_MS
+                                        + PIGGYBACK_MIN_CONTINUATION_REMAINING_MS))
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod piggyback_tests {
+    use super::*;
+
+    #[test]
+    fn piggybacked_directive_admission_decision_table() {
+        let ttl_cases = [
+            0_u64,
+            1,
+            PIGGYBACK_SKEW_MARGIN_MS - 1,
+            PIGGYBACK_SKEW_MARGIN_MS,
+            PIGGYBACK_SKEW_MARGIN_MS + 1,
+            PIGGYBACK_SKEW_MARGIN_MS + PIGGYBACK_MIN_CONTINUATION_REMAINING_MS - 1,
+            PIGGYBACK_SKEW_MARGIN_MS + PIGGYBACK_MIN_CONTINUATION_REMAINING_MS,
+            30_000,
+            u64::MAX,
+        ];
+        for wire_ms in ttl_cases {
+            for has_cont in [false, true] {
+                for cont_auth in [false, true] {
+                    for work_bound in [false, true] {
+                        let got = piggybacked_directive_effective_remaining_ms(
+                            wire_ms, has_cont, cont_auth, work_bound,
+                        );
+                        let expected = if !work_bound || wire_ms <= PIGGYBACK_SKEW_MARGIN_MS {
+                            None
+                        } else {
+                            let safe = wire_ms - PIGGYBACK_SKEW_MARGIN_MS;
+                            if has_cont
+                                && (!cont_auth || safe < PIGGYBACK_MIN_CONTINUATION_REMAINING_MS)
+                            {
+                                None
+                            } else {
+                                Some(safe)
+                            }
+                        };
+                        assert_eq!(
+                            got, expected,
+                            "wire_ms={wire_ms}, has_cont={has_cont}, cont_auth={cont_auth}, work_bound={work_bound}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

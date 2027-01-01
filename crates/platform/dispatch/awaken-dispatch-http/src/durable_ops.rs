@@ -37,6 +37,10 @@ pub fn durable_ops_router_with_session_admission(
             "/v1/durable/threads/{thread}/quarantine-retry-exhausted",
             post(quarantine_retry_exhausted),
         )
+        .route(
+            "/v1/durable/threads/{thread}/runs/{run_id}/retire-quarantined-attempt",
+            post(retire_quarantined_attempt),
+        )
         .with_state((application.clone(), clock));
     Router::new()
         .route("/v1/durable/threads/{thread}/cancel", post(cancel))
@@ -388,5 +392,65 @@ async fn purge(
             .purge_dead_letters(&thread)
             .await
             .map(|n| json!({ "purged": n })),
+    )
+}
+
+/// Explicit operator retirement of a permanently unprovable occupied physical
+/// attempt. Requires exact CAS coordinates (`expected_owner`, `expected_epoch`)
+/// and non-empty `evidence_ref`; never accepts caller-supplied clock overrides.
+async fn retire_quarantined_attempt(
+    State((application, clock)): State<(
+        Arc<dyn DurableRunOperations>,
+        Arc<dyn awaken_time::WallClock>,
+    )>,
+    Path((thread, run_id)): Path<(String, String)>,
+    Json(body): Json<Value>,
+) -> (StatusCode, Json<Value>) {
+    respond(
+        async {
+            let expected_owner = body
+                .get("expected_owner")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| {
+                    ApplicationError::invalid("`expected_owner` is required and must be non-empty")
+                })?;
+            let expected_epoch = body
+                .get("expected_epoch")
+                .and_then(|v| v.as_u64())
+                .filter(|&epoch| epoch > 0)
+                .ok_or_else(|| {
+                    ApplicationError::invalid(
+                        "`expected_epoch` is required and must be a positive integer",
+                    )
+                })?;
+            let evidence_ref = body
+                .get("evidence_ref")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| {
+                    ApplicationError::invalid("`evidence_ref` is required and must be non-empty")
+                })?;
+            let now_ms = awaken_time::WallClockExt::now_ms(clock.as_ref());
+            let expected_claim = awaken_worker_contract::RunClaim {
+                run_id: awaken_agent_contract::agent::run::Id(run_id.clone()),
+                owner: expected_owner.to_owned(),
+                epoch: expected_epoch,
+            };
+            let retired = application
+                .retire_quarantined_attempt(&thread, &expected_claim, evidence_ref, now_ms)
+                .await?;
+            Ok(json!({
+                "thread_id": thread,
+                "run_id": run_id,
+                "expected_owner": expected_owner,
+                "expected_epoch": expected_epoch,
+                "evidence_ref": evidence_ref,
+                "retired": retired,
+            }))
+        }
+        .await,
     )
 }

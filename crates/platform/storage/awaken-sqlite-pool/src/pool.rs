@@ -12,9 +12,12 @@
 //! semaphore. Every connection gets the same busy wait and foreign-key policy,
 //! and a file database is switched to WAL once, under a process-wide lock.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Weak};
 use std::time::Duration;
 
+use awaken_sync::LeafLock;
 use sqlx::Connection as _;
 #[expect(
     clippy::disallowed_types,
@@ -26,9 +29,25 @@ use sqlx_core::transaction::TransactionManager as _;
 
 use crate::WRITE_WAIT;
 use crate::clock_hold::ClockHold;
-use crate::embedded_pool::EmbeddedPool;
+use crate::embedded_pool::{EmbeddedPool, SharedReaderPool};
 use crate::identity::DatabaseIdentity;
 use crate::settle::{COLLATION, ConnectedFile, LiveFile, file_key, settled};
+
+/// Bounded per-connection SQLite pager cache (~4 MiB) so large multi-hundred-MB
+/// databases do not inflate every pooled SQLite worker connection's RSS.
+const SQLITE_CACHE_SIZE_PRAGMA: &str = "-4000";
+
+/// Idle timeout for file-backed writer connections (allows low-traffic stores
+/// sharing `awaken.db` to release idle OS threads and FDs after inactivity).
+const FILE_WRITER_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Idle timeout for shared WAL read-only connections.
+const SHARED_READER_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Process-wide registry of shared WAL read-only pools keyed by canonical file
+/// path. Weak values drop automatically when the last handle to a file closes.
+static SHARED_READERS: LazyLock<LeafLock<HashMap<PathBuf, Weak<SharedReaderPool>>>> =
+    LazyLock::new(Default::default);
 
 /// Admission queues a caller until the one connection is free, for a bounded
 /// time: a wedged connection fails the next admission with a classified
@@ -111,17 +130,31 @@ impl EmbeddedSqlite {
         reason = "the one SQLite pool policy: options, admission and connection hooks (ADR-0087)"
     )]
     pub async fn open(&self) -> Result<EmbeddedPool, SqlitePoolError> {
+        let private_memory = matches!(self.location, Location::Memory)
+            || self
+                .file_path()
+                .is_some_and(|path| path.as_os_str().is_empty() || path == Path::new(":memory:"));
+        if !private_memory && let Some(path) = self.file_path() {
+            // Wait for any already-dropped pools on this canonical file to finish
+            // closing before attaching a new SQLite handle. On a `current_thread`
+            // runtime, `Inner::drop` spawns asynchronous teardown; reopening
+            // before a dropped read-only handle closes can inherit SQLite's
+            // process-wide `unixShmNode.isReadonly` and fail writes with code 8.
+            settled(path).await;
+        }
         let options = match &self.location {
             Location::File(path) => SqliteConnectOptions::new()
                 .filename(path)
-                .create_if_missing(true),
+                .create_if_missing(true)
+                .synchronous(sqlx::sqlite::SqliteSynchronous::Normal),
             Location::ReadOnlyFile(path) => {
                 SqliteConnectOptions::new().filename(path).read_only(true)
             }
             Location::Memory => SqliteConnectOptions::new().in_memory(true),
         }
         .busy_timeout(WRITE_WAIT)
-        .foreign_keys(true);
+        .foreign_keys(true)
+        .pragma("cache_size", SQLITE_CACHE_SIZE_PRAGMA);
         let file = self.file_path().map(file_key);
         let options = match &file {
             Some(file) => {
@@ -134,15 +167,14 @@ impl EmbeddedSqlite {
             None => options,
         };
         let _opening = ClockHold::take();
-        // `min_connections(1)` with no idle or lifetime limit keeps the single
-        // writer/in-memory connection open, so an in-memory database is never
-        // dropped and recreated empty behind the store's back. Read-only file
-        // pools use a small multi-connection pool without an `after_release`
-        // write-rollback hook so synchronous cold reads from a `current_thread`
-        // runtime can never deadlock waiting for a release task queued on the
-        // blocked caller thread.
+        // Private `:memory:` keeps `min_connections(1)` and no idle timeout so
+        // the database is never dropped behind the store's back. File-backed
+        // writer pools release idle connections after `FILE_WRITER_IDLE_TIMEOUT`.
+        // Read-only file pools use a small multi-connection pool without an
+        // `after_release` write-rollback hook so synchronous cold reads from a
+        // `current_thread` runtime can never deadlock waiting for a release
+        // task queued on the blocked caller thread.
         let pool_options = SqlitePoolOptions::new()
-            .idle_timeout(None)
             .max_lifetime(None)
             .acquire_timeout(ADMISSION_WAIT)
             .test_before_acquire(false);
@@ -150,47 +182,147 @@ impl EmbeddedSqlite {
             Location::ReadOnlyFile(_) => pool_options
                 .max_connections(4)
                 .min_connections(0)
+                .idle_timeout(Some(SHARED_READER_IDLE_TIMEOUT))
                 .connect_with(options)
                 .await
                 .map_err(SqlitePoolError::Open)?,
-            Location::File(_) | Location::Memory => pool_options
-                .max_connections(1)
-                .min_connections(1)
-                .after_release(|connection, _| {
-                    Box::pin(async move {
-                        // Settle any orphaned driver transaction before reuse,
-                        // including cancellation cleanup still in flight. Use the
-                        // driver's rollback so its depth agrees with SQLite;
-                        // sqlx retires the connection if that cleanup fails.
-                        while connection.is_in_transaction() {
-                            sqlx::sqlite::SqliteTransactionManager::rollback(connection).await?;
-                        }
-                        Ok(true)
-                    })
-                })
-                .connect_with(options)
-                .await
-                .map_err(SqlitePoolError::Open)?,
+            Location::File(_) | Location::Memory => {
+                let mut writer_options =
+                    pool_options
+                        .max_connections(1)
+                        .after_release(|connection, _| {
+                            Box::pin(async move {
+                                // Settle any orphaned driver transaction before reuse,
+                                // including cancellation cleanup still in flight. Use the
+                                // driver's rollback so its depth agrees with SQLite;
+                                // sqlx retires the connection if that cleanup fails.
+                                while connection.is_in_transaction() {
+                                    sqlx::sqlite::SqliteTransactionManager::rollback(connection)
+                                        .await?;
+                                }
+                                Ok(true)
+                            })
+                        });
+                writer_options = if private_memory {
+                    writer_options.min_connections(1).idle_timeout(None)
+                } else {
+                    writer_options
+                        .min_connections(0)
+                        .idle_timeout(Some(FILE_WRITER_IDLE_TIMEOUT))
+                };
+                writer_options
+                    .connect_with(options)
+                    .await
+                    .map_err(SqlitePoolError::Open)?
+            }
         };
-        let private_memory = matches!(self.location, Location::Memory)
-            || self
-                .file_path()
-                .is_some_and(|path| path.as_os_str().is_empty() || path == Path::new(":memory:"));
-        if matches!(self.location, Location::File(_)) {
+        let mut reader = None;
+        if !private_memory && let Location::File(path) = &self.location {
             ensure_wal(&pool).await?;
+            reader = Some(shared_or_open_reader(path, file.as_ref()).await?);
         }
         let database = DatabaseIdentity::observe(&pool, private_memory)
             .await
             .map_err(SqlitePoolError::Configure)?;
-        Ok(EmbeddedPool::new(pool, file.map(LiveFile::new), database))
+        Ok(EmbeddedPool::new(
+            pool,
+            reader,
+            file.map(LiveFile::new),
+            database,
+        ))
     }
+}
+
+fn lookup_shared_reader(key: &Path) -> Option<Arc<SharedReaderPool>> {
+    SHARED_READERS
+        .lock()
+        .get(key)
+        .and_then(Weak::upgrade)
+        .filter(|shared| !shared.pool.is_closed())
+}
+
+fn register_shared_reader(
+    key: &Path,
+    candidate: &Arc<SharedReaderPool>,
+) -> Option<Arc<SharedReaderPool>> {
+    let mut registry = SHARED_READERS.lock();
+    registry.retain(|_, weak| weak.strong_count() > 0);
+    if let Some(existing) = registry
+        .get(key)
+        .and_then(Weak::upgrade)
+        .filter(|shared| !shared.pool.is_closed())
+    {
+        return Some(existing);
+    }
+    registry.insert(key.to_path_buf(), Arc::downgrade(candidate));
+    None
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    reason = "the one SQLite pool policy: shared WAL read-only pool per file (ADR-0087)"
+)]
+async fn shared_or_open_reader(
+    path: &Path,
+    file: Option<&PathBuf>,
+) -> Result<Arc<SharedReaderPool>, SqlitePoolError> {
+    if let Some(key) = file
+        && let Some(existing) = lookup_shared_reader(key)
+    {
+        return Ok(existing);
+    }
+    let mut read_options = SqliteConnectOptions::new()
+        .filename(path)
+        .read_only(true)
+        .busy_timeout(WRITE_WAIT)
+        .foreign_keys(true)
+        .pragma("query_only", "1")
+        .pragma("cache_size", SQLITE_CACHE_SIZE_PRAGMA);
+    let mut live_reader = None;
+    if let Some(key) = file {
+        let connected = ConnectedFile::new(key.clone());
+        read_options = read_options.collation(COLLATION, move |left: &str, right: &str| {
+            let _connected = &connected;
+            left.cmp(right)
+        });
+        live_reader = Some(LiveFile::new(key.clone()));
+    }
+    let read_pool = SqlitePoolOptions::new()
+        .max_connections(4)
+        .min_connections(0)
+        .idle_timeout(Some(SHARED_READER_IDLE_TIMEOUT))
+        .acquire_timeout(ADMISSION_WAIT)
+        .test_before_acquire(false)
+        .connect_lazy_with(read_options);
+    let candidate = Arc::new(SharedReaderPool::new(read_pool, live_reader));
+    if let Some(key) = file
+        && let Some(existing) = register_shared_reader(key, &candidate)
+    {
+        candidate.pool.close().await;
+        return Ok(existing);
+    }
+    Ok(candidate)
 }
 
 /// Changing the journal mode is a database write. Serialize only that one-time
 /// transition and never rewrite WAL on an open: another freshly opened store may
 /// already be running its migration on the same file.
+///
+/// For brand-new empty database files (`page_count == 0`), also enable
+/// `PRAGMA auto_vacuum = INCREMENTAL` before switching to WAL so deleted pages
+/// can be reclaimed incrementally without full-database `VACUUM` rewrites.
 async fn ensure_wal(pool: &SqlitePool) -> Result<(), SqlitePoolError> {
     let _change = JOURNAL_MODE_CHANGE.lock().await;
+    let page_count: i64 = sqlx::query_scalar("PRAGMA page_count")
+        .fetch_one(pool)
+        .await
+        .unwrap_or(1);
+    if page_count == 0 {
+        let _ = sqlx::query("PRAGMA auto_vacuum = INCREMENTAL")
+            .execute(pool)
+            .await;
+    }
     let journal: String = sqlx::query_scalar("PRAGMA journal_mode")
         .fetch_one(pool)
         .await
@@ -225,6 +357,8 @@ mod tests {
         let query = match pragma {
             "foreign_keys" => "PRAGMA foreign_keys",
             "busy_timeout" => "PRAGMA busy_timeout",
+            "cache_size" => "PRAGMA cache_size",
+            "auto_vacuum" => "PRAGMA auto_vacuum",
             _ => panic!("unknown integer pragma fixture"),
         };
         sqlx::query_scalar::<_, i64>(query)
@@ -1029,5 +1163,434 @@ mod tests {
             }
             assert_eq!(exercised, 32, "boundary {boundary} actually exercised");
         }
+    }
+
+    #[tokio::test]
+    async fn wal_read_pool_serves_concurrent_selects_without_blocking_on_active_writer() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = EmbeddedSqlite::file(directory.path().join("rw-split.db"));
+        let pool = store.open().await.unwrap();
+        sqlx::query("CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT NOT NULL)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO items (id, label) VALUES (1, 'committed')")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        // Hold the sole write connection open with an uncommitted BEGIN IMMEDIATE.
+        let mut writer = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        sqlx::query("INSERT INTO items (id, label) VALUES (2, 'uncommitted')")
+            .execute(&mut *writer)
+            .await
+            .unwrap();
+
+        // Both standalone pure SELECTs and explicit `begin_read()` transactions
+        // must complete concurrently on the WAL reader pool without waiting on
+        // the active writer, seeing only committed snapshot truth.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let direct: i64 = sqlx::query_scalar("SELECT count(*) FROM items")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(direct, 1, "direct SELECT uses WAL reader without blocking");
+
+            let mut read_tx = pool.begin_read().await.unwrap();
+            let tx_count: i64 = sqlx::query_scalar("SELECT count(*) FROM items")
+                .fetch_one(&mut *read_tx)
+                .await
+                .unwrap();
+            assert_eq!(tx_count, 1, "begin_read observes committed snapshot");
+            read_tx.commit().await.unwrap();
+        })
+        .await
+        .expect("WAL reads must not block behind an open write transaction");
+
+        writer.commit().await.unwrap();
+        let after: i64 = sqlx::query_scalar("SELECT count(*) FROM items")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            after, 2,
+            "committed write is immediately visible to WAL readers"
+        );
+
+        pool.close().await;
+        store.settled().await;
+    }
+
+    #[tokio::test]
+    async fn file_memory_path_uses_single_in_memory_database_for_reads() {
+        let store = EmbeddedSqlite::file(":memory:");
+        let pool = store.open().await.unwrap();
+        sqlx::query("CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT NOT NULL)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO items (id, label) VALUES (1, 'visible')")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM items")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 1);
+
+        let mut read_tx = pool.begin_read().await.unwrap();
+        let tx_count: i64 = sqlx::query_scalar("SELECT count(*) FROM items")
+            .fetch_one(&mut *read_tx)
+            .await
+            .unwrap();
+        assert_eq!(tx_count, 1);
+        read_tx.commit().await.unwrap();
+
+        pool.close().await;
+        store.settled().await;
+    }
+
+    #[tokio::test]
+    async fn sixteen_stores_on_one_file_share_one_reader_pool_with_bounded_cache_and_incremental_vacuum()
+     {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("shared-fanout.db");
+        let store = EmbeddedSqlite::file(&path);
+
+        let mut handles = Vec::with_capacity(16);
+        for _ in 0..16 {
+            handles.push(store.open().await.unwrap());
+        }
+        sqlx::query("CREATE TABLE items (id INTEGER PRIMARY KEY)")
+            .execute(&handles[0])
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO items (id) VALUES (1)")
+            .execute(&handles[0])
+            .await
+            .unwrap();
+
+        // 1. All 16 handles share the exact same process-wide WAL read pool.
+        for handle in &handles[1..] {
+            assert!(
+                handles[0].shares_reader_pool(handle),
+                "same-file stores must share one WAL reader pool instead of multiplying FDs/threads"
+            );
+        }
+
+        // 2. Bounded pager cache (-4000 KiB) & INCREMENTAL auto_vacuum (2) on brand-new files.
+        assert_eq!(pragma_int(&handles[0], "cache_size").await, -4000);
+        assert_eq!(pragma_int(&handles[0], "auto_vacuum").await, 2);
+
+        // 3. Closing 15 handles must leave the 16th handle's shared reader pool fully usable.
+        let survivor = handles.pop().unwrap();
+        for handle in handles {
+            handle.close().await;
+        }
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM items")
+            .fetch_one(&survivor)
+            .await
+            .unwrap();
+        assert_eq!(count, 1);
+
+        survivor.close().await;
+        store.settled().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn shared_reader_pool_survives_concurrent_open_read_close_reopen_cycles() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("shared-churn.db");
+        let store = EmbeddedSqlite::file(&path);
+        let seed = store.open().await.unwrap();
+        sqlx::query("CREATE TABLE kv (k INTEGER PRIMARY KEY, v TEXT NOT NULL)")
+            .execute(&seed)
+            .await
+            .unwrap();
+        for k in 0i64..20 {
+            sqlx::query("INSERT INTO kv (k, v) VALUES (?1, ?2)")
+                .bind(k)
+                .bind(format!("val-{k}"))
+                .execute(&seed)
+                .await
+                .unwrap();
+        }
+        seed.close().await;
+        store.settled().await;
+
+        let mut tasks = Vec::new();
+        for worker in 0..8usize {
+            let path = path.clone();
+            tasks.push(tokio::spawn(async move {
+                let spec = EmbeddedSqlite::file(&path);
+                for round in 0..20usize {
+                    let handle = spec.open().await.expect("open shared store");
+                    let expected_key = ((worker + round) % 20) as i64;
+                    let mut tx = handle.begin_read().await.expect("begin_read");
+                    let value: String = sqlx::query_scalar("SELECT v FROM kv WHERE k = ?1")
+                        .bind(expected_key)
+                        .fetch_one(&mut *tx)
+                        .await
+                        .expect("read kv");
+                    assert_eq!(value, format!("val-{expected_key}"));
+                    let _ = tx.rollback().await;
+                    handle.close().await;
+                }
+            }));
+        }
+        for task in tasks {
+            task.await.expect("churn worker finished without panic");
+        }
+        store.settled().await;
+        // Fresh reopen after full drain must recreate a clean shared reader pool.
+        let final_handle = store.open().await.unwrap();
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM kv")
+            .fetch_one(&final_handle)
+            .await
+            .unwrap();
+        assert_eq!(count, 20);
+        final_handle.close().await;
+        store.settled().await;
+    }
+
+    #[tokio::test]
+    async fn busy_contention_exhaustion_recovers_immediately_after_writer_unlock() {
+        // Deterministic SQLITE_BUSY exhaustion -> unlock -> immediate recovery
+        // Liveness proof (< 100ms): an external writer holding BEGIN IMMEDIATE
+        // forces a bounded busy-timeout failure without wedging the pool; once
+        // the external writer commits/rolls back, EmbeddedPool writes succeed
+        // immediately.
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("busy-recovery.db");
+        let store = EmbeddedSqlite::file(&path);
+        let pool = store.open().await.unwrap();
+        sqlx::query("CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT NOT NULL)")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        // External writer holds an exclusive WAL write lock.
+        let blocker_pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                SqliteConnectOptions::new()
+                    .filename(&path)
+                    .busy_timeout(Duration::from_millis(50)),
+            )
+            .await
+            .unwrap();
+        let mut blocker_tx = blocker_pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        sqlx::query("INSERT INTO items VALUES (1, 'held')")
+            .execute(&mut *blocker_tx)
+            .await
+            .unwrap();
+
+        // Short-timeout contender observes deterministic SQLITE_BUSY exhaustion.
+        let short_contender = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                SqliteConnectOptions::new()
+                    .filename(&path)
+                    .busy_timeout(Duration::from_millis(20)),
+            )
+            .await
+            .unwrap();
+        let busy_err = sqlx::query("INSERT INTO items VALUES (2, 'contended')")
+            .execute(&short_contender)
+            .await
+            .expect_err("contended write must fail with SQLITE_BUSY while lock is held");
+        let err_text = busy_err.to_string().to_ascii_lowercase();
+        assert!(
+            err_text.contains("locked") || err_text.contains("busy"),
+            "expected SQLITE_BUSY/locked error, got: {err_text}"
+        );
+
+        // Release the external writer lock; both pools must recover immediately.
+        blocker_tx.commit().await.unwrap();
+        blocker_pool.close().await;
+
+        tokio::time::timeout(
+            Duration::from_millis(500),
+            sqlx::query("INSERT INTO items VALUES (2, 'recovered-contender')")
+                .execute(&short_contender),
+        )
+        .await
+        .expect("short contender must recover immediately after unlock")
+        .unwrap();
+        short_contender.close().await;
+
+        tokio::time::timeout(
+            Duration::from_millis(500),
+            sqlx::query("INSERT INTO items VALUES (3, 'recovered-embedded')").execute(&pool),
+        )
+        .await
+        .expect("EmbeddedPool must write immediately after contention clears")
+        .unwrap();
+
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM items")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 3);
+        pool.close().await;
+        store.settled().await;
+    }
+
+    #[tokio::test]
+    async fn close_and_settle_releases_file_handles_for_immediate_rename_and_delete() {
+        // Cross-platform handle-hygiene proof (especially strict on Windows):
+        // after writer + shared reader activity, closing and awaiting `settled()`
+        // must release every OS file handle so immediate `rename` and `remove_file`
+        // succeed without EBUSY / ERROR_SHARING_VIOLATION.
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("handle-hygiene.db");
+        let renamed = directory.path().join("handle-hygiene-renamed.db");
+        let store = EmbeddedSqlite::file(&path);
+        let pool = store.open().await.unwrap();
+        sqlx::query("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO notes VALUES (1, 'hello')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let mut read_tx = pool.begin_read().await.unwrap();
+        let body: String = sqlx::query_scalar("SELECT body FROM notes WHERE id = 1")
+            .fetch_one(&mut *read_tx)
+            .await
+            .unwrap();
+        assert_eq!(body, "hello");
+        read_tx.rollback().await.unwrap();
+
+        pool.close().await;
+        store.settled().await;
+
+        std::fs::rename(&path, &renamed)
+            .expect("settled SQLite file must be immediately renamable");
+        std::fs::remove_file(&renamed).expect("renamed SQLite file must be immediately removable");
+        assert!(!path.exists());
+        assert!(!renamed.exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn drop_after_active_reader_and_writer_always_removes_wal_on_settle() {
+        // Regression guard for the writer-vs-read-only-reader close race:
+        // when the last EmbeddedPool is dropped synchronously after both
+        // read-pool and write-pool activity, reader connections must close
+        // strictly before the final read-write connection so SQLite always
+        // checkpoints and unlinks `-wal` before `settled()` resolves.
+        let directory = tempfile::tempdir().unwrap();
+        for iteration in 0..25 {
+            let path = directory.path().join(format!("drop-wal-{iteration}.db"));
+            let store = EmbeddedSqlite::file(&path);
+            let pool = store.open().await.unwrap();
+            sqlx::query("CREATE TABLE items (id INTEGER PRIMARY KEY, body TEXT NOT NULL)")
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO items VALUES (1, 'v1')")
+                .execute(&pool)
+                .await
+                .unwrap();
+            let mut read_tx = pool.begin_read().await.unwrap();
+            let body: String = sqlx::query_scalar("SELECT body FROM items WHERE id = 1")
+                .fetch_one(&mut *read_tx)
+                .await
+                .unwrap();
+            assert_eq!(body, "v1");
+            read_tx.rollback().await.unwrap();
+            sqlx::query("INSERT INTO items VALUES (2, 'v2')")
+                .execute(&pool)
+                .await
+                .unwrap();
+
+            drop(pool);
+            tokio::time::timeout(Duration::from_secs(10), store.settled())
+                .await
+                .expect("dropped pool closes within bound");
+            assert!(
+                !directory
+                    .path()
+                    .join(format!("drop-wal-{iteration}.db-wal"))
+                    .exists(),
+                "iteration {iteration}: -wal must be checkpointed and removed after settled()"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    async fn exercise_readonly_fault_reopen_without_manual_settle() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("readonly-recovery.db");
+        let store = EmbeddedSqlite::file(&path);
+
+        let initial = store.open().await.unwrap();
+        sqlx::query("CREATE TABLE items (id INTEGER PRIMARY KEY, body TEXT NOT NULL)")
+            .execute(&initial)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO items VALUES (1, 'seed')")
+            .execute(&initial)
+            .await
+            .unwrap();
+        drop(initial);
+        store.settled().await;
+
+        let mut modified = Vec::new();
+        for entry in std::fs::read_dir(directory.path()).unwrap().flatten() {
+            let p = entry.path();
+            if p.is_file() {
+                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o444)).unwrap();
+                modified.push(p);
+            }
+        }
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        if let Ok(ro_pool) = store.open().await {
+            assert!(
+                sqlx::query("INSERT INTO items VALUES (2, 'blocked')")
+                    .execute(&ro_pool)
+                    .await
+                    .is_err(),
+                "writes against a read-only SQLite file must fail closed"
+            );
+            drop(ro_pool);
+        }
+
+        // Restore write permissions and immediately reopen WITHOUT calling
+        // `store.settled().await`: `EmbeddedSqlite::open()` must settle the
+        // dropped read-only handle so SQLite does not inherit a stale
+        // `unixShmNode.isReadonly`.
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        for p in modified {
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        let recovered = store.open().await.expect("reopen after storage recovery");
+        sqlx::query("INSERT INTO items VALUES (3, 'after-recovery')")
+            .execute(&recovered)
+            .await
+            .expect("writes must succeed immediately after storage recovery");
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM items")
+            .fetch_one(&recovered)
+            .await
+            .unwrap();
+        assert_eq!(count, 2);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn open_settles_dropped_readonly_handle_on_current_thread_runtime() {
+        exercise_readonly_fault_reopen_without_manual_settle().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn open_settles_dropped_readonly_handle_on_multi_thread_runtime() {
+        exercise_readonly_fault_reopen_without_manual_settle().await;
     }
 }

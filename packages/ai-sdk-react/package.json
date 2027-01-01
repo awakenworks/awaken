@@ -1,0 +1,54 @@
+{
+  "name": "@awaken/ai-sdk-react",
+  "version": "0.1.0",
+  "description": "Vercel AI SDK v7 / @ai-sdk/react v4 protocol hooks, schemas, and optional UI bridge for Awaken.",
+  "license": "Apache-2.0",
+  "publishConfig": {
+    "access": "public"
+  },
+  "type": "module",
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./ui": {
+      "types": "./dist/ui/index.d.ts",
+      "import": "./dist/ui/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit && node ../../scripts/ci/check_react_render_refs.mjs",
+    "test": "vitest run",
+    "prepublishOnly": "pnpm typecheck && pnpm build && pnpm test"
+  },
+  "dependencies": {
+    "@ai-sdk/react": "^4.0.39",
+    "@awaken/client-auth": "workspace:*",
+    "ai": "^7.0.36",
+    "zod": "^4.6.7"
+  },
+  "peerDependencies": {
+    "@awaken/ui": ">=0.26.0",
+    "react": "^19.0.0"
+  },
+  "peerDependenciesMeta": {
+    "@awaken/ui": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@awaken/ui": "git+https://github.com/awakenworks/awaken-ui.git#621f83117be9176920b93ba0ed877f9998fee118",
+    "@types/react": "^19.2.0",
+    "@types/react-dom": "^19.0.0",
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0",
+    "typescript": "5.9.3",
+    "vitest": "4.1.12"
+  }
+}

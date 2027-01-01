@@ -1,0 +1,40 @@
+[package]
+name = "awaken-sdk"
+version = "2.0.0"
+edition.workspace = true
+license.workspace = true
+description = "Ergonomic single-dependency Rust facade for embedding Awaken Agents runtime, providers, and built-in coding tools."
+
+[package.metadata.awaken]
+context = "runtime"
+product = "sdk"
+bounded_context = "agent-runtime"
+layer = "infrastructure"
+authority = "sdk-facade"
+separation = "publish"
+api_snapshot = true
+
+[features]
+default = []
+providers = ["dep:awaken-provider-genai"]
+coding-tools = ["dep:awaken-ext-builtin-tools", "dep:awaken-ext-permission"]
+full = ["providers", "coding-tools"]
+test-support = ["dep:awaken-store-inmem"]
+
+[dependencies]
+awaken-runtime.workspace = true
+awaken-store-inmem = { workspace = true, optional = true }
+awaken-time.workspace = true
+awaken-provider-genai = { workspace = true, optional = true }
+awaken-ext-builtin-tools = { workspace = true, optional = true }
+awaken-ext-permission = { workspace = true, optional = true }
+
+[dev-dependencies]
+async-trait.workspace = true
+awaken-store-inmem.workspace = true
+serde_json.workspace = true
+tempfile = "3"
+tokio = { workspace = true, features = ["rt", "macros"] }
+
+[lints]
+workspace = true

@@ -1,5 +1,5 @@
 // @formal surface exclude=test_support_crate
-// @formal owner crates/platform/dispatch/awaken-dispatch/tests/guarded_admission_conformance.rs
+// @formal owner crates/platform/dispatch/awaken-dispatch-store/tests/guarded_admission_conformance.rs
 // @formal reason: Trait-generic guarded physical-admission decision table (ADR-0081 §7). It is a
 // @formal reason: tooling-only test library every Dispatch backend's test target calls; no product
 // @formal reason: crate links or invokes it, and it admits nothing at runtime.

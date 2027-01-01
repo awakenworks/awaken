@@ -4,7 +4,7 @@
 import { text as uiText, useTranslationUpdates, RichText as UiText } from "../i18n";
 import ApiProblemNotice from "../components/app/ApiProblemNotice";
 import { Plus } from "@awaken/ui/icons";
-import { Button, Card, SegmentedControl as Segmented } from "@awaken/ui";
+import { Button, Card, SegmentedControl as Segmented } from "@awaken/ui/core";
 
 // Workspace · Skills: one immutable, versioned bundle catalog. Local directory,
 // ZIP import, and browser edits all publish through the same multipart Skills API;
@@ -221,7 +221,7 @@ function SkillsWorkspace({ query }: { query: ReturnType<typeof skillsQuery> }) {
                 <td data-label={uiText("Skill")}><strong>{skill.display_title ?? skill.name ?? skill.display_name ?? identifierLabel(skill.id)}</strong><TechnicalId value={skill.id} /></td>
                 <td data-label={uiText("Version")} className="mut">{skill.latest_version ?? "—"}</td>
                 <td data-label={uiText("Sandbox")}><SkillRuntimeCell path={query.path} skill={skill} /></td>
-                <td className="responsive-table-actions" style={{ textAlign: "right" }}><div className="row" style={{ justifyContent: "flex-end", gap: 6 }}><Button onClick={() => setEditing(skill)}>{uiText("Edit")}</Button><Button variant="danger" disabled={remove.isPending} onClick={async () => {
+                <td className="responsive-table-actions" style={{ textAlign: "end" }}><div className="row" style={{ justifyContent: "flex-end", gap: 6 }}><Button onClick={() => setEditing(skill)}>{uiText("Edit")}</Button><Button variant="danger" disabled={remove.isPending} onClick={async () => {
                   const approved = await confirm({
                     title: uiText("Delete this Skill?"),
                     body: uiText("All published versions in this catalog entry will become unavailable to new sessions."),

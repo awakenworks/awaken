@@ -71,11 +71,13 @@ pub(super) fn end_cause_of(state: &TaskState) -> EndCause {
         TaskState::Failed => EndCause::Error(Failure::Inference {
             code: "a2a_task_failed".to_string(),
             message: "remote A2A task ended in the failed state".to_string(),
+            retry_after_secs: None,
         }),
         TaskState::Canceled => EndCause::Cancelled,
         TaskState::Rejected => EndCause::Error(Failure::Inference {
             code: "a2a_task_rejected".to_string(),
             message: "remote A2A task ended in the rejected state".to_string(),
+            retry_after_secs: None,
         }),
         TaskState::Submitted
         | TaskState::Working

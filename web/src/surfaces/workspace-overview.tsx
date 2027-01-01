@@ -2,15 +2,15 @@
 // @formal reason: Workspace overview routing and queries project the current product context without
 // @formal reason: selecting server authority.
 import { text as uiText, useTranslationUpdates } from "../i18n";
-import { Check, ChevronRight } from "@awaken/ui/icons";
-import { Button, Card, Skeleton } from "@awaken/ui";
+import { Check, ChevronRight, TriangleAlert } from "@awaken/ui/icons";
+import { Button, Card, Skeleton } from "@awaken/ui/core";
 import ApiProblemNotice from "../components/app/ApiProblemNotice";
-// Workspace · Overview: one setup checklist, then drafts and recent work in the active scope.
+// Workspace · Overview: one setup checklist, exception-first Needs You strip, then drafts and recent work in the active scope.
 // session list (GET /v1/sessions via ws()). Observation only — the console
 // operates the platform; end users interact through the SDK.
 
 import { skipToken, useQuery, useQueryClient } from "@tanstack/react-query";
-import { isManagedSessionActiveStatus, managedSessionPresentationPhase, projectManagedSessionRuntime } from "@awaken/managed-session-projection";
+import { isManagedSessionActiveStatus, managedSessionPresentationPhase, managedSessionStatusPresentation, projectManagedSessionRuntime } from "@awaken/managed-session-projection";
 import { Link, useNavigate, useParams } from "react-router";
 import { api, ws } from "../lib/api/client";
 import type { AgentConfigList, ListSessionsResponse, Session, SessionEvent } from "../lib/api/types";
@@ -51,7 +51,14 @@ export default function WorkspaceOverviewSurface() {
   const drafts = authored.filter((agent) => !agent.published && !agent.archived_at).slice(0, 3);
   const rows = sessions.data?.data ?? [];
   const active = rows.filter((s) => !s.archived_at);
-  const running = active.filter((s) => isManagedSessionActiveStatus(s.status)).length;
+  const runningSessions = active.filter((s) => isManagedSessionActiveStatus(s.status));
+  const runningSessionIds = new Set(runningSessions.map((s) => s.id));
+  const unknownStatusSessions = active.filter(
+    (s) => !runningSessionIds.has(s.id) && managedSessionStatusPresentation(s.status) === "unknown",
+  );
+  const attentionSessions = [...runningSessions, ...unknownStatusSessions].slice(0, 4);
+  const modelsBlocked = !models.loading && !models.error && models.all.length > 0 && models.ready.length === 0;
+  const running = runningSessions.length;
   const recent = active.slice(0, 5);
   const facts: SetupFacts = {
     modelReady: models.loading || models.error ? undefined : models.ready.length > 0,
@@ -68,6 +75,46 @@ export default function WorkspaceOverviewSurface() {
         : setupError ? <ApiProblemNotice intent="read" announce={false} error={setupError} actions={<Button onClick={retrySetup}>{uiText("Try again")}</Button>} />
           : firstRun ? <FirstRunChecklist key={`${wsId}:${firstRun.id}`} steps={steps} facts={facts} workspaceId={wsId} session={firstRun} />
             : <SetupChecklist steps={steps} facts={{ ...facts, runResultAvailable: false }} workspaceId={wsId} />}
+      {!setupLoading && !setupError && (modelsBlocked || (managedRuntime && attentionSessions.length > 0)) ? (
+        <section aria-label={uiText("Needs you")} className="needs-you-panel">
+          <div className="needs-you-panel__head">
+            <span className="row" style={{ gap: 8 }}>
+              <TriangleAlert className="needs-you-panel__icon" aria-hidden="true" />
+              <h2>{uiText("Needs you")}</h2>
+            </span>
+            <span className="mut">{uiText("Active Sessions and model readiness issues that need inspection.")}</span>
+          </div>
+          <ul className="needs-you-panel__list">
+            {modelsBlocked ? (
+              <li className="needs-you-panel__item">
+                <div className="needs-you-panel__copy">
+                  <strong>{uiText("No executable model is ready")}</strong>
+                  <span className="mut">
+                    {uiText("{value0} catalog models discovered, but none have a verified execution path.", { values: { value0: models.all.length } })}
+                  </span>
+                </div>
+                <Link className="needs-you-panel__link" to={`/w/${encodeURIComponent(wsId)}/models?from=overview`}>
+                  {uiText("Inspect models")} <ChevronRight aria-hidden="true" />
+                </Link>
+              </li>
+            ) : null}
+            {managedRuntime ? attentionSessions.map((session) => (
+              <li key={session.id} className="needs-you-panel__item">
+                <div className="needs-you-panel__copy">
+                  <strong>{sessionDisplayTitle(session.title, session.agent.id, app.locale)}</strong>
+                  <span className="mut">{entityDisplayName(session.agent.name, identifierLabel(session.agent.id))}</span>
+                </div>
+                <div className="row" style={{ gap: 10 }}>
+                  <StatusPill session={session} />
+                  <Link className="needs-you-panel__link" to={`/w/${encodeURIComponent(wsId)}/sessions/${encodeURIComponent(session.id)}?from=overview`}>
+                    {uiText("Open Session")} <ChevronRight aria-hidden="true" />
+                  </Link>
+                </div>
+              </li>
+            )) : null}
+          </ul>
+        </section>
+      ) : null}
       {agents.isLoading ? <Skeleton height={80} /> : drafts.length ? <section aria-label={uiText("Continue editing")} className="overview-drafts">
         <h2>{uiText("Continue editing")}</h2>
         <div className="overview-draft-grid">{drafts.map((agent) => <Link key={agent.id} className="overview-draft-card" to={`/w/${encodeURIComponent(wsId)}/agents/${encodeURIComponent(agent.id)}`}>
@@ -100,7 +147,7 @@ export default function WorkspaceOverviewSurface() {
                 <td data-label={uiText("State")}>
                   <StatusPill session={s} />
                 </td>
-                <td style={{ textAlign: "right", color: "var(--fg3)" }}><ChevronRight /></td>
+                <td style={{ textAlign: "end", color: "var(--fg3)" }}><ChevronRight /></td>
               </tr>
             ))}
             {!sessions.error && recent.length === 0 && (

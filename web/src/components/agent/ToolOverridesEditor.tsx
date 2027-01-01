@@ -3,7 +3,7 @@
 // @formal reason: tools; the Runtime registry remains execution authority.
 import { text as uiText, useTranslationUpdates } from "../../i18n";
 import { Plus, X } from "@awaken/ui/icons";
-import { Button, Switch } from "@awaken/ui";
+import { Button, Switch } from "@awaken/ui/core";
 // Per-tool presentation overrides (ADR-0053): a row per override — the target tool id,
 // an alias (rename for the model), a description override, and an exposure toggle. `target`
 // is an editable canonical id. Static tools are suggested, while runtime-discovered

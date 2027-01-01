@@ -1280,8 +1280,8 @@ mod tests {
 
     #[test]
     fn extra_env_points_the_cli_at_the_threads_config_home() {
-        let base = std::env::temp_dir().join(format!("awaken-aclr-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().to_path_buf();
         let r = PublishedAcpLaunchResolver::new(
             claude(),
             Some(base.clone()),
@@ -1296,14 +1296,12 @@ mod tests {
         assert_eq!(env[0].0, "CLAUDE_CONFIG_DIR");
         assert!(std::path::Path::new(&env[0].1).is_dir());
         assert!(env[0].1.contains("thr_x"));
-        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
     fn config_home_failure_is_terminal_and_never_uses_the_default_home() {
-        let base = std::env::temp_dir().join(format!("awaken-aclr-invalid-{}", std::process::id()));
-        let _ = std::fs::remove_file(&base);
-        let _ = std::fs::remove_dir_all(&base);
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().join("not-a-directory");
         std::fs::write(&base, b"not a directory").unwrap();
         let resolver = PublishedAcpLaunchResolver::new(
             claude(),
@@ -1316,6 +1314,5 @@ mod tests {
         );
         let error = resolver.config_home_env("thr_x").unwrap_err();
         assert!(error.0.starts_with("local_config_home_unavailable:"));
-        let _ = std::fs::remove_file(base);
     }
 }

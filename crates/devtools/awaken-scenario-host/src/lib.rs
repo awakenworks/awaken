@@ -1451,6 +1451,11 @@ pub async fn build_config_router(
             .application,
         Arc::new(awaken_admin_assistant::TracingAuditSink),
         Arc::new(awaken_resource_application::CanonicalSkillBundlePreparer),
+        Arc::new(
+            awaken_control::admin_assistant::CanonicalDeploymentSchedulePreviewer::new(
+                awaken_time::system_clock(),
+            ),
+        ),
     );
     let host = resource_host_with_deployment(model, model_ref, deployment, trace_file_present)
         .await
@@ -1465,6 +1470,8 @@ pub async fn build_config_router(
         .with_worker_process_inputs(awaken_process_startup::ColocatedWorkerInputs {
             admin_tools: admin_execs,
             web_search_providers: None,
+            in_process_transport: None,
+            auto_permission_resolver: None,
         })
         .select_worker_backend(|worker| {
             worker.with_remote_attempt_executor(awaken_cli::a2a_attempt_executor(None))

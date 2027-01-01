@@ -10,8 +10,9 @@ use std::cmp::Ordering;
 
 use super::page_query::{
     SessionPage, SessionPageCursor, SessionPageCursorDirection, SessionPageOrder, SessionPageQuery,
-    session_agent_pin, session_deployment_id, session_effective_created_at_nanos,
-    session_memory_store_ids,
+    SessionPageSortField, session_agent_pin, session_deployment_id,
+    session_effective_created_at_nanos, session_effective_updated_at_nanos,
+    session_memory_store_ids, session_owner_tenant_id, session_owner_user_id,
 };
 use crate::state::{PersistedSession, SessionPrivateBinding, SessionRepositoryError};
 
@@ -33,12 +34,18 @@ pub fn evaluate_session_page(
     {
         return Ok(SessionPage::default());
     }
-    if let Some(cursor) = query.cursor()
-        && cursor.order() != query.order()
-    {
-        return Err(SessionRepositoryError::InvalidMutation(
-            "session pagination cursor order does not match the requested order".into(),
-        ));
+    if let Some(cursor) = query.cursor() {
+        if cursor.order() != query.order() {
+            return Err(SessionRepositoryError::InvalidMutation(
+                "session pagination cursor order does not match the requested order".into(),
+            ));
+        }
+        if cursor.sort_field() != query.sort_field() {
+            return Err(SessionRepositoryError::InvalidMutation(
+                "session pagination cursor sort field does not match the requested sort field"
+                    .into(),
+            ));
+        }
     }
 
     let mut non_time_matched: Vec<PersistedSession> = sessions
@@ -58,7 +65,8 @@ pub fn evaluate_session_page(
     }
 
     non_time_matched.retain(|session| matches_time_bounds(session, query));
-    non_time_matched.sort_by(|left, right| compare_ordered(left, right, query.order()));
+    non_time_matched
+        .sort_by(|left, right| compare_ordered(left, right, query.sort_field(), query.order()));
 
     let limit = query.limit();
     if limit == 0 {
@@ -131,6 +139,16 @@ fn matches_without_time(session: &PersistedSession, query: &SessionPageQuery) ->
     {
         return false;
     }
+    if let Some(expected_owner_user) = query.owner_user_id()
+        && session_owner_user_id(session) != Some(expected_owner_user)
+    {
+        return false;
+    }
+    if let Some(expected_owner_tenant) = query.owner_tenant_id()
+        && session_owner_tenant_id(session) != Some(expected_owner_tenant)
+    {
+        return false;
+    }
     if !query.statuses().is_empty() && !query.statuses().contains(&session.public_status()) {
         return false;
     }
@@ -154,13 +172,21 @@ fn matches_time_bounds(session: &PersistedSession, query: &SessionPageQuery) -> 
     true
 }
 
+fn session_sort_nanos(session: &PersistedSession, sort_field: SessionPageSortField) -> i128 {
+    match sort_field {
+        SessionPageSortField::CreatedAt => session_effective_created_at_nanos(session),
+        SessionPageSortField::UpdatedAt => session_effective_updated_at_nanos(session),
+    }
+}
+
 fn compare_ordered(
     left: &PersistedSession,
     right: &PersistedSession,
+    sort_field: SessionPageSortField,
     order: SessionPageOrder,
 ) -> Ordering {
-    let base = session_effective_created_at_nanos(left)
-        .cmp(&session_effective_created_at_nanos(right))
+    let base = session_sort_nanos(left, sort_field)
+        .cmp(&session_sort_nanos(right, sort_field))
         .then_with(|| left.session_id.as_str().cmp(right.session_id.as_str()));
     match order {
         SessionPageOrder::Asc => base,
@@ -169,8 +195,8 @@ fn compare_ordered(
 }
 
 fn compare_against_cursor(session: &PersistedSession, cursor: &SessionPageCursor) -> Ordering {
-    let base = session_effective_created_at_nanos(session)
-        .cmp(&cursor.created_at_nanos())
+    let base = session_sort_nanos(session, cursor.sort_field())
+        .cmp(&cursor.sort_at_nanos())
         .then_with(|| {
             session
                 .session_id

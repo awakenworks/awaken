@@ -2,7 +2,7 @@
 // @formal reason: This explicit operator action consumes the existing protected
 // @formal reason: IAM handoff; the browser creates no credential or policy.
 import { useEffect, useRef, useState } from "react";
-import { Button, CopyButton } from "@awaken/ui";
+import { Button, CopyButton } from "@awaken/ui/core";
 import { text as uiText } from "../../i18n";
 import { api, ApiClientError } from "../../lib/api/client";
 

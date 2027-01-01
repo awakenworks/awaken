@@ -5,7 +5,7 @@ use std::time::Duration;
 use awaken_dispatch_contract::{DispatchControlClaims, DispatchError};
 use std::sync::Arc;
 use std::sync::OnceLock;
-use tokio::sync::{Mutex, Notify, Semaphore, SemaphorePermit};
+use tokio::sync::{Mutex, Notify};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
@@ -15,7 +15,6 @@ pub(super) struct ReadyShards {
     cached: Mutex<Option<Observation>>,
     pub(super) changed: Notify,
     listener: OnceLock<JoinHandle<()>>,
-    claims: [Semaphore; 256],
 }
 
 struct Observation {
@@ -30,7 +29,6 @@ impl ReadyShards {
             cached: Mutex::new(None),
             changed: Notify::new(),
             listener: OnceLock::new(),
-            claims: std::array::from_fn(|_| Semaphore::new(1)),
         });
         if let Some(wake) = wake {
             let weak = Arc::downgrade(&cache);
@@ -44,10 +42,6 @@ impl ReadyShards {
             assert!(cache.listener.set(listener).is_ok());
         }
         cache
-    }
-
-    pub(super) fn try_claim(&self, shard: u8) -> Option<SemaphorePermit<'_>> {
-        self.claims[usize::from(shard)].try_acquire().ok()
     }
 
     /// A single pending read per Coordinator, and no retained SQL connection

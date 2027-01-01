@@ -12,12 +12,54 @@ mod stored_u64;
 pub use stored_u64::{StoredU64, StoredU64Error};
 
 #[cfg(feature = "postgres")]
+mod postgres_retry;
+#[cfg(feature = "postgres")]
+pub use postgres_retry::{
+    PG_RETRYABLE_TX_ATTEMPTS, PG_SQLSTATE_DEADLOCK_DETECTED, PG_SQLSTATE_SERIALIZATION_FAILURE,
+    PgTxAttemptError, classify_pg_tx_error, is_pg_retryable_tx_code, is_pg_retryable_tx_error,
+    retry_pg_transaction,
+};
+#[cfg(feature = "postgres")]
 mod transaction_resource;
 #[cfg(feature = "postgres")]
 pub use transaction_resource::{
     PgConnectionBorrow, PgTransactionCompletion, PgTransactionOwner, PgTransactionResource,
     PgTransactionResourceError, PostgresPoolRelation, postgres_pools_share_allocation,
 };
+
+/// Default OLTP PostgreSQL session timeout guards (milliseconds).
+#[cfg(feature = "postgres")]
+pub const DEFAULT_OLTP_STATEMENT_TIMEOUT_MS: u64 = 15_000;
+/// Default OLTP PostgreSQL lock timeout guard (milliseconds).
+#[cfg(feature = "postgres")]
+pub const DEFAULT_OLTP_LOCK_TIMEOUT_MS: u64 = 5_000;
+/// Default OLTP PostgreSQL idle-in-transaction timeout guard (milliseconds).
+#[cfg(feature = "postgres")]
+pub const DEFAULT_OLTP_IDLE_IN_TX_TIMEOUT_MS: u64 = 30_000;
+/// Slow SQL warning threshold (milliseconds).
+#[cfg(feature = "postgres")]
+pub const DEFAULT_SLOW_STATEMENT_WARN_MS: u64 = 200;
+
+/// Apply server-side `USERSET` OLTP timeout guards (`lock_timeout < statement_timeout <
+/// idle_in_transaction_session_timeout`) so runaway queries or wedged transactions
+/// cannot pin pool connections or block VACUUM indefinitely.
+#[cfg(feature = "postgres")]
+#[must_use]
+pub fn apply_oltp_session_guards(
+    options: sqlx::postgres::PgConnectOptions,
+) -> sqlx::postgres::PgConnectOptions {
+    options.options([
+        (
+            "statement_timeout",
+            DEFAULT_OLTP_STATEMENT_TIMEOUT_MS.to_string(),
+        ),
+        ("lock_timeout", DEFAULT_OLTP_LOCK_TIMEOUT_MS.to_string()),
+        (
+            "idle_in_transaction_session_timeout",
+            DEFAULT_OLTP_IDLE_IN_TX_TIMEOUT_MS.to_string(),
+        ),
+    ])
+}
 
 /// Shared PostgreSQL checkout policy. Compositions select capacity; every
 /// adapter receives a clone of that pool rather than another transport owner.
@@ -28,7 +70,9 @@ pub use transaction_resource::{
 )]
 pub fn postgres_pool_options() -> sqlx::postgres::PgPoolOptions {
     sqlx::postgres::PgPoolOptions::new()
+        .acquire_timeout(std::time::Duration::from_secs(5))
         .idle_timeout(std::time::Duration::from_secs(5))
+        .max_lifetime(std::time::Duration::from_secs(900))
         .test_before_acquire(false)
         .after_connect(|connection, _metadata| Box::pin(verify_postgres_checkout(connection)))
         .before_acquire(|connection, _metadata| {

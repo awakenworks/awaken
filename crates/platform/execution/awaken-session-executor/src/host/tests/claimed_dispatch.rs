@@ -26,7 +26,7 @@ async fn cancellation_resolution_keeps_execution_capabilities_on_the_claiming_wo
     for remote in [false, true] {
         let clock = Arc::new(awaken_lease_testkit::ManualClock::new(0));
         let dispatch = Arc::new(
-            awaken_dispatch::open_sqlite_dispatch_store_in_memory(clock.clone())
+            awaken_dispatch_store::open_sqlite_dispatch_store_in_memory(clock.clone())
                 .await
                 .unwrap(),
         );

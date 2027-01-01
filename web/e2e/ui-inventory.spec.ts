@@ -273,12 +273,12 @@ test("shared command dialog preserves search, navigation and dismissal", async (
   const search = dialog.getByPlaceholder("Search pages and workflows…");
   await expect(search).toBeFocused();
   await search.fill("Sessions");
-  await expect(dialog.getByRole("button", { name: /Sessions/ })).toBeVisible();
+  await expect(dialog.getByRole("option", { name: /Sessions/ }).first()).toBeVisible();
   await page.keyboard.press("Escape");
   await expect(dialog).toHaveCount(0);
   await trigger.click();
   await search.fill("Sessions");
-  await dialog.getByRole("button", { name: /Sessions/ }).click();
+  await dialog.getByRole("option", { name: /Sessions/ }).first().click();
   await expect(page).toHaveURL(/\/sessions$/);
   await expect(dialog).toHaveCount(0);
 });

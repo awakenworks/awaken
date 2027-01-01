@@ -1,5 +1,31 @@
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-import { buildAgUiToolDecisionMessage } from "./ProtocolDebugger";
+import { AgentsI18nProvider } from "../../i18n";
+import { buildAgUiToolDecisionMessage, ProtocolEventInspector } from "./ProtocolDebugger";
+
+describe("ProtocolEventInspector", () => {
+  it("renders request events with undefined payload (e.g. GET_STREAM) without crashing", () => {
+    const html = renderToStaticMarkup(
+      createElement(AgentsI18nProvider, {
+        initialLocale: "en",
+        children: createElement(ProtocolEventInspector, {
+          events: [
+            {
+              id: 1,
+              protocol: "ai-sdk",
+              direction: "request",
+              type: "GET_STREAM",
+              payload: undefined,
+            },
+          ],
+          onClear: () => {},
+        }),
+      }),
+    );
+    expect(html).toContain("GET_STREAM");
+  });
+});
 
 describe("buildAgUiToolDecisionMessage", () => {
   it("encodes approve without an error field so AG-UI maps it to PermissionDecision::Allow", () => {

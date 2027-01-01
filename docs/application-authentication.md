@@ -90,57 +90,88 @@ management operations.
 
 ## Backend exchange
 
-### Recommended: single-call native client token (`POST /v1/awaken/client-tokens`)
+### Recommended: Standard Managed Sessions + Canonical `/v1/awaken/sessions/{id}/*` Extensions
 
-For AI SDK and AG-UI applications that do not need to drive the Managed Agents
-protocol directly, the trusted backend can create a Session (inheriting the
-published Agent's Environment automatically) and mint a short-lived frontend
-token in one call:
+Awaken is completely blind to application-defined `user`, `owner`, and `tenant`
+concepts. Your application backend creates and manages standard Anthropic-compatible
+Sessions via `/v1/sessions` (e.g. `@anthropic-ai/sdk` `beta.sessions.*`), stores
+`(conversation_id, app_user_id, app_tenant_id, acl, awaken_session_id)` in your
+own database, and mints narrow browser tokens (`aat_*`) strictly after authorizing
+the end-user in your own BFF:
 
-```http
-POST /v1/awaken/client-tokens
-Authorization: Bearer <service-api-key>
-Content-Type: application/json
-Idempotency-Key: chat_thread_7:init
-
-{
-  "external_thread_id": "chat_thread_7",
-  "create_session": {
-    "agent": { "id": "support", "version": 3 },
-    "title": "Design chat"
-  }
-}
-```
-
-- Pass **`create_session`** to create a new Session (omitting `environment_id`
-  inherits the published Agent's Environment), or **`session_id`** to attach to
-  or renew a token for an existing Session. Exactly one must be specified.
-- `protocols` defaults to `["ai-sdk", "ag-ui"]` and `operations` defaults to
-  `["thread.run", "thread.messages.read"]`; either can be narrowed explicitly.
-- The response returns `access_token`, `expires_at`, `session_id`,
-  `external_thread_id`, and ready-to-use `endpoints` (`ai_sdk`, `ag_ui`) with
-  `Cache-Control: no-store`. Revoke with `DELETE /v1/awaken/client-tokens/{id}`.
-- To release idle Sandbox compute early while keeping the Session alive and
-  automatically resumable on the next turn, the trusted backend may call
-  `POST /v1/awaken/sessions/{id}/sandbox/suspend` (backend-only; browser tokens
-  are denied).
-
-### Low-level two-step exchange (`POST /v1/application-access-tokens`)
-
-When your backend manages Sessions through the Managed Agents API directly or
-needs to bind up to 32 existing Sessions in one token, first create or resolve
-the canonical Managed Session:
+1. **Create or resolve the canonical Managed Session** (official `@anthropic-ai/sdk` or `POST /v1/sessions`):
 
 ```http
 POST /v1/sessions
 Authorization: Bearer <service-api-key>
+anthropic-beta: managed-agents-2026-04-01
 Content-Type: application/json
 
-{"agent":"support","title":"Design chat"}
+{"agent":"support","environment_id":"env_default","title":"Design chat"}
 ```
 
-It then mints a short-lived application token for the selected protocol,
-operation, and binding:
+2. **Mint or renew a short-lived browser token (`<= 900s`, default `300s`, `Cache-Control: no-store`)** using the canonical, user-blind extension route (no `anthropic-beta` header; backend-only, browser `aat_*` tokens receive `401`):
+
+```http
+POST /v1/awaken/sessions/sesn_123/tokens
+Authorization: Bearer <service-api-key>
+Content-Type: application/json
+
+{
+  "protocols": ["ai-sdk"],
+  "operations": ["thread.run", "thread.messages.read"],
+  "expires_in_seconds": 300,
+  "allowed_origin": "https://app.example.com"
+}
+```
+
+- **Public hosted direct data-plane**: Configure `browser_origins = ["https://app.example.com"]`
+  and `client_base_url = "https://client.awaken.dev"` on the Coordinator so
+  cross-origin browser preflight (`GET`, `HEAD`, `POST`, `DELETE`) is answered
+  strictly on `/v1/ai-sdk/*` and `/v1/ag-ui*` (never on `/v1/sessions`,
+  `/v1/agents`, `/v1/awaken/*`, or `/v1/config/*`, and never with
+  `Access-Control-Allow-Credentials`). Passing `allowed_origin` pins the
+  minted token to that exact browser `Origin` inside `application_guard`,
+  rejecting cross-origin or headerless replay with `403 Forbidden` even across
+  other origins listed in `browser_origins`.
+- Omitting `external_thread_id` deterministically derives a stable, opaque,
+  URL-safe thread identifier bound to `sesn_123` so F5 reload via
+  `GET /v1/ai-sdk/threads/{external_thread_id}/messages` recovers the same
+  committed history without storing an extra thread ID column. Pass an explicit
+  `external_thread_id` only if your frontend already owns a custom thread key.
+- Revoke a live browser token immediately on logout or ACL revocation with
+  `DELETE /v1/awaken/sessions/{id}/tokens/{token_id}` (`204 No Content`).
+- Release idle Sandbox compute early while keeping the Session alive and
+  automatically resumable with `POST /v1/awaken/sessions/{id}/suspend`.
+- Configure or clear per-Session idle suspend, auto-archive (`session.terminated`),
+  and post-archive deletion (`session.deleted`) thresholds with
+  `GET` / `PATCH /v1/awaken/sessions/{id}/retention` (backend-only; browser
+  `aat_*` tokens receive `401`).
+- A single Session-scoped `aat_*` token also authorizes flat subagent thread
+  discovery (`GET .../threads/{tid}/children`), history/stream observation
+  (`GET .../threads/{sthr}/{messages,stream}`), and isolated stop
+  (`DELETE .../threads/{sthr}/runs`) strictly for child threads owned by that
+  bound Session (free-form `POST` to child threads and cross-session access are
+  refused with `403`).
+- **Deprecated backwards-compatibility aliases** (still mounted with RFC 8594
+  `Deprecation: true` and `Link: <...>; rel="successor-version"`):
+  - `/v1/awaken/client-sessions*` → `/v1/sessions` and `/v1/awaken/sessions/{id}/{tokens,suspend}`
+  - `/v1/awaken/sessions/{id}/sandbox/suspend` → `/v1/awaken/sessions/{id}/suspend`
+  - `/v1/awaken/client-tokens*` → `/v1/awaken/sessions`
+  - `/v1/application-access-tokens*` → `/v1/awaken/sessions`
+
+### Legacy multi-session exchange (`POST /v1/application-access-tokens`, deprecated)
+
+> **Compatibility / deprecation note**: Standard single-session applications
+> should use `POST /v1/sessions` + `POST /v1/awaken/sessions/{id}/tokens`.
+> `/v1/application-access-tokens` remains mounted for backwards compatibility
+> and low-level multi-session token bindings (up to 32 existing Sessions), and
+> emits RFC 8594 `Deprecation: true` plus
+> `Link: </v1/awaken/sessions>; rel="successor-version"`.
+
+When an older integration needs to bind up to 32 existing Sessions in one token,
+it first creates or resolves the canonical Managed Session via `POST /v1/sessions`
+and then calls:
 
 ```http
 POST /v1/application-access-tokens

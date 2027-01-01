@@ -366,8 +366,16 @@ where
 /// process lifecycle and Control registration gauges registered on the global
 /// meter at startup, plus business `gen_ai.*`/`awaken.*` metrics. `/readyz` is
 /// the routing signal; gauges expose the cause to autoscalers and dashboards.
-async fn metrics() -> impl IntoResponse {
-    (StatusCode::OK, awaken_observability::render_prometheus())
+async fn metrics(headers: axum::http::HeaderMap) -> impl IntoResponse {
+    let accept = headers
+        .get(axum::http::header::ACCEPT)
+        .and_then(|value| value.to_str().ok());
+    let (content_type, body) = awaken_observability::render_metrics_for_accept(accept);
+    (
+        StatusCode::OK,
+        [(axum::http::header::CONTENT_TYPE, content_type)],
+        body,
+    )
 }
 
 /// Layer the connection-count metric onto the business router — the autoscaling
@@ -378,7 +386,89 @@ pub fn with_connection_metric(base: Router, ctrl: Arc<DrainController>) -> Route
     base.layer(middleware::from_fn_with_state(ctrl, count_active))
 }
 
-/// Coordinator process routes (drain + readiness + metrics), with their own state.
+/// Process liveness probe: 200 OK while the HTTP listener is alive, even when
+/// draining or temporarily unready, matching `awaken-worker`'s `/livez`.
+async fn livez() -> impl IntoResponse {
+    (StatusCode::OK, "ok\n")
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CpuProfileQuery {
+    seconds: Option<u64>,
+    frequency: Option<u32>,
+}
+
+/// On-demand / pull-mode continuous CPU profiling endpoint (compatible with
+/// `go tool pprof`, Grafana Pyroscope, Parca, and Grafana Alloy). Mounted ONLY
+/// on the internal admin router, never on the public business listener.
+async fn cpu_profile(
+    axum::extract::Query(query): axum::extract::Query<CpuProfileQuery>,
+) -> impl IntoResponse {
+    let seconds = query
+        .seconds
+        .unwrap_or(awaken_observability::DEFAULT_PROFILE_SECONDS);
+    let frequency = query
+        .frequency
+        .unwrap_or(awaken_observability::DEFAULT_PROFILE_FREQUENCY_HZ);
+    let (duration, freq) = match awaken_observability::validate_profile_params(seconds, frequency) {
+        Ok(valid) => valid,
+        Err(error) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                [(
+                    axum::http::header::CONTENT_TYPE,
+                    "text/plain; charset=utf-8",
+                )],
+                error.to_string().into_bytes(),
+            );
+        }
+    };
+    match awaken_observability::capture_cpu_profile_pprof_gz(duration, freq).await {
+        Ok(body) => (
+            StatusCode::OK,
+            [(
+                axum::http::header::CONTENT_TYPE,
+                awaken_observability::PPROF_CONTENT_TYPE,
+            )],
+            body,
+        ),
+        Err(awaken_observability::ProfileCaptureError::AlreadyRunning) => (
+            StatusCode::CONFLICT,
+            [(
+                axum::http::header::CONTENT_TYPE,
+                "text/plain; charset=utf-8",
+            )],
+            b"CPU profile capture already in progress\n".to_vec(),
+        ),
+        Err(awaken_observability::ProfileCaptureError::UnsupportedPlatform) => (
+            StatusCode::NOT_IMPLEMENTED,
+            [(
+                axum::http::header::CONTENT_TYPE,
+                "text/plain; charset=utf-8",
+            )],
+            b"CPU profiling is only supported on Unix platforms\n".to_vec(),
+        ),
+        Err(awaken_observability::ProfileCaptureError::InvalidArgument(msg)) => (
+            StatusCode::BAD_REQUEST,
+            [(
+                axum::http::header::CONTENT_TYPE,
+                "text/plain; charset=utf-8",
+            )],
+            msg.into_bytes(),
+        ),
+        Err(awaken_observability::ProfileCaptureError::Internal(msg)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            [(
+                axum::http::header::CONTENT_TYPE,
+                "text/plain; charset=utf-8",
+            )],
+            msg.into_bytes(),
+        ),
+    }
+}
+
+/// Coordinator process routes (drain + liveness + readiness + metrics + pprof), with their own state.
 /// Mount this on a SEPARATE admin port (cloud-native: probes/metrics/drain go to a
 /// management port, not the business Ingress) or, for a single-port deployment,
 /// merge it via [`with_process_admin`].
@@ -389,8 +479,10 @@ pub fn process_admin_router(ctrl: Arc<DrainController>) -> Router {
             "/admin/session-event-batch-cutover-validation",
             get(session_event_batch_cutover_validation),
         )
+        .route("/livez", get(livez))
         .route("/readyz", get(readyz))
         .route("/metrics", get(metrics))
+        .route("/debug/pprof/profile", get(cpu_profile))
         .with_state(ctrl)
 }
 
@@ -501,13 +593,15 @@ pub fn with_process_admin(base: Router, ctrl: Arc<DrainController>) -> Router {
     with_connection_metric(base, ctrl.clone()).merge(process_admin_router(ctrl))
 }
 
-/// Mount only read-only readiness (`/readyz`) on a public router without exposing
-/// unauthenticated mutating `/admin/drain` or `/metrics` endpoints.
+/// Mount only read-only liveness (`/livez`) and readiness (`/readyz`) on a public
+/// router without exposing unauthenticated mutating `/admin/drain` or `/metrics`
+/// endpoints.
 pub fn with_public_readiness_only(base: Router, ctrl: Arc<DrainController>) -> Router {
-    let readyz_router = Router::new()
+    let probes_router = Router::new()
+        .route("/livez", get(livez))
         .route("/readyz", get(readyz))
         .with_state(ctrl.clone());
-    with_connection_metric(base, ctrl).merge(readyz_router)
+    with_connection_metric(base, ctrl).merge(probes_router)
 }
 
 /// Select the public-listener admin surface according to operating mode and
@@ -1069,14 +1163,25 @@ mod tests {
         // (they live on the separate admin port).
         let ctrl = DrainController::new();
         let admin = process_admin_router(ctrl.clone());
+        assert_eq!(get(&admin, "/livez").await.0, StatusCode::OK);
         assert_eq!(get(&admin, "/readyz").await.0, StatusCode::OK);
         // /metrics renders the global Prometheus scrape (200); its content is the
         // process's OTel metrics, exercised at the observability + e2e level.
         assert_eq!(get(&admin, "/metrics").await.0, StatusCode::OK);
 
         let business = with_connection_metric(Router::new(), ctrl.clone());
-        // The business router has no /readyz (it's on the admin port) → 404.
+        // The business router has no /livez, /readyz, or /debug/pprof/profile → 404.
+        assert_eq!(get(&business, "/livez").await.0, StatusCode::NOT_FOUND);
         assert_eq!(get(&business, "/readyz").await.0, StatusCode::NOT_FOUND);
+        assert_eq!(
+            get(&business, "/debug/pprof/profile?seconds=1").await.0,
+            StatusCode::NOT_FOUND
+        );
+        // Invalid pprof parameters are rejected with 400 on the admin router.
+        assert_eq!(
+            get(&admin, "/debug/pprof/profile?seconds=999").await.0,
+            StatusCode::BAD_REQUEST
+        );
 
         // Draining via the admin router flips the shared controller the business
         // router's metric also reads.
@@ -1090,6 +1195,7 @@ mod tests {
             .await
             .unwrap();
         assert!(ctrl.is_draining());
+        assert_eq!(get(&admin, "/livez").await.0, StatusCode::OK);
         assert_eq!(
             get(&admin, "/readyz").await.0,
             StatusCode::SERVICE_UNAVAILABLE
@@ -1152,7 +1258,13 @@ mod tests {
             crate::config::OperatingMode::Server,
             false,
         );
-        // /readyz remains reachable, while unauthenticated /admin/drain and /metrics are 404.
+        // /livez and /readyz remain reachable, while unauthenticated /admin/drain and /metrics are 404.
+        let live = server_public
+            .clone()
+            .oneshot(HttpRequest::get("/livez").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(live.status(), StatusCode::OK);
         let ready = server_public
             .clone()
             .oneshot(HttpRequest::get("/readyz").body(Body::empty()).unwrap())

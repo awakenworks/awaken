@@ -222,6 +222,7 @@ async fn response_only_eof_exhaustion_keeps_a_specific_inference_failure_and_ori
     let RunState::Ended(EndCause::Error(awaken_agent_contract::agent::run::Failure::Inference {
         code,
         message,
+        ..
     })) = state
     else {
         panic!("E6 a known exhausted request is an inference failure: {state:?}")

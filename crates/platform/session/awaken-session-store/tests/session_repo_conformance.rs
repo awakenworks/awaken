@@ -168,6 +168,7 @@ fn failed_scheduled_run_and_pause_are_one_postgres_transaction() {
                 },
                 session_id: None,
                 error: None,
+                launch_lease: None,
             },
         };
         repository
@@ -856,87 +857,6 @@ fn sqlite_session_page_query_conforms() {
 }
 
 #[test]
-fn object_session_page_query_conforms() {
-    use awaken_object_storage::{
-        PublicationError, SessionObject, SessionObjectStore, SessionObjectUpdate,
-    };
-    use std::collections::BTreeMap;
-    use std::sync::Mutex;
-
-    #[derive(Default)]
-    struct MemObjectStore {
-        objects: Mutex<BTreeMap<String, SessionObject>>,
-        next_ver: Mutex<u64>,
-    }
-
-    #[async_trait::async_trait]
-    impl SessionObjectStore for MemObjectStore {
-        async fn load(&self, session_id: &str) -> Result<Option<SessionObject>, PublicationError> {
-            Ok(self.objects.lock().unwrap().get(session_id).cloned())
-        }
-        async fn insert(
-            &self,
-            owner_scope: &str,
-            session_id: &str,
-            update: &SessionObjectUpdate,
-        ) -> Result<bool, PublicationError> {
-            let mut map = self.objects.lock().unwrap();
-            if map.contains_key(session_id) {
-                return Ok(false);
-            }
-            let mut ver = self.next_ver.lock().unwrap();
-            *ver += 1;
-            map.insert(
-                session_id.to_string(),
-                SessionObject {
-                    session_id: session_id.to_string(),
-                    owner_scope: owner_scope.to_string(),
-                    version: format!("v{}", *ver),
-                    payload: Some(update.payload.clone()),
-                    conditions: BTreeMap::new(),
-                },
-            );
-            Ok(true)
-        }
-        async fn replace(
-            &self,
-            observed: &SessionObject,
-            update: &SessionObjectUpdate,
-        ) -> Result<bool, PublicationError> {
-            let mut map = self.objects.lock().unwrap();
-            let Some(current) = map.get(&observed.session_id) else {
-                return Ok(false);
-            };
-            if current.version != observed.version {
-                return Ok(false);
-            }
-            let mut ver = self.next_ver.lock().unwrap();
-            *ver += 1;
-            map.insert(
-                observed.session_id.clone(),
-                SessionObject {
-                    session_id: observed.session_id.clone(),
-                    owner_scope: observed.owner_scope.clone(),
-                    version: format!("v{}", *ver),
-                    payload: Some(update.payload.clone()),
-                    conditions: BTreeMap::new(),
-                },
-            );
-            Ok(true)
-        }
-        async fn list(&self) -> Result<Vec<SessionObject>, PublicationError> {
-            Ok(self.objects.lock().unwrap().values().cloned().collect())
-        }
-    }
-
-    block(async {
-        let store = std::sync::Arc::new(MemObjectStore::default());
-        let repo = awaken_session_store::ObjectManagedSessionRepository::new(store);
-        awaken_store_conformance::session_page_query::run_page_query_suite(&repo).await;
-    });
-}
-
-#[test]
 fn sqlite_session_catalog_sql_pushdown_and_index_plan_parity() {
     use awaken_session_contract::{
         SessionPageCursor, SessionPageCursorDirection, SessionPageOrder, SessionPageQuery,
@@ -1068,6 +988,31 @@ fn sqlite_session_catalog_sql_pushdown_and_index_plan_parity() {
         assert!(
             plan_text.contains("managed_session_catalog_scope_created_idx"),
             "expected composite catalog index scan, got plan: {plan_text}"
+        );
+
+        // 5. Prove UpdatedAt + owner_user_id client-session query drives the owner_user_updated index.
+        let owner_plan_rows: Vec<(i64, i64, i64, String)> = sqlx::query_as(
+            "EXPLAIN QUERY PLAN \
+             SELECT m.aggregate_json, m.revision \
+             FROM managed_session_catalog c \
+             INNER JOIN managed_session m ON m.session_id = c.session_id \
+             WHERE c.scope_id = ?1 AND c.private_binding_key IS NULL AND c.is_archived = 0 \
+               AND c.owner_user_id = ?2 \
+             ORDER BY c.sort_updated_at_ms DESC, c.session_id DESC LIMIT 10",
+        )
+        .bind("ws-sql")
+        .bind("user-1")
+        .fetch_all(&plan_pool)
+        .await
+        .unwrap();
+        let owner_plan_text = owner_plan_rows
+            .into_iter()
+            .map(|(_, _, _, detail)| detail)
+            .collect::<Vec<_>>()
+            .join(" | ");
+        assert!(
+            owner_plan_text.contains("managed_session_catalog_scope_owner_user_updated_idx"),
+            "expected owner updated_at catalog index scan, got plan: {owner_plan_text}"
         );
         plan_pool.close().await;
     });

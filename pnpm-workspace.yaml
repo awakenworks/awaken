@@ -3,7 +3,7 @@ packages:
   - packages/*
   - examples/application
 allowBuilds:
-  "@awaken/ui@https://codeload.github.com/awakenworks/awaken-ui/tar.gz/8e8076df3f92cceb6a3324f5d507d017b600cd80": true
+  "@awaken/ui@https://codeload.github.com/awakenworks/awaken-ui/tar.gz/621f83117be9176920b93ba0ed877f9998fee118": true
   esbuild: true
 minimumReleaseAge: 1440
 minimumReleaseAgeExclude:
@@ -14,3 +14,12 @@ minimumReleaseAgeExclude:
   # the SDK-specific admission boundary. This exemption permits candidate test
   # execution during observation; it does not promote a registry release.
   - '@anthropic-ai/sdk'
+overrides:
+  dompurify@<3.5.0: '>=3.5.0 <4'
+  browserslist@<4.28.7: '>=4.28.7 <5'
+  nanoid@<3.3.18: '>=3.3.18 <4'
+  postcss@<8.5.23: '>=8.5.23 <9'
+  js-yaml@<4.3.2: '>=4.3.2 <5'
+  source-map-js@<1.2.2: '>=1.2.2 <2'
+  baseline-browser-mapping@<2.11.0: '>=2.11.0 <3'
+  semver@<6.3.2: '>=6.3.2 <7'

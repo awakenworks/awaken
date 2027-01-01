@@ -614,6 +614,53 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn worst_phase_lease_expiry_blocks_until_ttl_and_recovers_at_exact_boundary() {
+        // Worst-phase deterministic timing proof: owner claims at T = 10_000
+        // with a 30_000ms lease and crashes at T + 1ms. Periodic 5s sweeps must
+        // refuse takeover throughout [T + 1ms, T + lease_ms - 1ms] and take
+        // over immediately at T + lease_ms, fencing any late stale owner.
+        const CLAIMED_AT: u64 = 10_000;
+        const LEASE_MS: u64 = 30_000;
+        let repository = Arc::new(MemoryRepository::default());
+        let physical = Arc::new(Physical::default());
+        let mut claimed = intent();
+        let generation = claimed
+            .claim("crashed-owner", CLAIMED_AT, LEASE_MS)
+            .unwrap();
+        repository.put(claimed.clone()).await.unwrap();
+
+        let reclaimer =
+            ResourceReclaimer::new("survivor", LEASE_MS, repository.clone(), physical.clone())
+                .unwrap();
+
+        for probe_ms in [
+            CLAIMED_AT + 1,
+            CLAIMED_AT + 5_000,
+            CLAIMED_AT + 15_000,
+            CLAIMED_AT + LEASE_MS - 1,
+        ] {
+            let summary = reclaimer.reconcile(probe_ms, 10).await.unwrap();
+            assert_eq!(
+                summary,
+                ReconcileSummary::default(),
+                "lease must not be stolen before expiry at {probe_ms}"
+            );
+            assert_eq!(*physical.0.lock().unwrap(), 0);
+        }
+
+        let summary = reclaimer
+            .reconcile(CLAIMED_AT + LEASE_MS, 10)
+            .await
+            .unwrap();
+        assert_eq!(summary.completed, 1, "exact boundary recovers immediately");
+        assert_eq!(*physical.0.lock().unwrap(), 1);
+        assert_eq!(
+            claimed.retry("crashed-owner", generation, CLAIMED_AT + LEASE_MS, "late"),
+            Err(ResourcePurgeError::StaleClaim)
+        );
+    }
+
     struct LateGuard(Mutex<usize>);
 
     #[async_trait]

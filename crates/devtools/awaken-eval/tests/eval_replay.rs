@@ -142,9 +142,8 @@ async fn a_tool_scripted_case_executes_the_tool_and_scores_tool_called() {
 
 #[test]
 fn datasets_round_trip_through_the_json_store() {
-    let dir = std::env::temp_dir().join(format!("awaken-eval-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("dataset.json");
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("dataset.json");
 
     let original = dataset();
     save_dataset(&path, &original).unwrap();
@@ -154,8 +153,6 @@ fn datasets_round_trip_through_the_json_store() {
     assert_eq!(loaded.cases.len(), original.cases.len());
     assert_eq!(loaded.cases[0].id, "answers-42");
     assert_eq!(loaded.cases[0].expectations.len(), 2);
-
-    std::fs::remove_file(&path).ok();
 }
 
 #[test]

@@ -11,12 +11,17 @@ pub(crate) struct ConsoleCommand {
     pub(crate) args: Vec<OsString>,
 }
 
+pub(crate) const CONSOLE_NODE_OPTIONS: &str =
+    "--network-family-autoselection-attempt-timeout=5000 --dns-result-order=ipv4first";
+
 impl ConsoleCommand {
     pub(crate) fn command(&self) -> std::process::Command {
-        // Ambient E2E TS loaders must not affect pnpm's package resolution.
+        // Replace ambient `NODE_OPTIONS` so E2E TS loaders cannot affect pnpm's
+        // package resolution, while keeping Node 22's Happy-Eyeballs attempt
+        // timeout high enough to avoid 250ms ETIMEDOUT against npm/Cloudflare.
         let mut command = std::process::Command::new(self.program);
         command
-            .env_remove("NODE_OPTIONS")
+            .env("NODE_OPTIONS", CONSOLE_NODE_OPTIONS)
             .current_dir(&self.current_dir)
             .args(&self.args);
         command

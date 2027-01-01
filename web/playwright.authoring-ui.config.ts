@@ -12,7 +12,7 @@ if (!frontend || !chromium) throw new Error("Authoring UI test requires the cano
 
 export default defineConfig({
   ...base,
-  testMatch: ["objects-authoring-embed.spec.ts", "authoring-entry.spec.ts", "runtime-workbench.spec.ts"],
+  testMatch: ["objects-authoring-embed.spec.ts", "authoring-entry.spec.ts", "runtime-workbench.spec.ts", "autofill-and-trace.spec.ts"],
   metadata: { ...base.metadata, evidenceKind: "controlled-ui-projection", sourceBuiltRelease: false },
   webServer: [frontend],
   projects: [

@@ -1,3 +1,4 @@
+// @formal evidence remote_worker.claim_replay_501_liveness_and_404_safety
 // @formal evidence remote_worker.maintenance_scheduler_respects_adapter_ownership
 //! The database-less worker's HTTP dispatch client (`HttpDispatchQueue`) over a real
 //! socket.
@@ -1886,3 +1887,73 @@ use awaken_dispatch_contract::{
     DispatchClaims as _, DispatchEnqueue as _, DispatchExecution as _, DispatchReads as _,
     DispatchSettlement as _, SessionRunReservations as _,
 };
+
+#[tokio::test]
+async fn claim_retry_exhausted_does_not_throttle_after_real_tcp_drop() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn({
+        let hits = hits.clone();
+        async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let hits = hits.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0_u8; 4096];
+                    let _ = socket.read(&mut buf).await;
+                    let ordinal = hits.fetch_add(1, Ordering::SeqCst);
+                    if ordinal == 0 {
+                        // First probe hits an abrupt TCP connection reset.
+                        drop(socket);
+                    } else {
+                        let body = r#"{"claimed":null}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = socket.write_all(resp.as_bytes()).await;
+                    }
+                });
+            }
+        }
+    });
+
+    // Use the exact production Worker transport constructor (which installs
+    // `claim_wait_ms = 1_000`); a transient TCP drop must NOT poison
+    // `last_retry_probe` and suppress the immediate next probe.
+    let identity = WorkerIdentity::new("retry-worker", "boot-1", 1);
+    let upstream = awaken_worker_transport_security::WorkerUpstream::new(&url);
+    let (queue, _publisher) = awaken_coordinator_client::worker_transports_with_upstream(
+        &upstream,
+        identity,
+        awaken_worker_contract::WorkerManifest::default(),
+    );
+
+    let first = queue.claim_retry_exhausted("retry-worker", 30_000, 3).await;
+    assert!(first.is_err(), "first probe must report the TCP reset");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    let second = queue
+        .claim_retry_exhausted("retry-worker", 30_000, 3)
+        .await
+        .expect("second probe must not be throttled after failed transport");
+    assert!(second.is_none());
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+    // Once a real Coordinator answer arrived, subsequent probes inside the
+    // 1s window are throttled locally without hitting the network.
+    let third = queue
+        .claim_retry_exhausted("retry-worker", 30_000, 3)
+        .await
+        .expect("throttled probe returns Ok(None)");
+    assert!(third.is_none());
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+    server.abort();
+}

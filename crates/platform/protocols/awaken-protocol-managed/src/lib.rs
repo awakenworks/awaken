@@ -94,8 +94,10 @@ pub use routes::{
 };
 pub use state::{
     AdmittedPrivateSessionRequest, COMMITTED_PREFIX_READ_CONFLICT, ClientSessionCreate,
-    ManagedRequestState, ManagedState, SessionEventSubscription, StateError,
-    admitted_private_session_view, create_client_session, managed_session_id_from_idempotency,
+    ClientSessionTraceWindow, ManagedRequestState, ManagedState, SessionEventSubscription,
+    StateError, admitted_private_session_view, archive_client_session, confirm_client_session_tool,
+    create_client_session, get_client_session, get_client_session_trace_window,
+    list_client_sessions_page, managed_session_id_from_idempotency, update_client_session,
 };
 pub use tunnel::{ManagedTunnelApplication, ManagedTunnelApplicationError, ManagedTunnelScope};
 pub use work_session_access::{ManagedWorkSessionAccess, work_session_guard};

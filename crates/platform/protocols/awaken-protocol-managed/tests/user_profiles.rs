@@ -837,7 +837,10 @@ async fn ga_user_profiles_delete_action_urls_eligibility_lists_and_google_data_c
     let deleted = call_ga(&app, "DELETE", &format!("/v1/user_profiles/{id}"), None)
         .await
         .expect(StatusCode::OK);
-    assert_eq!(deleted, json!({ "id": id, "type": "user_profile_deleted" }));
+    assert_eq!(
+        deleted,
+        json!({ "id": id, "user_profile_id": id, "type": "user_profile_deleted" })
+    );
     let _ = call_ga(&app, "GET", &format!("/v1/user_profiles/{id}"), None)
         .await
         .expect(StatusCode::NOT_FOUND);

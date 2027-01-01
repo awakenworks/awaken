@@ -1,0 +1,35 @@
+[package]
+name = "awaken-ext-permission-evaluator"
+version = "1.0.0"
+edition.workspace = true
+license.workspace = true
+
+[package.metadata.awaken]
+# SDK publishing preparation: model-backed auto permission evaluators (System One + LLM + Hybrid).
+api_snapshot = true
+context = "runtime"
+product = "sdk"
+bounded_context = "agent-runtime"
+layer = "infrastructure"
+authority = "ext-permission-evaluator"
+separation = "publish"
+
+[dependencies]
+async-trait.workspace = true
+awaken-agent-contract.workspace = true
+awaken-ext-permission.workspace = true
+awaken-provider-systemone.workspace = true
+awaken-runtime-contract.workspace = true
+awaken-time.workspace = true
+awaken-tool-contract.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing = "0.1"
+
+[dev-dependencies]
+proptest.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util", "time"] }
+
+[lints]
+workspace = true

@@ -131,12 +131,17 @@ test('request extraction preserves method parameters, optionality, unions, and u
     { kind: 'array', item: { kind: 'upload' } },
     'Array<Uploadable> retains cardinality instead of collapsing to one file',
   );
-  assert.equal(
-    contracts['beta.agents.create'].parameters[0].value.properties.tools.value.item.variants
-      .find((variant) => variant.kind === 'object'
-        && variant.properties.type.value.value === 'custom')
-      .properties.input_schema.value.additional.kind,
-    'open-json',
+  const customInputSchema = contracts['beta.agents.create'].parameters[0].value.properties.tools.value.item.variants
+    .find((variant) => variant.kind === 'object'
+      && variant.properties.type.value.value === 'custom')
+    .properties.input_schema.value;
+  assert.ok(
+    customInputSchema.kind === 'object'
+      ? customInputSchema.additional.kind === 'open-json'
+      : customInputSchema.kind === 'union'
+        && customInputSchema.variants.some((variant) => variant.kind === 'object'
+          && variant.additional?.kind === 'open-json'),
+    'custom tool input_schema retains open-json property extension',
   );
 });
 
@@ -177,7 +182,7 @@ test('official response extraction preserves closed fields, nesting, nullability
   const session = contracts['beta.sessions.create'].schema;
   assert.equal(session.kind, 'object', 'R1');
   assert.deepEqual(Object.keys(session.properties), [
-    'agent', 'archived_at', 'budget', 'created_at', 'deployment_id',
+    'agent', 'archived_at', 'async_tools', 'budget', 'created_at', 'deployment_id',
     'environment_id', 'id', 'metadata', 'outcome_evaluations', 'resources',
     'stats', 'status', 'title', 'type', 'updated_at', 'usage', 'vault_ids',
   ], 'R1');

@@ -64,6 +64,44 @@ async fn application_protocols_use_one_application_authentication_edge() {
             .route("/v1/sessions", axum::routing::get(ok))
             .route("/v1/awaken/client-tokens", axum::routing::post(ok))
             .route(
+                "/v1/awaken/client-sessions",
+                axum::routing::get(ok).post(ok),
+            )
+            .route(
+                "/v1/awaken/client-sessions/{id}",
+                axum::routing::get(ok).patch(ok).delete(ok),
+            )
+            .route(
+                "/v1/awaken/client-sessions/{id}/tokens",
+                axum::routing::post(ok),
+            )
+            .route(
+                "/v1/awaken/client-sessions/{id}/tokens/{token_id}",
+                axum::routing::delete(ok),
+            )
+            .route(
+                "/v1/awaken/client-sessions/{id}/confirm",
+                axum::routing::post(ok),
+            )
+            .route(
+                "/v1/awaken/client-sessions/{id}/suspend",
+                axum::routing::post(ok),
+            )
+            .route(
+                "/v1/awaken/client-sessions/{id}/trace",
+                axum::routing::get(ok),
+            )
+            .route("/v1/awaken/sessions/{id}/tokens", axum::routing::post(ok))
+            .route(
+                "/v1/awaken/sessions/{id}/tokens/{token_id}",
+                axum::routing::delete(ok),
+            )
+            .route("/v1/awaken/sessions/{id}/suspend", axum::routing::post(ok))
+            .route(
+                "/v1/awaken/sessions/{id}/retention",
+                axum::routing::get(ok).patch(ok),
+            )
+            .route(
                 "/v1/awaken/sessions/{id}/sandbox/suspend",
                 axum::routing::post(ok),
             ),
@@ -103,16 +141,36 @@ async fn application_protocols_use_one_application_authentication_edge() {
         "R2"
     );
     // R2b: an opaque browser client token is rejected on every backend-only
-    // route (client-token issuance and sandbox suspend) by the disjoint service guard.
-    for backend_path in [
-        "/v1/awaken/client-tokens",
-        "/v1/awaken/sessions/sesn_1/sandbox/suspend",
+    // route (every client-sessions CRUD verb/sub-route, deprecated client-tokens,
+    // and sandbox suspend) by the disjoint service guard, while the real embedded
+    // self-managed service key is admitted on every one of them.
+    for (method, backend_path) in [
+        (Method::POST, "/v1/awaken/client-tokens"),
+        (Method::GET, "/v1/awaken/client-sessions"),
+        (Method::POST, "/v1/awaken/client-sessions"),
+        (Method::GET, "/v1/awaken/client-sessions/sesn_1"),
+        (Method::PATCH, "/v1/awaken/client-sessions/sesn_1"),
+        (Method::DELETE, "/v1/awaken/client-sessions/sesn_1"),
+        (Method::POST, "/v1/awaken/client-sessions/sesn_1/tokens"),
+        (
+            Method::DELETE,
+            "/v1/awaken/client-sessions/sesn_1/tokens/aat_1",
+        ),
+        (Method::POST, "/v1/awaken/client-sessions/sesn_1/confirm"),
+        (Method::POST, "/v1/awaken/client-sessions/sesn_1/suspend"),
+        (Method::GET, "/v1/awaken/client-sessions/sesn_1/trace"),
+        (Method::POST, "/v1/awaken/sessions/sesn_1/tokens"),
+        (Method::DELETE, "/v1/awaken/sessions/sesn_1/tokens/aat_1"),
+        (Method::POST, "/v1/awaken/sessions/sesn_1/suspend"),
+        (Method::GET, "/v1/awaken/sessions/sesn_1/retention"),
+        (Method::PATCH, "/v1/awaken/sessions/sesn_1/retention"),
+        (Method::POST, "/v1/awaken/sessions/sesn_1/sandbox/suspend"),
     ] {
         assert_eq!(
             app.clone()
                 .oneshot(
                     Request::builder()
-                        .method(Method::POST)
+                        .method(method.clone())
                         .uri(backend_path)
                         .header(AUTHORIZATION, "Bearer app-capability")
                         .body(Body::empty())
@@ -122,7 +180,23 @@ async fn application_protocols_use_one_application_authentication_edge() {
                 .unwrap()
                 .status(),
             StatusCode::UNAUTHORIZED,
-            "browser token must be refused on {backend_path}"
+            "browser token must be refused on {method} {backend_path}"
+        );
+        assert_eq!(
+            app.clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method.clone())
+                        .uri(backend_path)
+                        .header(AUTHORIZATION, format!("Bearer {}", service_token.trim()))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK,
+            "self-managed service token must be admitted on {method} {backend_path}"
         );
     }
     let wrongly_layered = Router::new()

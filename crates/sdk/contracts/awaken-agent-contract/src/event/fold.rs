@@ -333,6 +333,7 @@ mod tests {
         let inference = RunState::Ended(EndCause::Error(Failure::Inference {
             code: "unauthorized".to_string(),
             message: "bad api key".to_string(),
+            retry_after_secs: None,
         }));
         assert_eq!(
             terminal(&inference, None),

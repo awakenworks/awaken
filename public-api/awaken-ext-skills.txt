@@ -99,6 +99,7 @@ pub fn awaken_ext_skills::SkillTool::with_active_tools(self, awaken_ext_skills::
 pub fn awaken_ext_skills::SkillTool::with_agent_tool(self, alloc::sync::Arc<dyn awaken_tool_contract::tool::RawTool>) -> Self
 pub fn awaken_ext_skills::SkillTool::with_session_id(self, impl core::convert::Into<alloc::string::String>) -> Self
 impl awaken_tool_contract::tool::RawTool for awaken_ext_skills::SkillTool
+pub fn awaken_ext_skills::SkillTool::concurrency(&self, &serde_json::value::Value) -> awaken_tool_contract::tool::ToolConcurrency
 pub fn awaken_ext_skills::SkillTool::id(&self) -> &str
 pub fn awaken_ext_skills::SkillTool::invoke<'life0, 'async_trait>(&'life0 self, awaken_tool_contract::tool::ToolCall) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<awaken_tool_contract::tool::ToolOutput, awaken_tool_contract::tool::ToolError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
 impl core::fmt::Debug for awaken_ext_skills::SkillTool

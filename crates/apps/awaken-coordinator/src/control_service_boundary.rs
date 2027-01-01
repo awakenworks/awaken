@@ -539,28 +539,60 @@ impl HttpControlServiceClient {
                     break;
                 }
             };
-            if response.is_unauthorized() {
-                let rotated = awaken_service_auth_contract::service_bearer_token_rotated(
-                    self.token_source.as_ref(),
-                    bearer_token.as_ref(),
-                )?;
-                if attempt < IDEMPOTENT_ATTEMPTS && rotated {
-                    continue;
-                }
-                return Err("Control service rejected bearer credentials".into());
-            }
             let status = response.status();
-            match serde_json::from_str::<Result<O, String>>(response.body()) {
-                Ok(Ok(value)) if response.is_success() => return Ok(value),
-                Ok(Err(error)) => last_error = Some(error),
-                Ok(Ok(_)) => last_error = Some(format!("Control service returned {status}")),
-                Err(error) => last_error = Some(format!("decode Control response: {error}")),
+            match crate::internal_http_retry::classify_internal_http_status(status, false) {
+                crate::internal_http_retry::InternalHttpStatusDecision::Success => {
+                    match serde_json::from_str::<Result<O, String>>(response.body()) {
+                        Ok(Ok(value)) => return Ok(value),
+                        Ok(Err(error)) => return Err(error),
+                        Err(error) => {
+                            // A mid-body TCP cut can truncate a 200 payload on an
+                            // idempotent internal control call; retry boundedly.
+                            last_error = Some(format!("decode Control response: {error}"));
+                            if attempt < IDEMPOTENT_ATTEMPTS {
+                                tokio::time::sleep(RETRY_DELAY).await;
+                                continue;
+                            }
+                            break;
+                        }
+                    }
+                }
+                crate::internal_http_retry::InternalHttpStatusDecision::Unauthorized => {
+                    let rotated = awaken_service_auth_contract::service_bearer_token_rotated(
+                        self.token_source.as_ref(),
+                        bearer_token.as_ref(),
+                    )?;
+                    if attempt < IDEMPOTENT_ATTEMPTS && rotated {
+                        continue;
+                    }
+                    return Err("Control service rejected bearer credentials".into());
+                }
+                crate::internal_http_retry::InternalHttpStatusDecision::TerminalClientError
+                | crate::internal_http_retry::InternalHttpStatusDecision::AbsentConflict => {
+                    match serde_json::from_str::<Result<O, String>>(response.body()) {
+                        Ok(Err(error)) => return Err(error),
+                        Ok(Ok(_)) | Err(_) => {
+                            return Err(format!("Control service returned {status}"));
+                        }
+                    }
+                }
+                crate::internal_http_retry::InternalHttpStatusDecision::RetryServerError => {
+                    match serde_json::from_str::<Result<O, String>>(response.body()) {
+                        Ok(Err(error)) => last_error = Some(error),
+                        Ok(Ok(_)) => {
+                            last_error = Some(format!("Control service returned {status}"))
+                        }
+                        Err(error) => {
+                            last_error = Some(format!("decode Control response: {error}"));
+                        }
+                    }
+                    if attempt < IDEMPOTENT_ATTEMPTS {
+                        tokio::time::sleep(RETRY_DELAY).await;
+                        continue;
+                    }
+                    break;
+                }
             }
-            if attempt < IDEMPOTENT_ATTEMPTS && response.is_server_error() {
-                tokio::time::sleep(RETRY_DELAY).await;
-                continue;
-            }
-            break;
         }
         Err(last_error.unwrap_or_else(|| "Control service unavailable".into()))
     }

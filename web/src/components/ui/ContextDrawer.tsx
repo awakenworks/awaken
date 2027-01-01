@@ -1,6 +1,6 @@
 // @formal surface requirement=product.admin_console.console_workflows
 // @formal reason: Domain content remains in the editor; the shared Drawer owns retention, focus and dismissal.
-import { Drawer } from "@awaken/ui";
+import { Drawer } from "@awaken/ui/core";
 import { useRef, type ReactNode, type RefObject } from "react";
 import { text as uiText, useTranslationUpdates } from "../../i18n";
 

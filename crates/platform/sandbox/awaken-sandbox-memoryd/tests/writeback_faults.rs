@@ -106,6 +106,7 @@ async fn sqlite_commit_continues_after_caller_abort_and_retry_converges() {
                         }
                     }
                 });
+            let barrier_pool = pool.clone();
             let repository = Arc::new(SqliteMemoryRepository::over(
                 pool,
                 awaken_time::system_clock(),
@@ -195,7 +196,16 @@ async fn sqlite_commit_continues_after_caller_abort_and_retry_converges() {
             }
             gate.release();
             if !retry_before_commit {
-                // Same connection's serialized read is a late-commit completion barrier.
+                // Acquire and release the single writer connection via BEGIN IMMEDIATE
+                // so the aborted caller's late write transaction has provably committed
+                // before inspecting WAL reader visibility.
+                barrier_pool
+                    .begin_with("BEGIN IMMEDIATE")
+                    .await
+                    .unwrap()
+                    .rollback()
+                    .await
+                    .unwrap();
                 assert_eq!(
                     repository.list_versions("s").await.unwrap().len(),
                     initial_history.len() + usize::from(operation != "CONFLICT")

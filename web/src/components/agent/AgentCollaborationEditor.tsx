@@ -4,7 +4,7 @@
 import { text as uiText, useTranslationUpdates, RichText as UiText } from "../../i18n";
 import ApiProblemNotice from "../app/ApiProblemNotice";
 import { ExternalLink, Info, Plus, TriangleAlert, X } from "@awaken/ui/icons";
-import { InlineNotice, Button, Card, Switch } from "@awaken/ui";
+import { Button, Card, InlineNotice, Switch } from "@awaken/ui/core";
 import { useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Link } from "react-router";

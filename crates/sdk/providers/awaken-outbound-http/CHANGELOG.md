@@ -2,6 +2,12 @@
 
 Notable changes to `awaken-outbound-http`. Versions follow the [SDK versioning policy](../../../../docs/design/sdk-versioning.md); the first entry is compared with the SDK baseline `50b3f3e22d` (`1.0.0`).
 
+## [1.1.0] - Unreleased
+
+### Added
+
+- `GuardedWebFetcher`, `WebFetchTransportError`, and `Default` for `WebFetchLimits`.
+
 ## [1.0.1] - 2026-12-27
 
 - Align workspace version for the Awaken 1.0.1 patch release (no public API changes).

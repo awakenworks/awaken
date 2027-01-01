@@ -92,6 +92,27 @@ async fn call(router: &Router, method: &str, uri: &str) -> (StatusCode, Value) {
     (status, value)
 }
 
+async fn call_json(
+    router: &Router,
+    method: &str,
+    uri: &str,
+    payload: Value,
+) -> (StatusCode, Value) {
+    let req = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("content-type", "application/json")
+        .body(Body::from(payload.to_string()))
+        .unwrap();
+    let resp = router.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, value)
+}
+
 // Fixture decision rules V0-V2. V0 reuses the original Host's selected roles
 // and the same Dispatch store; V1 composes the existing real Session application
 // through its testkit, never a fake command application or another Dispatch
@@ -397,5 +418,348 @@ async fn every_dispatch_read_and_repair_verb_requires_the_one_durable_capability
 }
 
 use awaken_dispatch_contract::{
-    DispatchClaims as _, DispatchEnqueue as _, DispatchMaintenance as _,
+    DispatchAdministration as _, DispatchClaims as _, DispatchControlReads as _,
+    DispatchEnqueue as _, DispatchExecution as _, DispatchMaintenance as _,
 };
+
+struct QuarantineBackedOps {
+    inner: Arc<dyn awaken_session_execution_contract::DurableRunOperations>,
+    dispatch: Arc<awaken_dispatch::AnyCoordinatorDispatch>,
+    directory: Arc<dyn awaken_worker_contract::WorkerDirectory>,
+}
+
+#[async_trait::async_trait]
+impl awaken_session_execution_contract::DurableRunOperations for QuarantineBackedOps {
+    async fn cancel(
+        &self,
+        thread: &str,
+        run_id: &str,
+    ) -> Result<(), awaken_session_execution_contract::ApplicationError> {
+        self.inner.cancel(thread, run_id).await
+    }
+    async fn pause(
+        &self,
+        thread: &str,
+        run_id: Option<&str>,
+    ) -> Result<String, awaken_session_execution_contract::ApplicationError> {
+        self.inner.pause(thread, run_id).await
+    }
+    async fn resume(
+        &self,
+        thread: &str,
+        text: String,
+    ) -> Result<String, awaken_session_execution_contract::ApplicationError> {
+        self.inner.resume(thread, text).await
+    }
+    async fn wake(
+        &self,
+        thread: &str,
+        run_id: &str,
+    ) -> Result<(), awaken_session_execution_contract::ApplicationError> {
+        self.inner.wake(thread, run_id).await
+    }
+    async fn deliver(
+        &self,
+        thread: &str,
+        allow: bool,
+    ) -> Result<String, awaken_session_execution_contract::ApplicationError> {
+        self.inner.deliver(thread, allow).await
+    }
+    async fn messages(
+        &self,
+        thread: &str,
+    ) -> Result<Vec<Message>, awaken_session_execution_contract::ApplicationError> {
+        self.inner.messages(thread).await
+    }
+    async fn superseded(
+        &self,
+        thread: &str,
+    ) -> Result<Vec<String>, awaken_session_execution_contract::ApplicationError> {
+        self.inner.superseded(thread).await
+    }
+    async fn dispatches(
+        &self,
+        thread: &str,
+    ) -> Result<
+        Vec<awaken_session_execution_contract::DurableDispatchStatus>,
+        awaken_session_execution_contract::ApplicationError,
+    > {
+        self.inner.dispatches(thread).await
+    }
+    async fn reconcile(
+        &self,
+        thread: &str,
+    ) -> Result<Vec<String>, awaken_session_execution_contract::ApplicationError> {
+        self.inner.reconcile(thread).await
+    }
+    async fn quarantine_retry_exhausted(
+        &self,
+        thread: &str,
+        max_attempts: u64,
+        now_ms: u64,
+    ) -> Result<usize, awaken_session_execution_contract::ApplicationError> {
+        self.inner
+            .quarantine_retry_exhausted(thread, max_attempts, now_ms)
+            .await
+    }
+    async fn dead_letters(
+        &self,
+        thread: &str,
+    ) -> Result<Vec<String>, awaken_session_execution_contract::ApplicationError> {
+        self.inner.dead_letters(thread).await
+    }
+    async fn requeue_dead_letter(
+        &self,
+        thread: &str,
+        run_id: &str,
+    ) -> Result<bool, awaken_session_execution_contract::ApplicationError> {
+        self.inner.requeue_dead_letter(thread, run_id).await
+    }
+    async fn purge_dead_letters(
+        &self,
+        thread: &str,
+    ) -> Result<usize, awaken_session_execution_contract::ApplicationError> {
+        self.inner.purge_dead_letters(thread).await
+    }
+}
+
+#[async_trait::async_trait]
+impl awaken_session_execution_contract::OperatorQuarantineOperations for QuarantineBackedOps {
+    async fn retire_quarantined_attempt(
+        &self,
+        thread: &str,
+        expected_claim: &awaken_worker_contract::RunClaim,
+        operator_evidence_ref: &str,
+        now_ms: u64,
+    ) -> Result<bool, awaken_session_execution_contract::ApplicationError> {
+        awaken_dispatch::retire_quarantined_physical_attempt(
+            self.dispatch.as_ref(),
+            self.directory.as_ref(),
+            &ThreadId(thread.to_owned()),
+            expected_claim,
+            operator_evidence_ref,
+            now_ms,
+        )
+        .await
+    }
+}
+
+#[tokio::test]
+async fn retire_quarantined_attempt_http_enforces_cas_validation_and_idempotency() {
+    use awaken_worker_contract::{WorkerDirectory as _, WorkerRegistration};
+
+    let clock = awaken_dispatch_testkit::ManualStoreClock::new(1_000);
+    let mem = Arc::new(MemoryDispatchStore::new(clock.clock()));
+    let any = Arc::new(awaken_dispatch::AnyCoordinatorDispatch::from_durable_dispatch(mem.clone()));
+    let host = (awaken_session_executor_testkit::volatile_dependencies(Arc::new(OkModel), "stub")
+        .await
+        .with_ephemeral_dispatch(any.clone()))
+    .build()
+    .expect("validated Host dependencies");
+
+    // 1. Input validation and default fail-closed runtime (SessionRuns).
+    let default_router = durable_router(host.clone(), clock.clock()).await;
+    let route = "/v1/durable/threads/t-quarantine/runs/run-q/retire-quarantined-attempt";
+    for bad_payload in [
+        json!({ "expected_epoch": 1, "evidence_ref": "op:1" }),
+        json!({ "expected_owner": "   ", "expected_epoch": 1, "evidence_ref": "op:1" }),
+        json!({ "expected_owner": "w:1:i", "evidence_ref": "op:1" }),
+        json!({ "expected_owner": "w:1:i", "expected_epoch": 0, "evidence_ref": "op:1" }),
+        json!({ "expected_owner": "w:1:i", "expected_epoch": 1 }),
+        json!({ "expected_owner": "w:1:i", "expected_epoch": 1, "evidence_ref": "  " }),
+    ] {
+        let (status, body) = call_json(&default_router, "POST", route, bad_payload).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "invalid body: {body}");
+    }
+    let (status, body) = call_json(
+        &default_router,
+        "POST",
+        route,
+        json!({ "expected_owner": "w:1:i", "expected_epoch": 1, "evidence_ref": "op:1" }),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "default runtime fails closed: {body}"
+    );
+
+    // 2. End-to-end HTTP retirement backed by canonical retire_quarantined_physical_attempt.
+    let directory = Arc::new(awaken_worker_registry::MemoryWorkerDirectory::new());
+    let mut manifest = awaken_dispatch_testkit::worker_http::current_dispatch_codec_manifest();
+    manifest.runtime_protocol.min = awaken_dispatch::CURRENT_RUNTIME_PROTOCOL_VERSION;
+    manifest.runtime_protocol.max = awaken_dispatch::CURRENT_RUNTIME_PROTOCOL_VERSION;
+    let registered = directory
+        .register(
+            WorkerRegistration {
+                worker_id: "worker-q".into(),
+                incarnation_id: "inc-q".into(),
+                manifest,
+                create_ledger: None,
+            },
+            1_000,
+            500,
+        )
+        .await
+        .unwrap();
+    let owner = registered.snapshot.identity.lease_owner();
+
+    let sessions = awaken_protocol_managed_testkit::session_application_from_parts(
+        host.session_execution_roles(),
+        awaken_protocol_managed_testkit::ephemeral_session_repository().await,
+        awaken_protocol_managed_testkit::environment_fixture(clock.clock()).execution,
+        clock.clock(),
+        {
+            let probe = std::sync::Arc::new(
+                awaken_session_application::ExecutionObservationProbe::default(),
+            );
+            awaken_session_application::SessionExecutionAdmission::new(
+                host.coordination()
+                    .coordinator_dispatch()
+                    .expect("original Host dispatch observation"),
+                probe,
+                host.dispatch().preparation_placement(),
+            )
+        },
+        Arc::new(awaken_ext_builtin_tools::WebToolConfigurationCompiler),
+    );
+    let (workspace, projected_agent) = host.capabilities().session_run_projection_callbacks();
+    let admission = Arc::new(awaken_session_application::SessionRunApplication::new(
+        host.session_runs().clone(),
+        sessions.run_admissions(),
+        sessions.coordination(),
+        workspace,
+        projected_agent,
+    ));
+    let ops = Arc::new(QuarantineBackedOps {
+        inner: host.session_runs().clone(),
+        dispatch: any,
+        directory: directory.clone(),
+    });
+    let router =
+        durable_ops_router_with_session_admission(ops, admission.clone(), admission, clock.clock());
+
+    mem.enqueue(RunDispatch::new(activation("run-q", "t-quarantine")))
+        .await
+        .unwrap();
+    let claimed = mem
+        .claim(&owner, 200, &Default::default())
+        .await
+        .unwrap()
+        .expect("claimed");
+    let claim = awaken_worker_contract::RunClaim::from(&claimed.lease);
+    assert_eq!(
+        mem.begin_attempt(&claim, None).await.unwrap(),
+        awaken_dispatch_contract::AttemptAdmission::Applied
+    );
+
+    // Live lease -> 409 Conflict.
+    let (status, body) = call_json(
+        &router,
+        "POST",
+        route,
+        json!({
+            "expected_owner": owner,
+            "expected_epoch": claim.epoch,
+            "evidence_ref": "operator:ticket-1"
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "live lease must fail: {body}");
+
+    // Lease expired at 1300, but worker TTL (1500) still live -> 409 Conflict.
+    assert!(mem.cancel(&claim.run_id).await.unwrap().is_some());
+    clock.set(1_300);
+    let (status, body) = call_json(
+        &router,
+        "POST",
+        route,
+        json!({
+            "expected_owner": owner,
+            "expected_epoch": claim.epoch,
+            "evidence_ref": "operator:ticket-1"
+        }),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "live worker must fail: {body}"
+    );
+
+    // Past worker TTL (2000), wrong epoch (literal 99) -> 409 Conflict.
+    clock.set(2_000);
+    let (status, body) = call_json(
+        &router,
+        "POST",
+        route,
+        json!({
+            "expected_owner": owner,
+            "expected_epoch": 99,
+            "evidence_ref": "operator:ticket-1"
+        }),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "wrong epoch must fail: {body}"
+    );
+
+    // Exact CAS match -> 200 OK with retired=true.
+    let (status, body) = call_json(
+        &router,
+        "POST",
+        route,
+        json!({
+            "expected_owner": owner,
+            "expected_epoch": claim.epoch,
+            "evidence_ref": "operator:ticket-1"
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "exact retirement succeeds: {body}");
+    assert_eq!(body["retired"], json!(true));
+    assert_eq!(body["run_id"], json!("run-q"));
+    assert_eq!(body["thread_id"], json!("t-quarantine"));
+    assert!(
+        mem.load_physical_attempt(&claim.run_id)
+            .await
+            .unwrap()
+            .is_none(),
+        "occupied slot retired"
+    );
+
+    // Exact replay -> 200 OK with retired=false.
+    let (status, body) = call_json(
+        &router,
+        "POST",
+        route,
+        json!({
+            "expected_owner": owner,
+            "expected_epoch": claim.epoch,
+            "evidence_ref": "operator:ticket-1"
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "idempotent replay succeeds: {body}");
+    assert_eq!(body["retired"], json!(false));
+
+    // Conflicting evidence replay -> 409 Conflict.
+    let (status, body) = call_json(
+        &router,
+        "POST",
+        route,
+        json!({
+            "expected_owner": owner,
+            "expected_epoch": claim.epoch,
+            "evidence_ref": "operator:ticket-different"
+        }),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "conflicting replay must fail: {body}"
+    );
+}

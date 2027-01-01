@@ -59,12 +59,43 @@ async fn minimax_endpoint_authenticates_and_reaches_the_model() {
     }
 }
 
+struct TestTempDir(std::path::PathBuf);
+
+impl TestTempDir {
+    fn new(prefix: &str) -> Self {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let pid = std::process::id();
+        let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let rand = std::hash::BuildHasher::hash_one(
+            &std::collections::hash_map::RandomState::new(),
+            (pid, seq, nanos),
+        );
+        let path = std::env::temp_dir().join(format!("{prefix}_{pid}_{nanos}_{seq}_{rand:08x}"));
+        std::fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for TestTempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 #[tokio::test]
 #[ignore = "requires MINIMAX_API_KEY and network"]
 async fn minimax_agent_edits_a_real_file() {
     let (llm, model) = build_executor().expect("build executor");
-    let dir = std::env::temp_dir().join(format!("awaken_minimax_{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let temp = TestTempDir::new("awaken_minimax");
+    let dir = temp.path();
     let file = dir.join("greeting.txt");
     std::fs::write(&file, "Hello, world.\n").unwrap();
     let path = file.to_str().unwrap().to_string();
@@ -74,7 +105,7 @@ async fn minimax_agent_edits_a_real_file() {
     let session = CodingSession::new_with_hand_context(
         build_runtime(llm),
         coding_config(&model).expect("model reference is an executable binding"),
-        HandToolContext::new(&dir),
+        HandToolContext::new(dir),
         awaken_time::system_clock(),
     );
 
@@ -110,8 +141,6 @@ async fn minimax_agent_edits_a_real_file() {
         after.contains("awaken"),
         "the model edited the file to mention awaken (got: {after:?})"
     );
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The permission gate, live: the model tries to mutate the file, the caller
@@ -121,8 +150,8 @@ async fn minimax_agent_edits_a_real_file() {
 #[ignore = "requires MINIMAX_API_KEY and network"]
 async fn minimax_agent_denied_edit_leaves_the_file_unchanged() {
     let (llm, model) = build_executor().expect("build executor");
-    let dir = std::env::temp_dir().join(format!("awaken_deny_{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let temp = TestTempDir::new("awaken_deny");
+    let dir = temp.path();
     let file = dir.join("greeting.txt");
     std::fs::write(&file, "Hello, world.\n").unwrap();
     let path = file.to_str().unwrap().to_string();
@@ -132,7 +161,7 @@ async fn minimax_agent_denied_edit_leaves_the_file_unchanged() {
     let session = CodingSession::new_with_hand_context(
         build_runtime(llm),
         coding_config(&model).expect("model reference is an executable binding"),
-        HandToolContext::new(&dir),
+        HandToolContext::new(dir),
         awaken_time::system_clock(),
     );
 
@@ -170,6 +199,4 @@ async fn minimax_agent_denied_edit_leaves_the_file_unchanged() {
         after, "Hello, world.\n",
         "a denied mutation leaves the file unchanged"
     );
-
-    let _ = std::fs::remove_dir_all(&dir);
 }

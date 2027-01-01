@@ -2,7 +2,12 @@
 // @formal reason: The localized SchemaForm is a visual adapter over the shared renderer; browser
 // @formal reason: validation and human-authored values remain a console workflow boundary.
 import { text as uiText, textForLocale, useTranslationUpdates } from "../../i18n";
-import { SchemaForm as SharedSchemaForm, stringControlForSchema, type JsonSchema, type SchemaFormProps as SharedSchemaFormProps } from "@awaken/ui";
+import {
+  type JsonSchema,
+  SchemaForm as SharedSchemaForm,
+  type SchemaFormProps as SharedSchemaFormProps,
+  stringControlForSchema,
+} from "@awaken/ui/core";
 import { useMemo } from "react";
 import { useApp, type Locale } from "../../lib/app-state";
 

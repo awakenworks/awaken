@@ -19,6 +19,8 @@
 #![forbid(unsafe_code)]
 
 #[cfg(feature = "schema")]
+pub mod app_openapi;
+#[cfg(feature = "schema")]
 pub mod openapi;
 #[cfg(feature = "postgres")]
 pub mod postgres;
@@ -43,13 +45,13 @@ pub use router::{
     CloudLoginState, CloudLoginStatusView, ConfigCapabilitiesSource, ConfigCapabilitiesView,
     CooldownRequest, CredentialGrantRenewal, CredentialProbe, CredentialRenewalObservation,
     CredentialSourceView, CredentialValidation, EnterCredentialRequest, IdentityCapabilityView,
-    ModelSupplyAuthorization, ModelSupplyCapabilityView, PoolEligibleView, ProbeStatus,
-    ProductSurfaceCapabilityView, ProviderConnectionStatus, ProviderConnectionSummary,
-    ProviderConnectionView, PutModelAttributesRequest, RenewCredentialRequest,
-    ResolveProfileRequest, ResolveRequest, ResolvedCandidatesView, ResolvedInferenceView,
-    RotateCredentialRequest, SaveProviderConnectionRequest, ValidateCredentialRequest,
-    admin_router, admin_router_with_capabilities, admin_router_with_runtime_capabilities,
-    reconcile_brokered_catalog,
+    ModelSupplyAuthorization, ModelSupplyCapabilityView, PermissionCapabilityResolver,
+    PoolEligibleView, ProbeStatus, ProductSurfaceCapabilityView, ProviderConnectionStatus,
+    ProviderConnectionSummary, ProviderConnectionView, PutModelAttributesRequest,
+    RenewCredentialRequest, ResolveProfileRequest, ResolveRequest, ResolvedCandidatesView,
+    ResolvedInferenceView, RotateCredentialRequest, SaveProviderConnectionRequest,
+    ValidateCredentialRequest, admin_router, admin_router_with_capabilities,
+    admin_router_with_runtime_capabilities, reconcile_brokered_catalog,
 };
 
 /// The API surface version this crate serves.

@@ -11,12 +11,12 @@ use awaken_dispatch_contract::{
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum OperatorAppend {
+pub enum OperatorAppend {
     Append,
     Completed,
 }
 
-pub(crate) fn operator_append(
+pub fn operator_append(
     input: &PendingInput,
     source: &SessionRunAdmissionObservation,
 ) -> Result<OperatorAppend, DispatchError> {
@@ -79,7 +79,7 @@ fn completed_operator(
     Ok(OperatorAppend::Completed)
 }
 
-pub(crate) fn observe_operator_input(
+pub fn observe_operator_input(
     run_id: &awaken_agent_contract::RunId,
     message_id: &str,
     source: SessionRunAdmissionObservation,

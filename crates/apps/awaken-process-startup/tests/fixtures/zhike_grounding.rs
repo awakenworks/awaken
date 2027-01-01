@@ -1,5 +1,7 @@
 //! Independent factuality review, using the production Judge wire and a real
 //! tool-free Awaken Agent. It never replaces deterministic effect assertions.
+#![allow(unreachable_pub)]
+
 use super::*;
 use awaken_ext_goal::grader::DEFAULT_JUDGE_INSTRUCTIONS;
 use awaken_ext_goal::outcome::{Grade, parse_grade};

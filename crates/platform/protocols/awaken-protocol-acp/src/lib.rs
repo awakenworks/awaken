@@ -31,29 +31,159 @@ use awaken_provisioning_contract as pc;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-/// Codex ACP reports MCP calls as a generic executor envelope. Unwrap only when
-/// the duplicated server/tool identity exactly matches the protocol title;
-/// otherwise retain the whole value so malformed or substituted input cannot
-/// borrow another tool's permission.
 #[cfg(feature = "real-acp")]
-fn exact_mcp_tool_arguments(name: &str, input: &serde_json::Value) -> serde_json::Value {
+const MCP_DISPLAY_TITLE_PREFIX: &str = "MCP Tool ";
+
+#[cfg(feature = "real-acp")]
+struct McpEnvelope<'a> {
+    server: &'a str,
+    tool: &'a str,
+    arguments: Option<&'a serde_json::Value>,
+}
+
+/// Parse a strict structured MCP `rawInput` envelope without accepting unknown
+/// top-level keys or mixed casings. Accepts only:
+/// - PascalCase (`agy`): subset of `{"ServerName", "ToolName", "Arguments"}`
+/// - Lowercase (`codex` / generic): subset of `{"server", "tool", "arguments"}`
+///
+/// Both forms require non-empty, control-free `server` and `tool` strings.
+#[cfg(feature = "real-acp")]
+fn parse_raw_mcp_envelope(input: &serde_json::Value) -> Option<McpEnvelope<'_>> {
+    let obj = input.as_object()?;
+    let (server_key, tool_key, args_key) = if obj
+        .keys()
+        .all(|key| matches!(key.as_str(), "ServerName" | "ToolName" | "Arguments"))
+    {
+        ("ServerName", "ToolName", "Arguments")
+    } else if obj
+        .keys()
+        .all(|key| matches!(key.as_str(), "server" | "tool" | "arguments"))
+    {
+        ("server", "tool", "arguments")
+    } else {
+        return None;
+    };
+    let server = obj.get(server_key)?.as_str()?;
+    let tool = obj.get(tool_key)?.as_str()?;
+    if server.trim().is_empty()
+        || tool.trim().is_empty()
+        || server.chars().any(char::is_control)
+        || tool.chars().any(char::is_control)
+    {
+        return None;
+    }
+    Some(McpEnvelope {
+        server,
+        tool,
+        arguments: obj.get(args_key),
+    })
+}
+
+/// Fail-closed wrapper over [`parse_raw_mcp_envelope`] that also rejects
+/// ambiguous self-nested envelopes (an envelope whose `Arguments`/`arguments`
+/// is itself a structured envelope for the exact same `(server, tool)`),
+/// guaranteeing strict single-step idempotence of [`normalize_mcp_tool_call`]
+/// and [`exact_mcp_tool_arguments`].
+#[cfg(feature = "real-acp")]
+fn parse_mcp_envelope(input: &serde_json::Value) -> Option<McpEnvelope<'_>> {
+    let envelope = parse_raw_mcp_envelope(input)?;
+    if envelope
+        .arguments
+        .and_then(parse_raw_mcp_envelope)
+        .is_some_and(|inner| inner.server == envelope.server && inner.tool == envelope.tool)
+    {
+        return None;
+    }
+    Some(envelope)
+}
+
+#[cfg(feature = "real-acp")]
+fn unwrap_mcp_envelope_arguments(envelope: &McpEnvelope<'_>) -> serde_json::Value {
+    envelope
+        .arguments
+        .filter(|value| !value.is_null())
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!({}))
+}
+
+#[cfg(feature = "real-acp")]
+fn title_matches_mcp_tool(title: &str, tool: &str) -> bool {
+    title == tool || title.strip_prefix(MCP_DISPLAY_TITLE_PREFIX) == Some(tool)
+}
+
+/// Does `title` already claim an explicit MCP namespace (canonical `mcp__...`
+/// or dotted `mcp....`), even if malformed? Explicit MCP titles always own
+/// their identity and never borrow identity from aliases or `rawInput`.
+#[cfg(feature = "real-acp")]
+pub(crate) fn claims_explicit_mcp_namespace(title: &str) -> bool {
+    awaken_agent_contract::McpToolId::claims_namespace(title)
+        || title.starts_with(awaken_agent_contract::MCP_DOTTED_TOOL_PREFIX)
+}
+
+/// ACP adapters (Codex, agy, etc.) may report MCP calls wrapped in a structured
+/// executor envelope. Unwrap only when `name` decomposes via the owning
+/// [`awaken_agent_contract::McpToolId`] (canonical underscore or dotted) and
+/// the strict envelope's server and tool exactly match that identity; otherwise
+/// retain the whole value so malformed or substituted input cannot borrow
+/// another tool's permission.
+#[cfg(feature = "real-acp")]
+pub(crate) fn exact_mcp_tool_arguments(name: &str, input: &serde_json::Value) -> serde_json::Value {
     // The title is decomposed by the one owning type, so "which server and tool
     // does this envelope claim" has the same answer here as it does at the
     // permission decision.
-    let Some(identity) = awaken_agent_contract::McpToolId::from_dotted(name) else {
+    let Some(identity) = awaken_agent_contract::McpToolId::parse(name)
+        .or_else(|| awaken_agent_contract::McpToolId::from_dotted(name))
+    else {
         return input.clone();
     };
-    let (server, tool) = (identity.server_name(), identity.tool_name());
-    let exact = input.get("server").and_then(serde_json::Value::as_str) == Some(server.as_str())
-        && input.get("tool").and_then(serde_json::Value::as_str) == Some(tool.as_str());
-    if exact {
-        input
-            .get("arguments")
-            .cloned()
-            .unwrap_or_else(|| input.clone())
+    let Some(envelope) = parse_mcp_envelope(input) else {
+        return input.clone();
+    };
+    if envelope.server == identity.server_name() && envelope.tool == identity.tool_name() {
+        unwrap_mcp_envelope_arguments(&envelope)
     } else {
         input.clone()
     }
+}
+
+/// Normalize an ACP tool call's `(title, raw_input)` into `(name, arguments)`.
+///
+/// Explicit MCP titles (`mcp__...` / `mcp....`) remain authoritative and only
+/// unwrap an exact matching envelope. Non-MCP titles are promoted to canonical
+/// `McpToolId` (`mcp__<server>__<tool>`) with unwrapped arguments only when
+/// `raw_input` is a strict structured MCP envelope, `title` is an exact
+/// unambiguous match (`tool` or `"MCP Tool {tool}"`), and `McpToolId::new`
+/// succeeds. Any mismatch, extra key, invalid component, or conflict fails
+/// closed and retains raw `(title, raw_input)` unchanged.
+#[cfg(feature = "real-acp")]
+pub(crate) fn normalize_mcp_tool_call(
+    title: &str,
+    raw_input: &serde_json::Value,
+) -> (String, serde_json::Value) {
+    if claims_explicit_mcp_namespace(title) {
+        return (title.to_owned(), exact_mcp_tool_arguments(title, raw_input));
+    }
+    let Some(envelope) = parse_mcp_envelope(raw_input) else {
+        return (title.to_owned(), raw_input.clone());
+    };
+    if !title_matches_mcp_tool(title, envelope.tool) {
+        return (title.to_owned(), raw_input.clone());
+    }
+    let Ok(identity) = awaken_agent_contract::McpToolId::new(envelope.server, envelope.tool) else {
+        return (title.to_owned(), raw_input.clone());
+    };
+    // Require exact round-trip through `McpToolId::parse` so a server name
+    // ending with `_` (e.g. `"flow_"` -> `"mcp__flow___tool"`, which `parse`
+    // would split as server `"flow"` + tool `"_tool"`) can never smuggle into
+    // another server's policy namespace.
+    if awaken_agent_contract::McpToolId::parse(identity.as_str()).is_none_or(|parsed| {
+        parsed != identity
+            || parsed.server_name() != envelope.server
+            || parsed.tool_name() != envelope.tool
+    }) {
+        return (title.to_owned(), raw_input.clone());
+    }
+    (identity.into(), unwrap_mcp_envelope_arguments(&envelope))
 }
 
 /// Official ACP codec projection (`real-acp` feature): the same ACL over the real
@@ -107,7 +237,7 @@ pub mod error;
 
 pub use error::{
     AcpFailure, AcpFailureClass, CredentialKind, RawAcpError, Stage, classify_error,
-    deadline_exceeded, refusal, streamed_hard_limit,
+    deadline_exceeded, refusal, streamed_hard_limit, streamed_provider_error,
 };
 
 /// Why a turn ended — projected from the agent's terminal frame or the supervisor.
@@ -147,7 +277,7 @@ pub struct SupervisePolicy {
 impl Default for SupervisePolicy {
     fn default() -> Self {
         Self {
-            turn_deadline: None,
+            turn_deadline: Some(std::time::Duration::from_secs(1_800)),
             reap_grace: std::time::Duration::from_secs(5),
         }
     }
@@ -525,6 +655,12 @@ pub enum AcpError {
     /// than committing the banner as an ordinary assistant message.
     #[error("provider hard-limit banner: {}", .0.message)]
     HardLimit(AcpFailure),
+    /// An upstream provider error banner arrived as standalone assistant TEXT
+    /// (e.g. `⚠ NOT_FOUND (code 404): Requested entity was not found.`) instead
+    /// of a structured JSON-RPC error. The turn is failed closed carrying the
+    /// classified [`AcpFailure`] rather than landing as a normal assistant reply.
+    #[error("provider streamed error banner: {}", .0.message)]
+    StreamedFailure(AcpFailure),
 }
 
 /// The bridge: drive one turn of an opaque agent over a duplex channel.
@@ -956,6 +1092,7 @@ fn wire_outcome_confirms_quiescence(outcome: &Result<TerminationReason, AcpError
         | Err(AcpError::Frame(_))
         | Err(AcpError::UnsupportedSessionMode(_))
         | Err(AcpError::HardLimit(_))
+        | Err(AcpError::StreamedFailure(_))
         | Err(AcpError::Truncated)
         | Err(AcpError::Io(_)) => true,
         // Local persistence/append failed while the external CLI may still be
@@ -1980,5 +2117,373 @@ mod exhaustive {
                 "quiescence classification mismatch for {label}"
             );
         }
+    }
+}
+
+#[cfg(all(test, feature = "real-acp"))]
+mod mcp_envelope_property_tests {
+    use super::*;
+    use awaken_agent_contract::McpToolId;
+
+    struct XorShift64(u64);
+
+    impl XorShift64 {
+        fn next_u64(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+
+        fn choose<'a, T>(&mut self, items: &'a [T]) -> &'a T {
+            let idx = (self.next_u64() as usize) % items.len();
+            &items[idx]
+        }
+    }
+
+    fn adversarial_atoms() -> Vec<String> {
+        let long_ascii = "a".repeat(1024);
+        let long_unicode = "λ".repeat(512);
+        vec![
+            "".into(),
+            " ".into(),
+            "   ".into(),
+            "\t".into(),
+            "\n".into(),
+            "\r\n".into(),
+            "\u{00A0}".into(),
+            "\u{2003}".into(),
+            "\u{3000}".into(),
+            "\u{200B}".into(),
+            "\u{FEFF}".into(),
+            "\u{200D}".into(),
+            "flow".into(),
+            "flow_".into(),
+            "awaken_session".into(),
+            "github-mcp".into(),
+            "api.example.com".into(),
+            "resource_invoke_5cbfc74b5678a803".into(),
+            "write".into(),
+            "ping".into(),
+            "bash".into(),
+            "execute".into(),
+            "flow__evil".into(),
+            "a__b__c".into(),
+            "flow\0evil".into(),
+            "flow\nevil".into(),
+            "flow\x1bevil".into(),
+            "flow\u{0085}evil".into(),
+            "flow\u{200B}".into(),
+            " flow ".into(),
+            "mcp__".into(),
+            "mcp__flow__write".into(),
+            "mcp__other__resource_invoke_5cbfc74b5678a803".into(),
+            "mcp__malformed".into(),
+            "mcp.flow.write".into(),
+            "mcp.other.resource_invoke_5cbfc74b5678a803".into(),
+            "mcp.malformed".into(),
+            "MCP Tool ".into(),
+            "MCP Tool write".into(),
+            "MCP Tool  write".into(),
+            "mcp tool write".into(),
+            "MCP Tool resource_invoke_5cbfc74b5678a803".into(),
+            long_ascii,
+            long_unicode,
+        ]
+    }
+
+    fn gen_args_value(rng: &mut XorShift64, atoms: &[String], depth: u8) -> serde_json::Value {
+        if depth >= 2 {
+            return match rng.next_u64() % 5 {
+                0 => serde_json::Value::Null,
+                1 => serde_json::json!(true),
+                2 => serde_json::json!(9_007_199_254_740_993_u64),
+                3 => serde_json::Value::String(rng.choose(atoms).clone()),
+                _ => serde_json::json!({}),
+            };
+        }
+        match rng.next_u64() % 9 {
+            0 => serde_json::Value::Null,
+            1 => serde_json::json!(false),
+            2 => serde_json::json!(-42),
+            3 => serde_json::Value::String(rng.choose(atoms).clone()),
+            4 => serde_json::json!([
+                gen_args_value(rng, atoms, depth + 1),
+                rng.choose(atoms).clone(),
+            ]),
+            5 => serde_json::json!({}),
+            6 => serde_json::json!({
+                "key": gen_args_value(rng, atoms, depth + 1),
+                "nested": {"flag": true},
+            }),
+            // Nested PascalCase envelope inside Arguments (including possible self-nesting).
+            7 => serde_json::json!({
+                "ServerName": rng.choose(atoms).clone(),
+                "ToolName": rng.choose(atoms).clone(),
+                "Arguments": gen_args_value(rng, atoms, depth + 1),
+            }),
+            // Nested lowercase envelope inside Arguments.
+            _ => serde_json::json!({
+                "server": rng.choose(atoms).clone(),
+                "tool": rng.choose(atoms).clone(),
+                "arguments": gen_args_value(rng, atoms, depth + 1),
+            }),
+        }
+    }
+
+    fn gen_raw_input(
+        rng: &mut XorShift64,
+        atoms: &[String],
+        server: &str,
+        tool: &str,
+    ) -> serde_json::Value {
+        match rng.next_u64() % 13 {
+            0 => serde_json::json!({
+                "ServerName": server,
+                "ToolName": tool,
+                "Arguments": gen_args_value(rng, atoms, 0),
+            }),
+            1 => serde_json::json!({
+                "ServerName": server,
+                "ToolName": tool,
+            }),
+            2 => serde_json::json!({
+                "server": server,
+                "tool": tool,
+                "arguments": gen_args_value(rng, atoms, 0),
+            }),
+            3 => serde_json::json!({
+                "server": server,
+                "tool": tool,
+            }),
+            // Self-nested envelope with exact same (server, tool).
+            4 => serde_json::json!({
+                "ServerName": server,
+                "ToolName": tool,
+                "Arguments": {
+                    "ServerName": server,
+                    "ToolName": tool,
+                    "Arguments": {"inner": 1},
+                },
+            }),
+            // Extra top-level smuggling key (PascalCase).
+            5 => serde_json::json!({
+                "ServerName": server,
+                "ToolName": tool,
+                "Arguments": gen_args_value(rng, atoms, 1),
+                "extra": rng.choose(atoms).clone(),
+            }),
+            // Extra top-level smuggling key (lowercase).
+            6 => serde_json::json!({
+                "server": server,
+                "tool": tool,
+                "arguments": gen_args_value(rng, atoms, 1),
+                "injected": true,
+            }),
+            // Mixed casing.
+            7 => serde_json::json!({
+                "ServerName": server,
+                "tool": tool,
+                "Arguments": {},
+            }),
+            // Non-string server or tool.
+            8 => serde_json::json!({
+                "ServerName": 123,
+                "ToolName": tool,
+                "Arguments": {},
+            }),
+            9 => serde_json::json!({
+                "server": server,
+                "tool": ["not-a-string"],
+                "arguments": {},
+            }),
+            // Arbitrary non-envelope JSON values.
+            10 => serde_json::Value::Null,
+            11 => serde_json::json!([server, tool]),
+            _ => serde_json::json!({"command": rng.choose(atoms).clone()}),
+        }
+    }
+
+    fn gen_title(rng: &mut XorShift64, atoms: &[String], tool: &str) -> String {
+        match rng.next_u64() % 7 {
+            0 => tool.to_owned(),
+            1 => format!("MCP Tool {tool}"),
+            2 => format!("MCP Tool  {tool}"),
+            3 => format!("mcp tool {tool}"),
+            4 => format!("MCP Tool {tool} (extra)"),
+            5 => format!("mcp__{}__{tool}", rng.choose(atoms)),
+            _ => rng.choose(atoms).clone(),
+        }
+    }
+
+    fn assert_normalization_invariants(in_title: &str, in_raw_input: &serde_json::Value) {
+        // 1. Zero panics in both normalize_mcp_tool_call and exact_mcp_tool_arguments.
+        let (out_name, out_args) = normalize_mcp_tool_call(in_title, in_raw_input);
+        let _ = exact_mcp_tool_arguments(in_title, in_raw_input);
+        let _ = exact_mcp_tool_arguments(&out_name, &out_args);
+
+        // 2. Strict Idempotence: normalizing the output a second time is a fixed point.
+        assert_eq!(
+            normalize_mcp_tool_call(&out_name, &out_args),
+            (out_name.clone(), out_args.clone()),
+            "idempotence failed for title={in_title:?}, raw_input={in_raw_input}"
+        );
+        assert_eq!(
+            exact_mcp_tool_arguments(&out_name, &out_args),
+            out_args,
+            "exact_mcp_tool_arguments idempotence failed for out_name={out_name:?}, out_args={out_args}"
+        );
+
+        // 3. Explicit MCP titles never change identity.
+        if claims_explicit_mcp_namespace(in_title) {
+            assert_eq!(
+                out_name, in_title,
+                "explicit MCP namespace title must stay unchanged for title={in_title:?}"
+            );
+            return;
+        }
+
+        // 4. Soundness (Never Widens Authority): a non-MCP title can only become a
+        //    canonical McpToolId when raw_input is a strict single-style envelope
+        //    with exact matching (server, tool), zero extra keys, and exact title match.
+        if let Some(id) = McpToolId::parse(&out_name) {
+            let obj = in_raw_input
+                .as_object()
+                .expect("promoted MCP call must come from a JSON object envelope");
+            let is_pascal = obj
+                .keys()
+                .all(|k| matches!(k.as_str(), "ServerName" | "ToolName" | "Arguments"));
+            let is_lower = obj
+                .keys()
+                .all(|k| matches!(k.as_str(), "server" | "tool" | "arguments"));
+            assert!(
+                is_pascal ^ is_lower,
+                "promoted envelope must use strictly one key set without extra keys: {in_raw_input}"
+            );
+            let (server, tool) = if is_pascal {
+                (
+                    obj.get("ServerName").and_then(serde_json::Value::as_str),
+                    obj.get("ToolName").and_then(serde_json::Value::as_str),
+                )
+            } else {
+                (
+                    obj.get("server").and_then(serde_json::Value::as_str),
+                    obj.get("tool").and_then(serde_json::Value::as_str),
+                )
+            };
+            let (server, tool) = (
+                server.expect("required server string"),
+                tool.expect("required tool string"),
+            );
+            assert!(
+                !server.trim().is_empty()
+                    && !tool.trim().is_empty()
+                    && !server.chars().any(char::is_control)
+                    && !tool.chars().any(char::is_control),
+                "promoted envelope must have non-empty, control-free components"
+            );
+            assert_eq!(id.server_name(), server, "server mismatch");
+            assert_eq!(id.tool_name(), tool, "tool mismatch");
+            assert_eq!(
+                out_name,
+                McpToolId::new(server, tool).unwrap().as_str(),
+                "canonical encoding mismatch"
+            );
+            assert!(
+                title_matches_mcp_tool(in_title, &id.tool_name()),
+                "promoted title {in_title:?} must exactly match tool {:?}",
+                id.tool_name()
+            );
+        } else {
+            // Fail-closed preservation: unpromoted non-MCP calls retain exact raw title & rawInput.
+            assert_eq!(out_name, in_title, "unpromoted title must stay raw");
+            assert_eq!(out_args, *in_raw_input, "unpromoted rawInput must stay raw");
+        }
+    }
+
+    #[test]
+    fn metamorphic_and_adversarial_mcp_normalization_invariants_hold_over_2000_cases() {
+        let atoms = adversarial_atoms();
+        let mut rng = XorShift64(0x5EED_CAFE_2026_1222);
+
+        // Explicit self-nested envelope boundary checks (both PascalCase and lowercase).
+        for (title, raw_input) in [
+            (
+                "MCP Tool foo",
+                serde_json::json!({
+                    "ServerName": "flow",
+                    "ToolName": "foo",
+                    "Arguments": {
+                        "ServerName": "flow",
+                        "ToolName": "foo",
+                        "Arguments": {"x": 1}
+                    }
+                }),
+            ),
+            (
+                "mcp__flow__foo",
+                serde_json::json!({
+                    "server": "flow",
+                    "tool": "foo",
+                    "arguments": {
+                        "server": "flow",
+                        "tool": "foo",
+                        "arguments": {"x": 1}
+                    }
+                }),
+            ),
+            (
+                "MCP Tool foo",
+                serde_json::json!({
+                    "ServerName": "flow",
+                    "ToolName": "foo",
+                    "Arguments": {
+                        "ServerName": "other",
+                        "ToolName": "bar",
+                        "Arguments": {"x": 1}
+                    }
+                }),
+            ),
+        ] {
+            assert_normalization_invariants(title, &raw_input);
+        }
+
+        // Deterministic corpus of 2,000 adversarial and valid (title, raw_input) pairs.
+        let valid_servers = ["flow", "awaken_session", "github-mcp", "api.example.com"];
+        let valid_tools = [
+            "resource_invoke_5cbfc74b5678a803",
+            "write",
+            "ping",
+            "search",
+        ];
+        let mut promoted_count = 0usize;
+        let mut rejected_count = 0usize;
+        for index in 0..2_000 {
+            let (server, tool) = if index % 4 == 0 {
+                (
+                    (*rng.choose(&valid_servers)).to_owned(),
+                    (*rng.choose(&valid_tools)).to_owned(),
+                )
+            } else {
+                (rng.choose(&atoms).clone(), rng.choose(&atoms).clone())
+            };
+            let title = gen_title(&mut rng, &atoms, &tool);
+            let raw_input = gen_raw_input(&mut rng, &atoms, &server, &tool);
+            assert_normalization_invariants(&title, &raw_input);
+            let (out_name, _) = normalize_mcp_tool_call(&title, &raw_input);
+            if !claims_explicit_mcp_namespace(&title) {
+                if McpToolId::parse(&out_name).is_some() {
+                    promoted_count += 1;
+                } else {
+                    rejected_count += 1;
+                }
+            }
+        }
+        assert!(
+            promoted_count >= 50 && rejected_count >= 1_000,
+            "generator must exercise both promoted ({promoted_count}) and rejected ({rejected_count}) paths"
+        );
     }
 }

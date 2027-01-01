@@ -274,6 +274,20 @@ def main(argv: list[str] | None = None) -> int:
                 if (data := formal_sources.file_bytes(REPO_ROOT, rel, args.staged)) is not None}
     violations.extend(check_text_content(contents))
     violations.extend(check_executable_content(contents))
+
+    # Compile-time / pre-commit invariants for monorepo git-dep pins & PID-only temp dirs.
+    import check_git_dep_pins
+    import check_tempdir_hygiene
+
+    if not args.staged or any(
+        rel in ("Cargo.toml", "pnpm-lock.yaml", "pnpm-workspace.yaml")
+        or rel.endswith("package.json")
+        for rel in files
+    ):
+        violations.extend(check_git_dep_pins.check_repo(REPO_ROOT))
+    if not args.staged or any(rel.endswith(".rs") for rel in files):
+        violations.extend(check_tempdir_hygiene.scan(REPO_ROOT))
+
     if violations:
         print("Repository hygiene failed:", file=sys.stderr)
         for violation in violations:

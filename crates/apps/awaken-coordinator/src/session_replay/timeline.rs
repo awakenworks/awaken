@@ -804,6 +804,7 @@ mod tests {
             awaken_agent_contract::agent::run::Failure::Inference {
                 code: "provider_error".into(),
                 message: "private upstream text".into(),
+                retry_after_secs: None,
             },
         ));
         let row = (

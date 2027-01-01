@@ -99,7 +99,7 @@ for (const [locale, _help, title, instructions] of [
     }
     expect(inputBox!.y + Math.min(inputBox!.height, 44)).toBeLessThan(900);
     // Opening and closing a context drawer keeps the same input node and value.
-    await page.locator(".agent-context-panel .context-panel__row").first().click();
+    await page.locator(".agent-context-panel .ui-context-panel__row").first().click();
     await expect(page.locator(".context-drawer").filter({ visible: true })).toHaveCount(1);
     await page.keyboard.press("Escape");
     await expect(page.locator(".context-drawer").filter({ visible: true })).toHaveCount(0);

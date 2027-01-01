@@ -23,12 +23,119 @@ use awaken_session_execution_contract::{
 };
 use awaken_session_types::SessionId;
 use futures_util::StreamExt as _;
+use std::collections::BTreeMap;
 
 /// The most assignments one recovery sweep claims, so one sweep cannot
 /// monopolize the Worker.
 pub const MAX_ASSIGNMENTS_PER_RECOVERY_SWEEP: usize = 64;
 /// The most Sessions one recovery sweep drives at a time.
 pub const MAX_CONCURRENT_TERMINAL_RECOVERIES: usize = 4;
+/// Maximum process-local poison-session backoff entries retained in memory.
+pub const MAX_POISON_BACKOFF_ENTRIES: usize = 4_096;
+/// Consecutive identical/repeated failures before a cold terminal-cleanup
+/// Session enters exponential quarantine backoff (`60s ..= 3600s`).
+pub const POISON_QUARANTINE_THRESHOLD: u32 = 4;
+const POISON_BASE_BACKOFF_MS: u64 = 60_000;
+const POISON_MAX_BACKOFF_MS: u64 = 3_600_000;
+const PRUNED_LEDGER_MISSING_MARKER: &str = "old Worker Create ledger ConfigMap was not found";
+
+/// Process-local (non-persisted) backoff state for one repeatedly failing
+/// terminal-cleanup Session.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PoisonBackoffEntry {
+    pub consecutive_failures: u32,
+    pub retry_after_ms: u64,
+    pub quarantined: bool,
+}
+
+/// Process-local (non-persisted) sweep cursor and bounded poison-session
+/// quarantine table shared across periodic cold terminal-cleanup sweeps.
+///
+/// The Session aggregate remains the sole authoritative queue; this table only
+/// suppresses redundant remote I/O storms (such as pruned-ledger 503 loops)
+/// while always re-probing after backoff expiry so fixes self-heal cleanly.
+#[derive(Clone, Debug, Default)]
+pub struct TerminalCleanupSweepState {
+    pub cursor: Option<SessionId>,
+    poison_backoff: BTreeMap<SessionId, PoisonBackoffEntry>,
+}
+
+impl TerminalCleanupSweepState {
+    #[must_use]
+    pub fn is_suppressed(&self, session_id: &SessionId, now_ms: u64) -> bool {
+        self.poison_backoff
+            .get(session_id)
+            .is_some_and(|entry| now_ms < entry.retry_after_ms)
+    }
+
+    #[must_use]
+    pub fn entry(&self, session_id: &SessionId) -> Option<PoisonBackoffEntry> {
+        self.poison_backoff.get(session_id).copied()
+    }
+
+    #[must_use]
+    pub fn quarantined_count(&self) -> usize {
+        self.poison_backoff
+            .values()
+            .filter(|entry| entry.quarantined)
+            .count()
+    }
+
+    #[must_use]
+    pub fn tracked_count(&self) -> usize {
+        self.poison_backoff.len()
+    }
+
+    pub fn record_success(&mut self, session_id: &SessionId) {
+        self.poison_backoff.remove(session_id);
+    }
+
+    /// Record a cleanup failure and return the updated backoff entry.
+    pub fn record_failure(
+        &mut self,
+        session_id: &SessionId,
+        now_ms: u64,
+        error_detail: &str,
+    ) -> PoisonBackoffEntry {
+        let prev = self
+            .poison_backoff
+            .get(session_id)
+            .map_or(0, |entry| entry.consecutive_failures);
+        let consecutive_failures = prev.saturating_add(1);
+        let is_pruned_ledger = error_detail.contains(PRUNED_LEDGER_MISSING_MARKER);
+        let (backoff_ms, quarantined) = if is_pruned_ledger {
+            (POISON_MAX_BACKOFF_MS, true)
+        } else if consecutive_failures >= POISON_QUARANTINE_THRESHOLD {
+            let shift = (consecutive_failures - POISON_QUARANTINE_THRESHOLD).min(10);
+            let delay = POISON_BASE_BACKOFF_MS
+                .saturating_mul(1u64 << shift)
+                .min(POISON_MAX_BACKOFF_MS);
+            (delay, true)
+        } else {
+            (0, false)
+        };
+        let entry = PoisonBackoffEntry {
+            consecutive_failures,
+            retry_after_ms: now_ms.saturating_add(backoff_ms),
+            quarantined,
+        };
+        if !self.poison_backoff.contains_key(session_id)
+            && self.poison_backoff.len() >= MAX_POISON_BACKOFF_ENTRIES
+        {
+            // Evict the earliest-expiring entry to keep memory strictly bounded.
+            if let Some(evict_key) = self
+                .poison_backoff
+                .iter()
+                .min_by_key(|(_, value)| value.retry_after_ms)
+                .map(|(key, _)| key.clone())
+            {
+                self.poison_backoff.remove(&evict_key);
+            }
+        }
+        self.poison_backoff.insert(session_id.clone(), entry);
+        entry
+    }
+}
 
 /// The process-local projections a terminal recovery acts on, served by the
 /// executor that installs them. Each method performs one named local effect;
@@ -252,6 +359,7 @@ where
 /// | S5 | a claim fails | claiming stops; Claim error; claimed work finishes |
 /// | S6 | another actor settled an assignment | its projection is revoked |
 /// | S7 | one Session fails | every claimed Session still runs; the first failure is returned with its Session |
+/// | S8 | sweep hits bound behind failing head sessions | in-memory cursor advances past the last claimed Session so the next sweep reaches tail Sessions without starvation, then wraps to None on exhaustion |
 pub async fn recover_terminal_cleanup_assignments<P>(
     target: SessionRealizationTarget,
     participants: TerminalRecoveryParticipants<'_, P>,
@@ -259,14 +367,59 @@ pub async fn recover_terminal_cleanup_assignments<P>(
 where
     P: TerminalRecoveryProjections + ?Sized,
 {
+    let mut cursor = None;
+    recover_terminal_cleanup_assignments_from_cursor(target, participants, &mut cursor).await
+}
+
+/// Starvation-free round-robin variant of [`recover_terminal_cleanup_assignments`].
+/// Uses a process-local (non-persisted) cursor so a head-of-line prefix of
+/// failing historical assignments cannot starve Sessions beyond
+/// [`MAX_ASSIGNMENTS_PER_RECOVERY_SWEEP`].
+pub async fn recover_terminal_cleanup_assignments_from_cursor<P>(
+    target: SessionRealizationTarget,
+    participants: TerminalRecoveryParticipants<'_, P>,
+    cursor: &mut Option<SessionId>,
+) -> Result<usize, TerminalRecoverySweepError>
+where
+    P: TerminalRecoveryProjections + ?Sized,
+{
+    let mut state = TerminalCleanupSweepState {
+        cursor: cursor.take(),
+        poison_backoff: BTreeMap::new(),
+    };
+    let result =
+        recover_terminal_cleanup_assignments_with_state(target, participants, &mut state, 0).await;
+    *cursor = state.cursor;
+    result
+}
+
+/// Starvation-free and poison-quarantined recovery sweep.
+///
+/// Combines round-robin cursor progress with bounded per-Session exponential
+/// backoff / quarantine so permanently failing Sessions (e.g. pruned historical
+/// Create ledgers) cannot generate continuous 503 storms or waste sweep budget
+/// ahead of healthy tail Sessions.
+pub async fn recover_terminal_cleanup_assignments_with_state<P>(
+    target: SessionRealizationTarget,
+    participants: TerminalRecoveryParticipants<'_, P>,
+    state: &mut TerminalCleanupSweepState,
+    now_ms: u64,
+) -> Result<usize, TerminalRecoverySweepError>
+where
+    P: TerminalRecoveryProjections + ?Sized,
+{
     let mut recovered = 0;
+    let mut scanned = 0;
+    let max_scans = MAX_ASSIGNMENTS_PER_RECOVERY_SWEEP.saturating_mul(4);
     let mut first_error: Option<TerminalRecoverySweepError> = None;
     let mut claims_exhausted = false;
-    let mut after_session_id: Option<SessionId> = None;
+    let mut claim_errored = false;
+    let mut after_session_id: Option<SessionId> = state.cursor.clone();
     let mut in_flight = futures_util::stream::FuturesUnordered::new();
     loop {
         while in_flight.len() < MAX_CONCURRENT_TERMINAL_RECOVERIES
             && recovered < MAX_ASSIGNMENTS_PER_RECOVERY_SWEEP
+            && scanned < max_scans
             && !claims_exhausted
         {
             match participants
@@ -284,9 +437,14 @@ where
                             error: TerminalRecoveryError::ClaimCursorStalled,
                         });
                         claims_exhausted = true;
+                        claim_errored = true;
                         continue;
                     }
                     after_session_id = Some(assignment.session_id.clone());
+                    scanned += 1;
+                    if state.is_suppressed(&assignment.session_id, now_ms) {
+                        continue;
+                    }
                     recovered += 1;
                     in_flight.push(async move {
                         let result = reconcile_terminal_cleanup(
@@ -305,6 +463,7 @@ where
                         error: TerminalRecoveryError::Claim(error),
                     });
                     claims_exhausted = true;
+                    claim_errored = true;
                 }
             }
         }
@@ -312,7 +471,10 @@ where
             break;
         };
         let error = match result {
-            Ok(TerminalReconciliation::Fenced) => continue,
+            Ok(TerminalReconciliation::Fenced) => {
+                state.record_success(&session_id);
+                continue;
+            }
             Ok(TerminalReconciliation::SettledElsewhere) => {
                 // Another actor completed the operation between claim and
                 // poll; this projection has no ordinary Run authority.
@@ -321,23 +483,45 @@ where
                     .revoke_settled_projection(&session_id)
                     .await
                 {
-                    Ok(()) => continue,
+                    Ok(()) => {
+                        state.record_success(&session_id);
+                        continue;
+                    }
                     Err(error) => TerminalRecoveryError::Projection(error),
                 }
             }
             Err(error) => error,
         };
-        // The sweep keeps its first failure, but another pending Session must
-        // not hide this assignment's own cause from diagnostics.
-        tracing::warn!(
-            session_id = %session_id,
-            %error,
-            "cold Session terminal cleanup assignment remained pending"
-        );
+        let detail = error.to_string();
+        let entry = state.record_failure(&session_id, now_ms, &detail);
+        if entry.quarantined {
+            tracing::error!(
+                session_id = %session_id,
+                consecutive_failures = entry.consecutive_failures,
+                retry_after_ms = entry.retry_after_ms,
+                quarantined_sessions = state.quarantined_count(),
+                %error,
+                "cold Session terminal cleanup quarantined after repeated or permanent failure"
+            );
+        } else {
+            // The sweep keeps its first failure, but another pending Session must
+            // not hide this assignment's own cause from diagnostics.
+            tracing::warn!(
+                session_id = %session_id,
+                consecutive_failures = entry.consecutive_failures,
+                %error,
+                "cold Session terminal cleanup assignment remained pending"
+            );
+        }
         first_error.get_or_insert(TerminalRecoverySweepError {
             session_id: Some(session_id),
             error,
         });
+    }
+    if first_error.is_none() || (claims_exhausted && !claim_errored) {
+        state.cursor = None;
+    } else if after_session_id.is_some() {
+        state.cursor = after_session_id;
     }
     match first_error {
         Some(error) => Err(error),

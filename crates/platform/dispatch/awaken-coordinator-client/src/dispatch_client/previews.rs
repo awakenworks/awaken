@@ -14,7 +14,7 @@ use awaken_dispatch_contract::{
 };
 use awaken_time::mono::{self, Instant};
 use awaken_worker_contract::{RunClaim, WorkerIdentity};
-use awaken_worker_transport_security::WorkerRequestAuthorizer;
+use awaken_worker_transport_security::{InProcessWorkerTransport, WorkerRequestAuthorizer};
 use reqwest::StatusCode;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
@@ -43,6 +43,7 @@ pub(super) struct PreviewTransport {
     pub(super) client: reqwest::Client,
     pub(super) identity: WorkerIdentity,
     pub(super) authorizer: Option<Arc<dyn WorkerRequestAuthorizer>>,
+    pub(super) in_process: Option<Arc<dyn InProcessWorkerTransport>>,
 }
 
 impl PreviewQueue {
@@ -216,7 +217,30 @@ impl PreviewTransport {
             Err(_) => tracing::debug!(items, "Worker preview batch timed out"),
         }
     }
+}
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+enum PreviewBatchStatusDecision {
+    Delivered,
+    FallbackLegacySingleStream,
+    DropFailed,
+}
+
+fn classify_preview_batch_status(status: StatusCode) -> PreviewBatchStatusDecision {
+    if status.is_success() {
+        PreviewBatchStatusDecision::Delivered
+    } else if matches!(status, StatusCode::NOT_FOUND | StatusCode::NOT_IMPLEMENTED) {
+        // A rolling deployment can still send to an older Coordinator or a
+        // store backend that does not expose the batch preview route.
+        // Ambiguous transport/5xx errors are never replayed through the old endpoint.
+        PreviewBatchStatusDecision::FallbackLegacySingleStream
+    } else {
+        PreviewBatchStatusDecision::DropFailed
+    }
+}
+
+impl PreviewTransport {
     async fn send_batch(
         &self,
         batch: Batch,
@@ -230,42 +254,41 @@ impl PreviewTransport {
             &self.client,
             &self.base_url,
             self.authorizer.as_deref(),
+            self.in_process.as_deref(),
             STREAM_PREVIEW_BATCH_PATH,
             &self.identity.worker_id,
             &request,
         )
         .await?;
-        if matches!(
-            status.status(),
-            StatusCode::NOT_FOUND | StatusCode::NOT_IMPLEMENTED
-        ) {
-            // A rolling deployment can still send to an older Coordinator.
-            // Ambiguous delivery is never replayed through the old endpoint.
-            for observation in request.observations {
-                let response = send_dispatch_request(
-                    &self.client,
-                    &self.base_url,
-                    self.authorizer.as_deref(),
-                    "/v1/worker/dispatch/stream",
-                    &self.identity.worker_id,
-                    &StreamObservationRequest {
-                        request: StreamEventRequest {
-                            claim: request.claim.clone(),
-                            identity: self.identity.clone(),
-                            event: observation.event,
+        match classify_preview_batch_status(status.status) {
+            PreviewBatchStatusDecision::Delivered => Ok(()),
+            PreviewBatchStatusDecision::FallbackLegacySingleStream => {
+                for observation in request.observations {
+                    let response = send_dispatch_request(
+                        &self.client,
+                        &self.base_url,
+                        self.authorizer.as_deref(),
+                        self.in_process.as_deref(),
+                        "/v1/worker/dispatch/stream",
+                        &self.identity.worker_id,
+                        &StreamObservationRequest {
+                            request: StreamEventRequest {
+                                claim: request.claim.clone(),
+                                identity: self.identity.clone(),
+                                event: observation.event,
+                            },
+                            assistant_response: observation.assistant_response,
+                            preview_sequence: observation.preview_sequence,
                         },
-                        assistant_response: observation.assistant_response,
-                        preview_sequence: observation.preview_sequence,
-                    },
-                )
-                .await?;
-                if !response.status().is_success() {
-                    return Err(dispatch_response_error(response).await);
+                    )
+                    .await?;
+                    if !response.status.is_success() {
+                        return Err(dispatch_response_error(response));
+                    }
                 }
+                Ok(())
             }
-        } else if !status.status().is_success() {
-            return Err(dispatch_response_error(status).await);
+            PreviewBatchStatusDecision::DropFailed => Err(dispatch_response_error(status)),
         }
-        Ok(())
     }
 }

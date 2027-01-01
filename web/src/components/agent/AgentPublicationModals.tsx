@@ -4,7 +4,7 @@
 // @formal reason: the audit the server writes. Classification only, not formal evidence.
 import { text as uiText, useTranslationUpdates } from "../../i18n";
 import { ArrowRight, Check, Info } from "@awaken/ui/icons";
-import { InlineNotice, Button, Card } from "@awaken/ui";
+import { Button, Card, InlineNotice } from "@awaken/ui/core";
 import type { AgentConfig, AgentToolsetMemberCap, InputBinding, PluginCap, RuntimeCap } from "../../lib/api/types";
 import { Modal } from "../ui";
 import type { OutcomeDraft } from "../../lib/session-outcome";

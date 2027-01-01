@@ -3,7 +3,7 @@
 // @formal reason: prove persistence or profile immutability.
 import { text as uiText, useTranslationUpdates, RichText as UiText } from "../../i18n";
 import ApiProblemNotice from "../app/ApiProblemNotice";
-import { Button, InlineNotice } from "@awaken/ui";
+import { Button, InlineNotice } from "@awaken/ui/core";
 import { isAbsent } from "../../lib/api/client";
 import { agentVersionLifecycle, safeAgentVersion, useAgentVersions } from "../../lib/agent-versions";
 import { modelSelectionLabel } from "../../lib/agent-model-selection";

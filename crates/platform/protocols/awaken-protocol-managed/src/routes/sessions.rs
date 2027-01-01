@@ -1673,6 +1673,7 @@ async fn delete_resource(
         .await
         .map_err(error_response)?;
     Ok(Json(crate::types::resource::DeletedSessionResource {
+        session_resource_id: rid.clone(),
         id: rid,
         kind: "session_resource_deleted",
     }))

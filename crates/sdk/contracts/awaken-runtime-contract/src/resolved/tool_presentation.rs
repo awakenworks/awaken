@@ -10,6 +10,105 @@ use super::{
 /// that can only address MCP identities.
 const AWAKEN_SESSION_MCP_SERVER: &str = "awaken_session";
 
+/// Above this many on-demand tools, summarize by namespace prefix in the
+/// automatic discovery system prompt instead of flat-listing every tool name.
+const LARGE_DISCOVERABLE_CATALOG_THRESHOLD: usize = 30;
+
+/// Extract a stable namespace prefix for grouping large on-demand catalogs.
+///
+/// Recognizes canonical MCP tool ids (delegating grammar parsing to
+/// [`awaken_agent_contract::McpToolId::parse`]), generic double-underscore
+/// prefixes (`<ns>__<tool>` -> `<ns>__`), and colon prefixes
+/// (`<ns>:<tool>` -> `<ns>:`). Returns `None` for un-namespaced tool ids.
+fn extract_namespace_prefix(id: &str) -> Option<&str> {
+    if let Some(mcp_id) = awaken_agent_contract::McpToolId::parse(id) {
+        let prefix_len = awaken_agent_contract::MCP_TOOL_ID_PREFIX.len()
+            + mcp_id.encoded_server().len()
+            + awaken_agent_contract::MCP_TOOL_ID_SEPARATOR.len();
+        return id.get(..prefix_len);
+    }
+    if let Some(sep) = id.find("__")
+        && sep > 0
+        && sep + 2 < id.len()
+    {
+        return Some(&id[..sep + 2]);
+    }
+    if let Some(sep) = id.find(':')
+        && sep > 0
+        && sep + 1 < id.len()
+    {
+        return Some(&id[..=sep]);
+    }
+    None
+}
+
+fn format_tool_count(count: usize) -> String {
+    if count == 1 {
+        "1 tool".to_string()
+    } else {
+        format!("{count} tools")
+    }
+}
+
+/// Build the immutable automatic discovery prompt from the full on-demand
+/// catalog (`presented.discoverable`). Because this is derived from the full
+/// presented on-demand set rather than shrinking as tools reveal, the leading
+/// system prompt stays byte-identical across the entire Run and preserves KV
+/// prompt-cache prefixes.
+fn automatic_discovery_prompt(discoverable: &[ToolDescriptor]) -> String {
+    let prefix = format!(
+        "Some tool definitions are available on demand to reduce context. Use `{TOOL_SEARCH_ID}` \
+         when a needed capability is not visible; search by capability or exact name \
+         with `select:name`. Returned tools become callable on the next step."
+    );
+    if discoverable.len() <= LARGE_DISCOVERABLE_CATALOG_THRESHOLD {
+        let names = discoverable
+            .iter()
+            .map(|descriptor| descriptor.id.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        return format!("{prefix} On-demand tool names: {names}.");
+    }
+
+    let mut by_namespace: std::collections::BTreeMap<&str, usize> =
+        std::collections::BTreeMap::new();
+    let mut other_count = 0usize;
+    for descriptor in discoverable {
+        if let Some(namespace) = extract_namespace_prefix(&descriptor.id) {
+            *by_namespace.entry(namespace).or_insert(0) += 1;
+        } else {
+            other_count += 1;
+        }
+    }
+    if by_namespace.is_empty() {
+        return format!(
+            "{prefix} On-demand tool catalog: {}.",
+            format_tool_count(discoverable.len())
+        );
+    }
+    let mut groups: Vec<(&str, usize)> = by_namespace.into_iter().collect();
+    groups.sort_by(|(left_ns, left_count), (right_ns, right_count)| {
+        right_count
+            .cmp(left_count)
+            .then_with(|| left_ns.cmp(right_ns))
+    });
+    let mut parts: Vec<String> = groups
+        .into_iter()
+        .map(|(namespace, count)| format!("{namespace} ({})", format_tool_count(count)))
+        .collect();
+    if other_count > 0 {
+        parts.push(format!(
+            "+ {other_count} other {}",
+            if other_count == 1 { "tool" } else { "tools" }
+        ));
+    }
+    format!(
+        "{prefix} On-demand tool catalog ({}): {}.",
+        format_tool_count(discoverable.len()),
+        parts.join(", ")
+    )
+}
+
 impl ToolPresentation {
     /// Build from `(canonical_id, override)` pairs; entirely default entries
     /// (no alias, description, or exposure change) are dropped so an all-default
@@ -137,6 +236,14 @@ impl ToolPresentation {
 
     /// Project the complete model-facing view for one Step in one pass: appearance,
     /// Run-scoped reveals, `tool_search`, and request-only guidance.
+    ///
+    /// To preserve KV prompt-cache prefixes across tool reveals:
+    /// - When any tool is on-demand (`!presented.discoverable.is_empty()`),
+    ///   `tools` is emitted in append-stable order:
+    ///   `[visible..., tool_search, revealed...]`.
+    /// - `tool_search` and the discovery system prompt remain present and
+    ///   byte-identical for the entire Run (derived from the full
+    ///   `presented.discoverable` set rather than shrinking as tools reveal).
     #[must_use]
     pub fn model_projection(
         &self,
@@ -144,39 +251,26 @@ impl ToolPresentation {
         is_revealed: impl Fn(&str, &str) -> bool,
     ) -> ToolModelProjection {
         let presented = self.present(descriptors);
-        let mut tools = presented.visible;
-        let mut discoverable = Vec::new();
-        for descriptor in presented.discoverable {
-            if is_revealed(self.resolve(&descriptor.id), &descriptor.content_hash()) {
-                tools.push(descriptor);
-            } else {
-                discoverable.push(descriptor);
-            }
-        }
-        if discoverable.is_empty() {
+        if presented.discoverable.is_empty() {
             return ToolModelProjection {
-                tools,
+                tools: presented.visible,
                 prompt: None,
             };
         }
+        let mut tools = presented.visible;
         tools.push(tool_search_descriptor(&self.discovery));
         let prompt = match &self.discovery.prompt {
             ToolPromptInjection::Disabled => None,
             ToolPromptInjection::Custom { text } => Some(text.clone()),
             ToolPromptInjection::Automatic => {
-                let names = discoverable
-                    .iter()
-                    .map(|descriptor| descriptor.id.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                Some(format!(
-                    "Some tool definitions are available on demand to reduce context. Use `{TOOL_SEARCH_ID}` \
-                     when a needed capability is not visible; search by capability or exact name \
-                     with `select:name`. Returned tools become callable on the next step. \
-                     On-demand tool names: {names}."
-                ))
+                Some(automatic_discovery_prompt(&presented.discoverable))
             }
         };
+        for descriptor in presented.discoverable {
+            if is_revealed(self.resolve(&descriptor.id), &descriptor.content_hash()) {
+                tools.push(descriptor);
+            }
+        }
         ToolModelProjection { tools, prompt }
     }
 

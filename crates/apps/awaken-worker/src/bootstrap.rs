@@ -171,6 +171,23 @@ pub fn worker_upstream(
 #[serde(deny_unknown_fields)]
 struct WorkerFileConfig {
     log_filter: Option<String>,
+    log_format: Option<String>,
+    trace_file: Option<PathBuf>,
+    otlp_endpoint: Option<String>,
+    otlp_traces_endpoint: Option<String>,
+    otlp_protocol: Option<String>,
+    otlp_traces_protocol: Option<String>,
+    otlp_traces_sampler: Option<String>,
+    otlp_traces_sampler_arg: Option<String>,
+    otlp_headers: Option<std::collections::BTreeMap<String, String>>,
+    otlp_timeout_ms: Option<u64>,
+    otel_service_name: Option<String>,
+    otel_service_version: Option<String>,
+    otel_metric_export_interval_ms: Option<u64>,
+    pyroscope_url: Option<String>,
+    profiling_app_name: Option<String>,
+    profiling_interval_secs: Option<u64>,
+    profiling_frequency_hz: Option<u32>,
     data_dir: Option<PathBuf>,
     mode: Option<String>,
     role: Option<String>,
@@ -214,6 +231,92 @@ struct WorkerFileConfig {
     sandbox_inherit_agent_stderr: Option<bool>,
 }
 
+fn resolve_worker_observability(
+    file: &WorkerFileConfig,
+) -> Result<awaken_observability::ObservabilityConfig, String> {
+    if let Some(filter) = &file.log_filter
+        && filter.trim().is_empty()
+    {
+        return Err("log_filter must not be empty".into());
+    }
+    for (field, value) in [
+        ("otlp_protocol", file.otlp_protocol.as_deref()),
+        ("otlp_traces_protocol", file.otlp_traces_protocol.as_deref()),
+    ] {
+        if let Some(value) = value
+            && !matches!(value, "grpc" | "http/protobuf" | "http/json")
+        {
+            return Err(format!("invalid {field}={value:?}"));
+        }
+    }
+    if file
+        .otlp_headers
+        .as_ref()
+        .is_some_and(|headers| headers.keys().any(|key| key.trim().is_empty()))
+    {
+        return Err("otlp_headers keys must be non-empty".to_owned());
+    }
+    let observability = awaken_observability::ObservabilityConfig {
+        filter: file.log_filter.clone().unwrap_or_else(|| "info".to_owned()),
+        log_format: match file.log_format.as_deref() {
+            Some("json") => awaken_observability::LogFormat::Json,
+            Some("text") | None => awaken_observability::LogFormat::Text,
+            Some(other) => return Err(format!("invalid log_format={other:?}")),
+        },
+        trace_file: file.trace_file.clone(),
+        otel: awaken_observability::OtelConfig {
+            endpoint: file.otlp_endpoint.clone(),
+            traces_endpoint: file.otlp_traces_endpoint.clone(),
+            protocol: file
+                .otlp_protocol
+                .as_deref()
+                .unwrap_or("http/protobuf")
+                .parse()
+                .unwrap_or_default(),
+            traces_protocol: file
+                .otlp_traces_protocol
+                .as_deref()
+                .map(str::parse)
+                .transpose()
+                .unwrap_or_default(),
+            traces_sampler: awaken_observability::TraceSampler::from_spec(
+                file.otlp_traces_sampler.as_deref(),
+                file.otlp_traces_sampler_arg.as_deref(),
+            )
+            .0,
+            headers: file
+                .otlp_headers
+                .clone()
+                .unwrap_or_default()
+                .into_iter()
+                .collect(),
+            timeout: std::time::Duration::from_millis(file.otlp_timeout_ms.unwrap_or(10_000)),
+            service_name: file.otel_service_name.clone(),
+            service_version: file.otel_service_version.clone(),
+            metric_export_interval: std::time::Duration::from_millis(
+                file.otel_metric_export_interval_ms.unwrap_or(60_000),
+            ),
+        },
+        profiling: awaken_observability::normalize_profiling_config(
+            awaken_observability::ProfilingConfig {
+                pyroscope_url: file.pyroscope_url.clone(),
+                application_name: file.profiling_app_name.clone(),
+                push_interval: std::time::Duration::from_secs(
+                    file.profiling_interval_secs.unwrap_or(15),
+                ),
+                frequency_hz: file
+                    .profiling_frequency_hz
+                    .unwrap_or(awaken_observability::DEFAULT_PROFILE_FREQUENCY_HZ),
+                tags: vec![("role".to_owned(), "worker".to_owned())],
+            },
+        ),
+    };
+    if observability.otel.timeout.is_zero() || observability.otel.metric_export_interval.is_zero() {
+        return Err("OTel timeout and metric export interval must be non-zero".to_owned());
+    }
+    Ok(observability)
+}
+
 /// Fully validated inputs for the standalone Worker process.
 #[derive(Debug, Clone)]
 pub struct WorkerDaemonConfig {
@@ -236,13 +339,7 @@ impl WorkerDaemonConfig {
             .map_err(|error| format!("read Worker config {}: {error}", path.display()))?;
         let file: WorkerFileConfig = toml::from_str(&source)
             .map_err(|error| format!("parse Worker config {}: {error}", path.display()))?;
-        let mut observability = awaken_observability::ObservabilityConfig::default();
-        if let Some(filter) = file.log_filter {
-            if filter.trim().is_empty() {
-                return Err("log_filter must not be empty".into());
-            }
-            observability.filter = filter;
-        }
+        let observability = resolve_worker_observability(&file)?;
         if file.role.as_deref().is_some_and(|role| role != "worker") {
             return Err("standalone Worker config requires role = \"worker\"".into());
         }
@@ -587,6 +684,10 @@ mod tests {
                     result.unwrap().observability,
                     awaken_observability::ObservabilityConfig {
                         filter: filter.into(),
+                        profiling: awaken_observability::ProfilingConfig {
+                            tags: vec![("role".to_owned(), "worker".to_owned())],
+                            ..Default::default()
+                        },
                         ..Default::default()
                     },
                     "L1/L2 {authored}",
@@ -596,6 +697,96 @@ mod tests {
                     "L3 {authored}"
                 ),
             }
+        }
+    }
+
+    #[test]
+    fn standalone_worker_accepts_full_json_and_otlp_observability_config() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("worker.toml");
+        std::fs::write(
+            &path,
+            r#"
+worker_server = "http://coordinator"
+log_filter = "info,awaken_worker=debug"
+log_format = "json"
+trace_file = "/tmp/worker-trace.jsonl"
+otlp_endpoint = "http://collector:4318"
+otlp_traces_endpoint = "http://collector:4318/v1/traces"
+otlp_protocol = "http/protobuf"
+otlp_traces_protocol = "http/protobuf"
+otlp_traces_sampler = "parentbased_traceidratio"
+otlp_traces_sampler_arg = "0.05"
+otlp_timeout_ms = 2500
+otel_service_name = "awaken-worker-eu"
+otel_service_version = "1.0.0"
+otel_metric_export_interval_ms = 5000
+
+[otlp_headers]
+authorization = "Bearer test-token"
+"#,
+        )
+        .unwrap();
+        let loaded = WorkerDaemonConfig::load(&path, None, None).expect("valid worker config");
+        assert_eq!(loaded.observability.filter, "info,awaken_worker=debug");
+        assert_eq!(
+            loaded.observability.log_format,
+            awaken_observability::LogFormat::Json
+        );
+        assert_eq!(
+            loaded.observability.trace_file,
+            Some(PathBuf::from("/tmp/worker-trace.jsonl"))
+        );
+        assert_eq!(
+            loaded.observability.otel.endpoint.as_deref(),
+            Some("http://collector:4318")
+        );
+        assert_eq!(
+            loaded.observability.otel.traces_endpoint.as_deref(),
+            Some("http://collector:4318/v1/traces")
+        );
+        assert_eq!(
+            loaded.observability.otel.traces_sampler,
+            awaken_observability::TraceSampler::ParentBasedTraceIdRatioPpm(50_000)
+        );
+        assert_eq!(
+            loaded.observability.otel.headers,
+            vec![("authorization".to_owned(), "Bearer test-token".to_owned())]
+        );
+        assert_eq!(
+            loaded.observability.otel.timeout,
+            std::time::Duration::from_millis(2500)
+        );
+        assert_eq!(
+            loaded.observability.otel.service_name.as_deref(),
+            Some("awaken-worker-eu")
+        );
+        assert_eq!(
+            loaded.observability.otel.service_version.as_deref(),
+            Some("1.0.0")
+        );
+        assert_eq!(
+            loaded.observability.otel.metric_export_interval,
+            std::time::Duration::from_millis(5000)
+        );
+
+        // Invalid observability values fail closed before Worker startup.
+        for bad in [
+            "log_format = 'yaml'",
+            "otlp_protocol = 'udp'",
+            "otlp_timeout_ms = 0",
+            "otel_metric_export_interval_ms = 0",
+            "[otlp_headers]\n' ' = 'x'",
+        ] {
+            std::fs::write(
+                &path,
+                format!("worker_server='http://coordinator'\n{bad}\n"),
+            )
+            .unwrap();
+            assert!(
+                WorkerDaemonConfig::load(&path, None, None).is_err(),
+                "invalid Worker observability must be rejected: {bad}"
+            );
         }
     }
 

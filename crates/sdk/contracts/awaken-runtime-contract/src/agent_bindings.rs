@@ -121,6 +121,229 @@ pub enum InferenceSpeed {
     Fast,
 }
 
+fn default_strict() -> bool {
+    true
+}
+
+/// Provider-neutral structured output constraint for a model invocation.
+///
+/// Projected onto native provider structured-output mechanisms (OpenAI
+/// `response_format` / Responses `text.format`, Anthropic structured outputs,
+/// Gemini `responseSchema`) before network I/O, failing closed if a JSON Schema
+/// specification is malformed.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ResponseFormat {
+    /// Unconstrained plain text (provider default).
+    Text,
+    /// Require a valid JSON object response (`json_object` / JSON mode).
+    JsonObject,
+    /// Require a JSON response strictly conforming to `schema`.
+    JsonSchema {
+        /// Stable schema identifier (non-empty).
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+        /// JSON Schema object describing the required output structure.
+        schema: serde_json::Value,
+        /// Enforce strict schema adherence where supported. Defaults to `true`.
+        #[serde(default = "default_strict")]
+        strict: bool,
+    },
+}
+
+impl ResponseFormat {
+    /// Construct a strict JSON Schema response format with `name` and `schema`.
+    #[must_use]
+    pub fn json_schema(name: impl Into<String>, schema: serde_json::Value) -> Self {
+        Self::JsonSchema {
+            name: name.into(),
+            description: None,
+            schema,
+            strict: true,
+        }
+    }
+
+    /// Validate that the format specification is well-formed before provider I/O.
+    pub fn validate(&self) -> Result<(), String> {
+        match self {
+            Self::Text | Self::JsonObject => Ok(()),
+            Self::JsonSchema { name, schema, .. } => {
+                if name.trim().is_empty() {
+                    return Err("response_format json_schema requires a non-empty `name`".into());
+                }
+                if !schema.is_object() {
+                    return Err("response_format json_schema `schema` must be a JSON object".into());
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Provider-neutral explicit prompt-caching breakpoint policy.
+///
+/// Controls whether provider adapters emit explicit cache-control breakpoints
+/// on stable prefixes (system instructions, tool schemas, and the last stable
+/// history message before the latest turn). Cooperates with frozen
+/// Micro-Compact prefixes to maximize prompt-cache hit rates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptCacheControl {
+    /// Do not emit adapter-managed cache breakpoints.
+    Disabled,
+    /// Emit standard ephemeral cache breakpoints on stable prefixes.
+    Auto,
+    /// Emit extended-TTL ephemeral cache breakpoints (e.g. Anthropic 1-hour
+    /// ephemeral TTL where supported, falling back to standard ephemeral).
+    ExtendedTtl,
+}
+
+/// Hard per-Run resource and cost guardrails frozen into an Agent publication
+/// or tightened per-call via [`scope_run_budget`].
+///
+/// When any configured ceiling is reached before a new model inference step or
+/// tool batch, the runtime commits all completed progress and terminates the
+/// run cleanly with `RunState::Ended(EndCause::Stopped("budget_exceeded:..."))`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunBudget {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_total_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_wall_time_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_tool_calls: Option<usize>,
+}
+
+impl RunBudget {
+    /// No per-Run resource limits (default).
+    #[must_use]
+    pub const fn unlimited() -> Self {
+        Self {
+            max_total_tokens: None,
+            max_wall_time_ms: None,
+            max_tool_calls: None,
+        }
+    }
+
+    /// Bound cumulative model tokens (`prompt_tokens + completion_tokens`,
+    /// including continuations and rolled-up sub-agent usage) for one Run.
+    #[must_use]
+    pub const fn with_max_total_tokens(mut self, max_total_tokens: u64) -> Self {
+        self.max_total_tokens = Some(max_total_tokens);
+        self
+    }
+
+    /// Bound elapsed monotonic wall-clock time for one Run.
+    #[must_use]
+    pub fn with_max_wall_time(mut self, max_wall_time: std::time::Duration) -> Self {
+        let ms = u64::try_from(max_wall_time.as_millis()).unwrap_or(u64::MAX);
+        self.max_wall_time_ms = Some(ms);
+        self
+    }
+
+    /// Bound total tool calls dispatched during one Run.
+    #[must_use]
+    pub const fn with_max_tool_calls(mut self, max_tool_calls: usize) -> Self {
+        self.max_tool_calls = Some(max_tool_calls);
+        self
+    }
+
+    #[must_use]
+    pub const fn max_total_tokens(&self) -> Option<u64> {
+        self.max_total_tokens
+    }
+
+    #[must_use]
+    pub const fn max_wall_time(&self) -> Option<std::time::Duration> {
+        match self.max_wall_time_ms {
+            Some(ms) => Some(std::time::Duration::from_millis(ms)),
+            None => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn max_tool_calls(&self) -> Option<usize> {
+        self.max_tool_calls
+    }
+
+    #[must_use]
+    pub const fn is_unlimited(&self) -> bool {
+        self.max_total_tokens.is_none()
+            && self.max_wall_time_ms.is_none()
+            && self.max_tool_calls.is_none()
+    }
+
+    /// Combine two budgets by taking the stricter (minimum) bound on each axis,
+    /// so a per-call override can tighten a frozen snapshot budget but never
+    /// widen past it.
+    #[must_use]
+    pub fn tighten(self, other: Self) -> Self {
+        Self {
+            max_total_tokens: match (self.max_total_tokens, other.max_total_tokens) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            },
+            max_wall_time_ms: match (self.max_wall_time_ms, other.max_wall_time_ms) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            },
+            max_tool_calls: match (self.max_tool_calls, other.max_tool_calls) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            },
+        }
+    }
+
+    #[must_use]
+    pub fn check_tokens(&self, used_tokens: u64) -> Option<String> {
+        let limit = self.max_total_tokens?;
+        (used_tokens >= limit)
+            .then(|| format!("budget_exceeded:max_total_tokens:used={used_tokens},limit={limit}"))
+    }
+
+    #[must_use]
+    pub fn check_wall_time(&self, elapsed: std::time::Duration) -> Option<String> {
+        let limit = self.max_wall_time()?;
+        (elapsed >= limit).then(|| {
+            format!(
+                "budget_exceeded:max_wall_time:elapsed_ms={},limit_ms={}",
+                elapsed.as_millis(),
+                limit.as_millis()
+            )
+        })
+    }
+
+    #[must_use]
+    pub fn check_tool_calls(&self, next_total_calls: usize) -> Option<String> {
+        let limit = self.max_tool_calls?;
+        (next_total_calls > limit).then(|| {
+            format!(
+                "budget_exceeded:max_tool_calls:requested_total={next_total_calls},limit={limit}"
+            )
+        })
+    }
+}
+
+tokio::task_local! {
+    static CURRENT_RUN_BUDGET: RunBudget;
+}
+
+/// Bind a per-call [`RunBudget`] that tightens (never widens) the frozen
+/// snapshot budget for the duration of an async `Runtime::execute` call.
+pub async fn scope_run_budget<F>(budget: RunBudget, future: F) -> F::Output
+where
+    F: std::future::Future,
+{
+    CURRENT_RUN_BUDGET.scope(budget, future).await
+}
+
+/// Read the active per-call [`RunBudget`] override, or [`RunBudget::unlimited`].
+#[must_use]
+pub fn current_run_budget() -> RunBudget {
+    CURRENT_RUN_BUDGET.try_with(|b| *b).unwrap_or_default()
+}
+
 fn is_false(value: &bool) -> bool {
     !*value
 }
@@ -357,6 +580,12 @@ pub struct ResolvedConfiguration {
     /// Typed model-call controls. This is snapshot data, never plugin-owned JSON.
     #[serde(default, skip_serializing_if = "InferenceOptions::is_default")]
     pub inference: InferenceOptions,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    response_format: Option<ResponseFormat>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prompt_cache: Option<PromptCacheControl>,
+    #[serde(default, skip_serializing_if = "RunBudget::is_unlimited")]
+    run_budget: RunBudget,
     #[serde(default)]
     plugins: BTreeMap<String, serde_json::Value>,
 }
@@ -367,6 +596,9 @@ impl ResolvedConfiguration {
         Self {
             agent,
             inference: InferenceOptions::default(),
+            response_format: None,
+            prompt_cache: None,
+            run_budget: RunBudget::unlimited(),
             plugins,
         }
     }
@@ -375,6 +607,39 @@ impl ResolvedConfiguration {
     pub fn with_inference(mut self, inference: InferenceOptions) -> Self {
         self.inference = inference;
         self
+    }
+
+    #[must_use]
+    pub fn with_response_format(mut self, response_format: ResponseFormat) -> Self {
+        self.response_format = Some(response_format);
+        self
+    }
+
+    #[must_use]
+    pub fn response_format(&self) -> Option<&ResponseFormat> {
+        self.response_format.as_ref()
+    }
+
+    #[must_use]
+    pub fn with_prompt_cache(mut self, prompt_cache: PromptCacheControl) -> Self {
+        self.prompt_cache = Some(prompt_cache);
+        self
+    }
+
+    #[must_use]
+    pub fn prompt_cache(&self) -> Option<PromptCacheControl> {
+        self.prompt_cache
+    }
+
+    #[must_use]
+    pub fn with_run_budget(mut self, run_budget: RunBudget) -> Self {
+        self.run_budget = run_budget;
+        self
+    }
+
+    #[must_use]
+    pub const fn run_budget(&self) -> RunBudget {
+        self.run_budget
     }
 
     #[must_use]
@@ -388,6 +653,9 @@ impl From<BTreeMap<String, serde_json::Value>> for ResolvedConfiguration {
         Self {
             agent: AgentBindings::default(),
             inference: InferenceOptions::default(),
+            response_format: None,
+            prompt_cache: None,
+            run_budget: RunBudget::unlimited(),
             plugins,
         }
     }

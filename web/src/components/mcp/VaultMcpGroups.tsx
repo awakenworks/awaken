@@ -5,7 +5,7 @@
 import { text as uiText, useTranslationUpdates } from "../../i18n";
 import ApiProblemNotice from "../app/ApiProblemNotice";
 import { useQuery } from "@tanstack/react-query";
-import { Button, Card } from "@awaken/ui";
+import { Button, Card } from "@awaken/ui/core";
 import { api, ws } from "../../lib/api/client";
 import type { McpConfigurationView, McpCredentialChoice } from "../../lib/api/mcp-types";
 import { useApp } from "../../lib/app-state";

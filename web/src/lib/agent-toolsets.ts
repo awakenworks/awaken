@@ -72,7 +72,9 @@ export function mcpToolsetPolicySummary(
   const requestedPermission = toolset?.default_config?.permission_policy?.type;
   return {
     enabled: toolset?.default_config?.enabled !== false,
-    permission: requestedPermission === "always_allow" ? "always_allow" : "always_ask",
+    permission: requestedPermission === "always_allow" || requestedPermission === "auto"
+      ? requestedPermission
+      : "always_ask",
     namedOverrides: toolset?.configs?.length ?? 0,
   };
 }

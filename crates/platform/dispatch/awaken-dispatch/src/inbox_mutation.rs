@@ -6,21 +6,21 @@ use crate::CasOutcome;
 /// The two revision-fenced commands owned by the pending-input aggregate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(kani, derive(kani::Arbitrary))]
-pub(crate) enum PendingInputMutation {
+pub enum PendingInputMutation {
     Edit,
     Retract,
 }
 
 /// Complete mutation plan applied only under the adapter's existing lock/tx.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PendingInputMutationPlan {
+pub enum PendingInputMutationPlan {
     Unchanged(CasOutcome),
     Edit { next_revision: u64 },
     Retract,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-pub(crate) enum PendingInputMutationError {
+pub enum PendingInputMutationError {
     #[error("admitted operator input is immutable")]
     Immutable,
     #[error("pending input revision cannot advance within the backend's exact integer domain")]
@@ -30,7 +30,7 @@ pub(crate) enum PendingInputMutationError {
 /// One CAS and nonwrapping-successor law for Memory, SQLite and PostgreSQL.
 /// `current` is the exact row read while holding the mutation critical section;
 /// the adapter supplies its integer ceiling, never a caller-authored default.
-pub(crate) fn plan_pending_input_mutation(
+pub fn plan_pending_input_mutation(
     mutable: bool,
     current: Option<u64>,
     expected: u64,

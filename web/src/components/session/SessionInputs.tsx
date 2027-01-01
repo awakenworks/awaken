@@ -2,7 +2,7 @@
 // @formal reason: Session inputs own the composer attachment state and its upload requests.
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Button, InlineNotice } from "@awaken/ui";
+import { Button, InlineNotice } from "@awaken/ui/core";
 import { Plus, X } from "@awaken/ui/icons";
 import { text as uiText, useTranslationUpdates } from "../../i18n";
 import { api, fileMetadataQuery, filesQuery, IdempotencyScope, memoryStoresQuery } from "../../lib/api/client";

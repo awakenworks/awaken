@@ -1,7 +1,7 @@
 // @formal surface requirement=protocol.ui_adapters.stream_projection
 // @formal reason: Local observation age is presentation only, never execution or Worker authority.
 import { useEffect, useState } from "react";
-import { Button, InlineNotice } from "@awaken/ui";
+import { Button, InlineNotice } from "@awaken/ui/core";
 import { text as uiText, useTranslationUpdates } from "../../i18n";
 import type { SessionLog } from "../../lib/useSessionLog";
 import { Link } from "react-router";

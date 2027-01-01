@@ -394,13 +394,117 @@ pub(super) async fn verify_current_run_tool_authority(
 /// merely passed through is still the earlier authority's allow. Only when
 /// neither a host gate nor a per-Run policy is installed is there no authority
 /// for a final `Allow` — and exactly then nothing is audited.
+/// Compile-time proof that a model-requested [`ToolCall`] refers to a known tool
+/// in this Run's configured catalog, static/dynamic runtime registry, delegation,
+/// or advisor surface before entering [`gate_decision`].
+///
+/// The field is private so no dispatch, concurrent-wave, recovery, or detached
+/// path can pass an unvalidated or hallucinated tool name into the permission
+/// gate (which would otherwise fall through to `RequireConfirmation` and
+/// deadlock the Session in `requires_action`).
+#[derive(Clone, Copy)]
+pub(crate) struct ResolvedToolCall<'a> {
+    call: &'a ToolCall,
+}
+
+impl<'a> ResolvedToolCall<'a> {
+    #[inline]
+    pub(crate) fn call(&self) -> &'a ToolCall {
+        self.call
+    }
+}
+
+/// Result of resolving a model-requested [`ToolCall`] against the Run's known
+/// tool surfaces prior to permission evaluation.
+pub(crate) enum CallableToolResolution<'a> {
+    Callable(ResolvedToolCall<'a>),
+    Unknown(ToolOutput),
+}
+
+/// Verify that `call.tool_id` matches a known tool surface in this Run before
+/// allowing it to reach [`gate_decision`].
+///
+/// Unknown/hallucinated names (such as an open-weights model dropping an
+/// `mcp__<server>__` prefix) never enter permission confirmation and never guess
+/// or silently execute another tool. Instead they return an immediate
+/// model-visible `unknown_tool` error (with exact canonical closest-match hints
+/// from the currently executable catalog) so the model can self-correct on the
+/// next step.
+pub(crate) fn resolve_callable_tool<'a>(
+    runtime: &Runtime,
+    resolved: &ResolvedRun,
+    delegation_origin: Option<&DelegationOrigin>,
+    env: &ResolvedExecutionEnv,
+    dynamic_descriptors: &[ToolDescriptor],
+    executable_descriptors: &[ToolDescriptor],
+    call: &'a ToolCall,
+) -> CallableToolResolution<'a> {
+    let known = resolved
+        .spec
+        .tool_descriptors
+        .iter()
+        .any(|descriptor| descriptor.id == call.tool_id)
+        || dynamic_descriptors
+            .iter()
+            .any(|descriptor| descriptor.id == call.tool_id)
+        || runtime.tool(&call.tool_id).is_some()
+        || env.dynamic_tool(&call.tool_id).is_some()
+        || super::delegation::is_resolved_delegation_call(
+            runtime,
+            resolved,
+            delegation_origin,
+            call,
+        )
+        || super::delegation::is_resolved_advisor_call(resolved, call);
+    if known {
+        CallableToolResolution::Callable(ResolvedToolCall { call })
+    } else {
+        CallableToolResolution::Unknown(unknown_tool_output(call, executable_descriptors))
+    }
+}
+
+fn unknown_tool_output(call: &ToolCall, executable_descriptors: &[ToolDescriptor]) -> ToolOutput {
+    let mut candidates: Vec<&str> = executable_descriptors
+        .iter()
+        .filter_map(|descriptor| {
+            let mcp = awaken_agent_contract::McpToolId::parse(&descriptor.id)?;
+            let encoded_tool = descriptor.id.split("__").nth(2);
+            let decoded_tool = mcp.tool_name();
+            if encoded_tool == Some(call.tool_id.as_str()) || decoded_tool == call.tool_id {
+                Some(descriptor.id.as_str())
+            } else {
+                None
+            }
+        })
+        .collect();
+    candidates.sort_unstable();
+    candidates.dedup();
+    let message = match candidates.as_slice() {
+        [exact] => format!(
+            "unknown tool: `{}` is not registered. Use the exact tool name from the tool list. Did you mean `{exact}`?",
+            call.tool_id
+        ),
+        [_, ..] => format!(
+            "unknown tool: `{}` is not registered. Use the exact prefixed tool name from the tool list. Matching candidates: {}",
+            call.tool_id,
+            candidates.join(", ")
+        ),
+        [] => format!(
+            "unknown tool: `{}` is not registered. Choose one of the tools declared in the tool list.",
+            call.tool_id
+        ),
+    };
+    ToolOutput::error(&call.call_id, message)
+}
+
 pub(crate) async fn gate_decision(
     runtime: &Runtime,
-    call: &ToolCall,
+    resolved_call: ResolvedToolCall<'_>,
     env: &ResolvedExecutionEnv,
     state: &Store,
     context: &RuntimeRunContext,
 ) -> Result<GatedCall> {
+    let call = resolved_call.call();
     // Gates may await independent work. They enter the same participant barrier
     // as executors; cancelling a pending gate cannot masquerade as full return.
     cancellable_tool_phase(
@@ -733,7 +837,7 @@ pub(crate) async fn execute_tool(
     state: &Store,
 ) -> Result<ToolOutput> {
     let span = tracing::Span::current();
-    let output = match cancellable_tool_phase(
+    let (output, error_type) = match cancellable_tool_phase(
         context,
         execute_tool_action(
             runtime,
@@ -748,15 +852,38 @@ pub(crate) async fn execute_tool(
     )
     .await??
     {
-        Ok(ToolExecutorOutcome::Output(output)) => output,
+        Ok(ToolExecutorOutcome::Output(output)) => {
+            let err_type = output.is_error.then_some("tool_result_error");
+            (output, err_type)
+        }
         Ok(_) => unreachable!("invoke action returns only ToolExecutorOutcome::Output"),
-        Err(error) => ToolOutput::error(&call.call_id, error.to_string()),
+        Err(error) => {
+            let err_type = match &error {
+                ToolError::UnknownTool(_) => "unknown_tool",
+                ToolError::AmbiguousTool(_) => "ambiguous_tool",
+                ToolError::InvalidArguments(_) => "invalid_arguments",
+                ToolError::UnavailableBeforeDispatch(_) => "unavailable_before_dispatch",
+                ToolError::StateInvalidatedAfterDispatch(_) => "state_invalidated_after_dispatch",
+                ToolError::Indeterminate(_) => "indeterminate",
+                ToolError::DefinitiveFailure(_) => "definitive_failure",
+            };
+            (
+                ToolOutput::error(&call.call_id, error.to_string()),
+                Some(err_type),
+            )
+        }
     };
-    // OTel: a tool that returned an error (unknown tool, invocation failure, or a
-    // model-visible error result) marks the span ERROR with a `gen_ai`-shaped type.
-    if output.is_error {
-        span.record("error.type", "tool_error");
+    // OTel: a tool that returned an error marks the span ERROR with a bounded
+    // taxonomy code and emits a structure-only warning so logs & traces correlate.
+    if let Some(error_type) = error_type {
+        span.record("error.type", error_type);
         span.record("otel.status_code", "ERROR");
+        tracing::warn!(
+            gen_ai.tool.name = %call.tool_id,
+            gen_ai.tool.call.id = %call.call_id,
+            error.type = error_type,
+            "tool execution failed"
+        );
     }
     // Structure-only metric at the tool chokepoint (#2): tool id + outcome class +
     // latency. The tool id is a declared identifier, never content.

@@ -118,6 +118,11 @@ fn acp_projection_keeps_the_native_authority_uncertainty_and_retry_hint() {
     match project(&q1_quota()) {
         EndCause::Error(failure) => {
             assert_eq!(failure.code(), "rate_limited", "Q1 O0 authority");
+            assert_eq!(
+                failure.retry_after_secs(),
+                Some(30),
+                "Q1 O0 structured retry_after_secs reaches the terminal"
+            );
             assert!(
                 failure.message().contains("30"),
                 "Q1 O0 the retry hint reaches the terminal: {}",
@@ -132,4 +137,146 @@ fn acp_projection_keeps_the_native_authority_uncertainty_and_retry_hint() {
         EndCause::Indeterminate,
         "F2 O0 an unknown outcome is not a certain failure"
     );
+}
+
+#[test]
+fn streamed_agy_quota_is_a_usage_limit_with_reset_hint() {
+    // Film #67: a recognized standalone quota banner must project directly to
+    // the typed `usage_limit` terminal error (mapping to Flow ProviderUsageLimit
+    // rather than generic ServiceUnreachable), preserving the reset hint.
+    let banner = "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 166h39m54s.";
+    let failure = awaken_protocol_acp::streamed_hard_limit(banner).unwrap();
+    let cause = failure_cause(&failure);
+    assert_eq!(success_violation("AGY-quota", &cause), None);
+    match cause {
+        EndCause::Error(Failure::Inference {
+            code,
+            message,
+            retry_after_secs,
+        }) => {
+            assert_eq!(code, "usage_limit");
+            assert_eq!(retry_after_secs, Some(599_994));
+            assert!(message.contains("retry after 599994s"));
+        }
+        other => panic!("expected usage_limit terminal, got {other:?}"),
+    }
+}
+
+#[test]
+fn acp_model_unsupported_option_rejected_and_login_required_project_to_exact_codes() {
+    use awaken_protocol_acp::{RawAcpError, Stage, classify_error};
+    for (row, stage, raw, expected_code) in [
+        (
+            "Codex-unsupported-model",
+            Stage::Prompt,
+            RawAcpError::message(
+                "The 'gpt-6.2-sol' model is not supported when using Codex with a ChatGPT account.",
+            ),
+            "model_not_found",
+        ),
+        (
+            "AGY-unknown-model",
+            Stage::NewSession,
+            RawAcpError {
+                message:
+                    "malformed agent frame: {\"code\":-32602,\"message\":\"Unknown model ID\"}"
+                        .into(),
+                kind: None,
+                code: Some(-32602),
+                retry_after_secs: None,
+            },
+            "model_not_found",
+        ),
+        (
+            "Unadvertised-option",
+            Stage::NewSession,
+            RawAcpError::message(
+                "malformed agent frame: configured ACP session option `fast-mode` was not advertised",
+            ),
+            "binding_rejected",
+        ),
+        (
+            "Login-required",
+            Stage::NewSession,
+            RawAcpError::message("please run /login to re-authenticate"),
+            "login_required",
+        ),
+        (
+            "Subscription-disabled",
+            Stage::NewSession,
+            RawAcpError::message(
+                "oauth_org_not_allowed: organization has disabled claude subscription access",
+            ),
+            "unauthorized",
+        ),
+        (
+            "Auth-invalid-key",
+            Stage::NewSession,
+            RawAcpError {
+                message: "HTTP 401 unauthorized: invalid api key".into(),
+                kind: None,
+                code: Some(401),
+                retry_after_secs: None,
+            },
+            "unauthorized",
+        ),
+    ] {
+        let failure = classify_error(stage, &raw);
+        let cause = failure_cause(&failure);
+        assert_eq!(success_violation(row, &cause), None, "{row}");
+        match cause {
+            EndCause::Error(Failure::Inference { code, .. }) => {
+                assert_eq!(code, expected_code, "{row}");
+            }
+            other => panic!("{row}: expected Inference `{expected_code}`, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn streamed_upstream_error_banner_projects_to_provider_error_not_natural_end() {
+    for (row, banner, expected_code) in [
+        (
+            "S1-404",
+            "⚠ NOT_FOUND (code 404): Requested entity was not found.",
+            "provider_error",
+        ),
+        (
+            "S2-503",
+            "⚠ UNAVAILABLE (code 503): Service temporarily unavailable",
+            "provider_error",
+        ),
+        (
+            "S3-529",
+            "⚠ OVERLOADED (code 529): Model overloaded",
+            "overloaded",
+        ),
+        (
+            "S4-401",
+            "⚠ UNAUTHENTICATED (code 401): Invalid credentials",
+            "unauthorized",
+        ),
+        (
+            "S5-403",
+            "⚠ PERMISSION_DENIED (code 403): Access denied",
+            "unauthorized",
+        ),
+    ] {
+        let failure = awaken_protocol_acp::streamed_provider_error(banner)
+            .unwrap_or_else(|| panic!("{row}: standalone banner must be classified"));
+        let cause = failure_cause(&failure);
+        assert_eq!(success_violation(row, &cause), None, "{row}");
+        match cause {
+            EndCause::Error(Failure::Inference {
+                code,
+                message,
+                retry_after_secs,
+            }) => {
+                assert_eq!(code, expected_code, "{row}");
+                assert_eq!(retry_after_secs, None, "{row}");
+                assert!(message.contains(banner), "{row}: {message}");
+            }
+            other => panic!("{row}: expected Inference error `{expected_code}`, got {other:?}"),
+        }
+    }
 }

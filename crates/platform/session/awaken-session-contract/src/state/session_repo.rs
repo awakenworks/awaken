@@ -32,19 +32,35 @@ pub use activity_state::{
 mod disposition;
 #[cfg(test)]
 mod event_history_tests;
+mod hierarchical_lease;
 mod mutation;
+mod permission;
 mod persisted_session;
 mod placement;
 #[cfg(test)]
 mod private_binding_tests;
 mod recovery;
 mod repository_publication;
+mod retention;
 mod runtime_intervals;
 mod storage_patch;
+pub use permission::{SessionPermissionUpdateError, session_permission_configuration};
+pub use retention::{
+    MAX_SESSION_RETENTION_SECS, MIN_SESSION_RETENTION_SECS, SessionRetentionPolicy,
+    SessionRetentionPolicyError, SessionRetentionPolicyPatch,
+    session_effective_idle_suspend_after_secs, session_idle_since_for_retention_unix_ms,
+    session_retention_archive_due_at, session_retention_delete_due_at, session_retention_policy,
+};
 pub use storage_patch::session_storage_patch;
 
 use disposition::{SessionDeleteDispositionClass, session_delete_request_plan};
 pub use disposition::{SessionDisposition, SessionDispositionTransitionError};
+pub use hierarchical_lease::{
+    HierarchicalLeaseDecision, LeaseRenewalTrigger, MAX_TERMINAL_CLEANUP_RENEWALS_PER_GENERATION,
+    SessionLeaseOwnership, SessionLifecycleStanding, TerminalRenewalAdmission,
+    TerminalRenewalTracker, WorkerIncarnationStanding, decide_hierarchical_session_lease,
+    decide_terminal_renewal_admission,
+};
 use mutation::session_tombstone_is_admitted;
 pub use mutation::{
     IdempotencyRecord, ScopedPersistedSession, SessionCommandReceiptKind, SessionCreateResult,

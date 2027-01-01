@@ -12,10 +12,7 @@ use super::{
 use awaken_time::WallClockExt as _;
 
 fn checked_sqlx_error(error: sqlx::Error) -> PostgresSessionWorkError {
-    if error
-        .as_database_error()
-        .is_some_and(|database| database.code().as_deref() == Some("40001"))
-    {
+    if awaken_sql_storage::is_pg_retryable_tx_error(&error) {
         PostgresSessionWorkError::SerializationConflict(error.to_string())
     } else {
         PostgresSessionWorkError::Work(storage(error))

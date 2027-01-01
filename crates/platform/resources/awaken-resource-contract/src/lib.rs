@@ -783,6 +783,13 @@ pub trait SkillStore: Send + Sync {
         &self,
         workspace_id: &str,
     ) -> Result<Vec<SkillDefinition>, SkillStoreError>;
+    /// Active (non-deleted) Skill ids owned by one Workspace, sorted by stable
+    /// Skill id. Backends project ids directly without reading or decoding full
+    /// Skill version bundles (used by startup lifecycle reference sync).
+    async fn list_active_skill_ids(
+        &self,
+        workspace_id: &str,
+    ) -> Result<Vec<String>, SkillStoreError>;
     /// Return one atomic, Skill-id-sorted snapshot of every visible aggregate's
     /// current immutable version. Callers must not reconstruct this view with
     /// `list_definitions` followed by per-Skill reads.

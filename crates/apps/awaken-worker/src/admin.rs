@@ -66,6 +66,7 @@ fn worker_admin_router(lifecycle: LifecycleBinding) -> Router {
         .route("/livez", get(livez))
         .route("/readyz", get(lifecycle_readyz))
         .route("/metrics", get(metrics))
+        .route("/debug/pprof/profile", get(cpu_profile))
         .route("/admin/drain", post(lifecycle_drain))
         .route(
             "/admin/refresh-observations",
@@ -122,8 +123,89 @@ async fn livez() -> impl IntoResponse {
 /// `awaken.dispatch.*` throughput its runs record, plus model/tool metrics). The
 /// worker's load signal is that throughput; whether it is draining is the `/readyz`
 /// 503, not a metric.
-async fn metrics() -> impl IntoResponse {
-    (StatusCode::OK, awaken_observability::render_prometheus())
+async fn metrics(headers: axum::http::HeaderMap) -> impl IntoResponse {
+    let accept = headers
+        .get(axum::http::header::ACCEPT)
+        .and_then(|value| value.to_str().ok());
+    let (content_type, body) = awaken_observability::render_metrics_for_accept(accept);
+    (
+        StatusCode::OK,
+        [(axum::http::header::CONTENT_TYPE, content_type)],
+        body,
+    )
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CpuProfileQuery {
+    seconds: Option<u64>,
+    frequency: Option<u32>,
+}
+
+async fn cpu_profile(
+    axum::extract::Query(query): axum::extract::Query<CpuProfileQuery>,
+) -> impl IntoResponse {
+    let seconds = query
+        .seconds
+        .unwrap_or(awaken_observability::DEFAULT_PROFILE_SECONDS);
+    let frequency = query
+        .frequency
+        .unwrap_or(awaken_observability::DEFAULT_PROFILE_FREQUENCY_HZ);
+    let (duration, freq) = match awaken_observability::validate_profile_params(seconds, frequency) {
+        Ok(valid) => valid,
+        Err(error) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                [(
+                    axum::http::header::CONTENT_TYPE,
+                    "text/plain; charset=utf-8",
+                )],
+                error.to_string().into_bytes(),
+            );
+        }
+    };
+    match awaken_observability::capture_cpu_profile_pprof_gz(duration, freq).await {
+        Ok(body) => (
+            StatusCode::OK,
+            [(
+                axum::http::header::CONTENT_TYPE,
+                awaken_observability::PPROF_CONTENT_TYPE,
+            )],
+            body,
+        ),
+        Err(awaken_observability::ProfileCaptureError::AlreadyRunning) => (
+            StatusCode::CONFLICT,
+            [(
+                axum::http::header::CONTENT_TYPE,
+                "text/plain; charset=utf-8",
+            )],
+            b"CPU profile capture already in progress\n".to_vec(),
+        ),
+        Err(awaken_observability::ProfileCaptureError::UnsupportedPlatform) => (
+            StatusCode::NOT_IMPLEMENTED,
+            [(
+                axum::http::header::CONTENT_TYPE,
+                "text/plain; charset=utf-8",
+            )],
+            b"CPU profiling is only supported on Unix platforms\n".to_vec(),
+        ),
+        Err(awaken_observability::ProfileCaptureError::InvalidArgument(msg)) => (
+            StatusCode::BAD_REQUEST,
+            [(
+                axum::http::header::CONTENT_TYPE,
+                "text/plain; charset=utf-8",
+            )],
+            msg.into_bytes(),
+        ),
+        Err(awaken_observability::ProfileCaptureError::Internal(msg)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            [(
+                axum::http::header::CONTENT_TYPE,
+                "text/plain; charset=utf-8",
+            )],
+            msg.into_bytes(),
+        ),
+    }
 }
 
 #[cfg(test)]

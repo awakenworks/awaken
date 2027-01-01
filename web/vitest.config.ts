@@ -5,7 +5,7 @@ import viteConfig from "./vite.config";
 // The Playwright e2e suite (e2e/*.spec.ts) is driven by `test:e2e`, not vitest.
 export default mergeConfig(viteConfig, defineConfig({
   test: {
-    include: ["src/**/*.test.ts"],
+    include: ["src/**/*.test.{ts,tsx}"],
     environment: "node",
     setupFiles: ["./src/test/locale-setup.ts"],
   },

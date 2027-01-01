@@ -227,6 +227,8 @@ pub struct SessionRealizations {
             Arc<tokio::sync::Mutex<Option<awaken_session_contract::SessionScanCursor>>>,
         >,
     >,
+    pub(super) terminal_renewals:
+        awaken_sync::LeafLock<awaken_session_contract::TerminalRenewalTracker>,
 }
 
 /// The collaborators one [`SessionRealizations`] is built from.
@@ -280,6 +282,7 @@ impl SessionRealizations {
             local_realization_locks: Arc::default(),
             claimed_credential_preparer: awaken_sync::LeafRwLock::new(None),
             session_preparation_cursors: tokio::sync::Mutex::default(),
+            terminal_renewals: awaken_sync::LeafLock::new(Default::default()),
         }
     }
 

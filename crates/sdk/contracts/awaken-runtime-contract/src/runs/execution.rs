@@ -130,6 +130,18 @@ pub trait Runs: Send + Sync {
     }
 }
 
+/// Summary of one subagent child Thread spawned within an authorized Session.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ChildThreadSummary {
+    pub id: String,
+    pub parent_thread_id: String,
+    pub target_kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latest_run_id: Option<String>,
+}
+
 /// Required capability for a protocol whose authenticated request binds an
 /// exact Workspace and an existing host-owned conversation. A composition root must
 /// install this port explicitly; an unscoped Run port cannot silently accept
@@ -191,6 +203,49 @@ pub trait OwnedRuns: Runs {
         after_message_id: Option<&str>,
         observer: Arc<EventForwardingSink>,
     ) -> Result<Option<StepOutcome>, RunError>;
+
+    /// List subagent child Threads belonging to an authorized parent Session.
+    async fn list_child_threads_for_owner(
+        &self,
+        _owner_scope: &str,
+        _session_id: &str,
+    ) -> Result<Vec<ChildThreadSummary>, RunError> {
+        Ok(Vec::new())
+    }
+
+    /// Read committed message history for a child Thread belonging to `session_id`.
+    async fn history_child_thread_for_owner(
+        &self,
+        _owner_scope: &str,
+        _session_id: &str,
+        child_thread_id: &str,
+    ) -> Result<Vec<Message>, RunError> {
+        self.history(child_thread_id).await
+    }
+
+    /// Interrupt ONLY one child Thread belonging to `session_id`, leaving the
+    /// primary Thread and sibling child Threads untouched.
+    async fn stop_child_thread_for_owner(
+        &self,
+        _owner_scope: &str,
+        _session_id: &str,
+        child_thread_id: &str,
+    ) -> Result<StopReceipt, RunError> {
+        self.stop(child_thread_id).await
+    }
+
+    /// Reattach one best-effort observer to an in-flight Run on a coordinated
+    /// child Thread belonging to `session_id`.
+    async fn observe_in_flight_child_thread_for_owner(
+        &self,
+        _owner_scope: &str,
+        _session_id: &str,
+        _child_thread_id: &str,
+        _after_message_id: Option<&str>,
+        _observer: Arc<EventForwardingSink>,
+    ) -> Result<Option<StepOutcome>, RunError> {
+        Ok(None)
+    }
 }
 
 /// The existing public stream adapters select their one Run port here. A local
@@ -419,6 +474,7 @@ mod tests {
             EndCause::Error(Failure::Inference {
                 code: "upstream".into(),
                 message: "down".into(),
+                retry_after_secs: None,
             }),
         );
         assert!(

@@ -1,14 +1,18 @@
-//! Credential-free DuckDuckGo search adapter and response normalization.
+// @formal surface requirement=runtime.builtin_tools.tool_registration
+// @formal reason: Credential-free DuckDuckGo Instant Answer adapter over awaken-outbound-http.
+//! Credential-free DuckDuckGo Instant Answer search adapter and response normalization.
 
 use async_trait::async_trait;
 use awaken_agent_contract::credential::Credential;
+use awaken_outbound_http::{ExternalHttpClient, JsonRequest, status_is_retryable};
 use awaken_tool_contract::tool::ToolError;
 use serde::Deserialize;
 use serde_json::json;
 
 use super::{
-    DUCKDUCKGO_PROVIDER_ID, WebSearchCredentialRequirement, WebSearchProvider,
-    WebSearchProviderDescriptor, WebSearchRequest, WebSearchResult, blocking,
+    DEFAULT_WEB_SEARCH_TIMEOUT, DUCKDUCKGO_PROVIDER_ID, MAX_SEARCH_RESPONSE_BYTES,
+    WebSearchCredentialRequirement, WebSearchProvider, WebSearchProviderDescriptor,
+    WebSearchRequest, WebSearchResult,
 };
 
 pub struct DuckDuckGoProvider;
@@ -62,7 +66,7 @@ impl WebSearchProvider for DuckDuckGoProvider {
     fn descriptor(&self) -> WebSearchProviderDescriptor {
         WebSearchProviderDescriptor {
             id: DUCKDUCKGO_PROVIDER_ID.into(),
-            label: "DuckDuckGo (free)".into(),
+            label: "DuckDuckGo Instant Answer (free demo)".into(),
             credential: WebSearchCredentialRequirement::None,
             options_schema: json!({ "type": "object", "additionalProperties": false }),
         }
@@ -73,21 +77,38 @@ impl WebSearchProvider for DuckDuckGoProvider {
         request: WebSearchRequest,
         _credential: Option<&Credential>,
     ) -> Result<Vec<WebSearchResult>, ToolError> {
-        blocking(move || {
-            let response: DdgResponse = ureq::get("https://api.duckduckgo.com/")
-                .query("q", &request.query)
-                .query("format", "json")
-                .query("no_html", "1")
-                .query("no_redirect", "1")
-                .call()
-                .map_err(|err| ToolError::DefinitiveFailure(format!("DuckDuckGo search: {err}")))?
-                .into_json()
-                .map_err(|err| {
-                    ToolError::DefinitiveFailure(format!("parse DuckDuckGo search: {err}"))
-                })?;
-            Ok(normalize_results(response, request.count))
-        })
-        .await
+        let mut url = url::Url::parse("https://api.duckduckgo.com/")
+            .expect("constant DuckDuckGo endpoint URL");
+        {
+            let mut pairs = url.query_pairs_mut();
+            pairs.append_pair("q", &request.query);
+            pairs.append_pair("format", "json");
+            pairs.append_pair("no_html", "1");
+            pairs.append_pair("no_redirect", "1");
+        }
+        let client = ExternalHttpClient::for_target(url.as_str(), DEFAULT_WEB_SEARCH_TIMEOUT)
+            .map_err(|err| {
+                ToolError::UnavailableBeforeDispatch(format!("DuckDuckGo client: {err}"))
+            })?;
+        let http_request = JsonRequest::get(url.as_str()).header("Accept", "application/json");
+        let reply = client
+            .send_bounded(&http_request, MAX_SEARCH_RESPONSE_BYTES)
+            .await
+            .map_err(|err| {
+                ToolError::UnavailableBeforeDispatch(format!("DuckDuckGo search: {err}"))
+            })?;
+        if !reply.is_success() {
+            let message = format!("DuckDuckGo search HTTP {}", reply.status());
+            return Err(if status_is_retryable(reply.status()) {
+                ToolError::UnavailableBeforeDispatch(message)
+            } else {
+                ToolError::DefinitiveFailure(message)
+            });
+        }
+        let response: DdgResponse = serde_json::from_str(reply.body()).map_err(|err| {
+            ToolError::DefinitiveFailure(format!("parse DuckDuckGo search: {err}"))
+        })?;
+        Ok(normalize_results(response, request.count))
     }
 }
 

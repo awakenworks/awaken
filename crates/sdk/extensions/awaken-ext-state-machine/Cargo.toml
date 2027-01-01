@@ -1,6 +1,6 @@
 [package]
 name = "awaken-ext-state-machine"
-version.workspace = true
+version = "2.0.0"
 edition = "2024"
 license.workspace = true
 description = "Explicit state-machine tool-gating and transition extension for Awaken."

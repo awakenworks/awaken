@@ -45,7 +45,7 @@ import type {
   BetaManagedAgentsUserDefineOutcomeEvent,
 } from '@anthropic-ai/sdk/resources/beta/sessions/events';
 // @ts-ignore -- shared JS harness deliberately serves both JS and TS scenarios.
-import { assertPendingReceiptHasNoRuntimeEffects, pass, realServerEnv, spawnServer, startUpstream, stopServer, waitForPort, waitForSessionEventReceipt, waitForValue } from './harness.mjs';
+import { RECOVERY_CONVERGENCE_TIMEOUT_MS, assertPendingReceiptHasNoRuntimeEffects, pass, realServerEnv, spawnServer, startUpstream, stopServer, waitForPort, waitForSessionEventReceipt, waitForValue } from './harness.mjs';
 
 const BETAS = ['managed-agents-2026-04-01'];
 const BASE_PORT = Number(process.env.E2E_PORT);
@@ -200,7 +200,7 @@ async function interruptAt(
       () => upstream.received,
       (received: number) => received >= requestOrdinal,
       `${phase} inference`,
-      { timeoutMs: 15_000, pollMs: 20 },
+      { timeoutMs: RECOVERY_CONVERGENCE_TIMEOUT_MS, pollMs: 20 },
     );
     const interruptReceipt = await client.beta.sessions.events.send(session.id, {
       events: [{ type: 'user.interrupt' }],
@@ -396,7 +396,7 @@ async function competingOutcomeCommands(port: number) {
       () => upstream.received,
       (received: number) => received >= 1,
       'R2 first Outcome Worker to be active',
-      { timeoutMs: 15_000, pollMs: 20 },
+      { timeoutMs: RECOVERY_CONVERGENCE_TIMEOUT_MS, pollMs: 20 },
     );
     const beforeSecond = await listEvents(client, session.id);
     const second = outcomeReceipt(
@@ -492,7 +492,7 @@ async function recoverAfterJudgeCrash(port: number) {
       () => upstream.received,
       (received: number) => received >= 2,
       'first Judge inference',
-      { timeoutMs: 15_000, pollMs: 20 },
+      { timeoutMs: RECOVERY_CONVERGENCE_TIMEOUT_MS, pollMs: 20 },
     );
     const exited = new Promise<void>((resolve) => spawned.server.once('exit', () => resolve()));
     spawned.server.kill('SIGKILL');

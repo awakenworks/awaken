@@ -369,7 +369,7 @@ impl SqliteManagedSessionRepository {
 
     async fn open_location(location: EmbeddedSqlite) -> Result<Self, String> {
         let pool = location.open().await.map_err(|e| e.to_string())?;
-        match Self::migrate(&pool).await {
+        match Box::pin(Self::migrate(&pool)).await {
             Ok(()) => Ok(Self { pool }),
             Err(error) => {
                 // Release the connection (and the rolled-back migration or
@@ -401,7 +401,7 @@ impl SqliteManagedSessionRepository {
             awaken_sqlite_pool::held(runner.run_bundle(pre_convergence))
                 .await
                 .map_err(|error| error.to_string())?;
-            Self::normalize_session_aggregates(pool, false)
+            Box::pin(Self::normalize_session_aggregates(pool, false))
                 .await
                 .map_err(|error| error.to_string())?;
         }
@@ -411,7 +411,7 @@ impl SqliteManagedSessionRepository {
         awaken_sqlite_pool::held(runner.run_bundle(&converged))
             .await
             .map_err(|error| error.to_string())?;
-        Self::normalize_session_aggregates(pool, true)
+        Box::pin(Self::normalize_session_aggregates(pool, true))
             .await
             .map_err(|error| error.to_string())?;
         Ok(())
@@ -502,7 +502,10 @@ impl SqliteManagedSessionRepository {
             .open()
             .await
             .map_err(|error| error.to_string())?;
-        let compared = Self::compare_receipt_shapes(actual, &expected, bundle, &applied).await;
+        let compared = Box::pin(Self::compare_receipt_shapes(
+            actual, &expected, bundle, &applied,
+        ))
+        .await;
         expected.close().await;
         compared
     }
@@ -640,18 +643,64 @@ impl SqliteManagedSessionRepository {
         // Historical pre-convergence DDL has not installed every index yet.
         // The final pass decodes each root once and atomically repairs all its
         // projections under the same writer fence as byte normalization.
+        // Keep one unified query/update loop so the async state machine stays
+        // compact inside bounded-stack polling environments.
+        type NormalizeSessionRow = (String, String, Option<String>, i64, Option<String>);
         let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.map_err(storage)?;
-        let rows = sqlx::query_as::<_, (String, String, Option<String>, i64)>(
-            "SELECT session_id,scope_id,aggregate_json,revision FROM managed_session ORDER BY session_id",
-        )
-        .fetch_all(&mut *tx)
-        .await
-        .map_err(storage)?;
-        for (stored_session_id, scope_id, aggregate_json, revision) in rows {
+        let rows: Vec<NormalizeSessionRow> = if sync_indexes {
+            sqlx::query_as::<_, (String, String, Option<String>, i64, String)>(
+                "SELECT session_id,scope_id,aggregate_json,revision,environment_phase \
+                 FROM managed_session ORDER BY session_id",
+            )
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(storage)?
+            .into_iter()
+            .map(|(id, scope, json, rev, phase)| (id, scope, json, rev, Some(phase)))
+            .collect()
+        } else {
+            sqlx::query_as::<_, (String, String, Option<String>, i64)>(
+                "SELECT session_id,scope_id,aggregate_json,revision \
+                 FROM managed_session ORDER BY session_id",
+            )
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(storage)?
+            .into_iter()
+            .map(|(id, scope, json, rev)| (id, scope, json, rev, None))
+            .collect()
+        };
+        for (stored_session_id, scope_id, aggregate_json, revision, stored_phase) in rows {
             let (session, canonical) =
                 normalize_published_row(&stored_session_id, aggregate_json, revision)
                     .map_err(corrupt)?;
-            if let Some(canonical) = canonical {
+            if sync_indexes {
+                let expected_phase = environment_phase_str(session.environment.step().phase());
+                if let Some(canonical) = canonical {
+                    sqlx::query(
+                        "UPDATE managed_session \
+                         SET aggregate_json=?2, revision=?3, environment_phase=?4 \
+                         WHERE session_id=?1",
+                    )
+                    .bind(&stored_session_id)
+                    .bind(canonical)
+                    .bind(i64::try_from(session.revision.0).map_err(corrupt)?)
+                    .bind(expected_phase)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(storage)?;
+                } else if stored_phase.as_deref() != Some(expected_phase) {
+                    sqlx::query(
+                        "UPDATE managed_session SET environment_phase=?2 WHERE session_id=?1",
+                    )
+                    .bind(&stored_session_id)
+                    .bind(expected_phase)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(storage)?;
+                }
+                Self::sync_session_indexes(&mut tx, &scope_id, &session).await?;
+            } else if let Some(canonical) = canonical {
                 sqlx::query(
                     "UPDATE managed_session SET aggregate_json=?2, revision=?3 WHERE session_id=?1",
                 )
@@ -661,9 +710,6 @@ impl SqliteManagedSessionRepository {
                 .execute(&mut *tx)
                 .await
                 .map_err(storage)?;
-            }
-            if sync_indexes {
-                Self::sync_session_indexes(&mut tx, &scope_id, &session).await?;
             }
         }
         tx.commit().await.map_err(storage)
@@ -937,14 +983,15 @@ impl SessionRepository for SqliteManagedSessionRepository {
             session.revision = new_revision;
             let inserted = sqlx::query(
                 "INSERT INTO managed_session \
-                (session_id, scope_id, revision, aggregate_json) \
-             VALUES (?1, ?2, ?3, ?4) \
+                (session_id, scope_id, revision, aggregate_json, environment_phase) \
+             VALUES (?1, ?2, ?3, ?4, ?5) \
              ON CONFLICT (session_id) DO NOTHING",
             )
             .bind(session.session_id.as_str())
             .bind(owner_scope)
             .bind(db_revision(new_revision)?)
             .bind(aggregate_str(&session)?)
+            .bind(environment_phase_str(session.environment.step().phase()))
             .execute(&mut *tx)
             .await
             .map_err(storage)?
@@ -1128,7 +1175,7 @@ impl SessionRepository for SqliteManagedSessionRepository {
                     replacement.revision = next;
                     let affected = sqlx::query(
                         "UPDATE managed_session SET
-                        aggregate_json = ?2, revision = ?3
+                        aggregate_json = ?2, revision = ?3, environment_phase = ?6
                      WHERE session_id = ?1 AND scope_id = ?4 AND revision = ?5",
                     )
                     .bind(replacement.session_id.as_str())
@@ -1136,6 +1183,7 @@ impl SessionRepository for SqliteManagedSessionRepository {
                     .bind(db_revision(next)?)
                     .bind(owner_scope)
                     .bind(db_revision(current_revision)?)
+                    .bind(environment_phase_str(replacement.environment.step().phase()))
                     .execute(&mut *tx)
                     .await
                     .map_err(storage)?
@@ -1161,6 +1209,16 @@ impl SessionRepository for SqliteManagedSessionRepository {
                         return Ok(SessionMutationResult::Conflict { current_revision });
                     }
                     sqlx::query(
+                        "DELETE FROM managed_session_idempotency \
+                         WHERE session_id = ?1 AND idempotency_key >= ?2 AND idempotency_key < ?3",
+                    )
+                    .bind(&session_id)
+                    .bind(lease_renewal_idempotency_prefix(&session_id))
+                    .bind(lease_renewal_idempotency_upper_bound(&session_id))
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(storage)?;
+                    sqlx::query(
                         "INSERT INTO managed_session_tombstone
                         (session_id, scope_id, deleted_revision, deleted_at, event_admissions_json, private_content)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -1176,6 +1234,18 @@ impl SessionRepository for SqliteManagedSessionRepository {
                     .map_err(storage)?;
                 }
                 SessionMutationPayload::EventNoOp { .. } => {}
+            }
+            if is_lease_renewal_idempotency_key(&mutation.idempotency.key, &session_id) {
+                sqlx::query(
+                    "DELETE FROM managed_session_idempotency \
+                     WHERE session_id = ?1 AND idempotency_key >= ?2 AND idempotency_key < ?3",
+                )
+                .bind(&session_id)
+                .bind(lease_renewal_idempotency_prefix(&session_id))
+                .bind(lease_renewal_idempotency_upper_bound(&session_id))
+                .execute(&mut *tx)
+                .await
+                .map_err(storage)?;
             }
             sqlx::query(
                 "INSERT INTO managed_session_idempotency
@@ -1222,10 +1292,25 @@ impl SessionRepository for SqliteManagedSessionRepository {
         &self,
         phase: SessionEnvironmentPhase,
     ) -> Result<u64, SessionRepositoryError> {
-        let rows = sqlx::query_as::<_, (String, String, i64)>(ENVIRONMENT_COUNT_SQL)
-            .fetch(&self.pool)
-            .map_err(storage);
-        count_environment_phase(rows, phase).await
+        let mut tx = self.pool.begin().await.map_err(storage)?;
+        let quarantined: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM managed_session_quarantine LIMIT 1)")
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(storage)?;
+        if quarantined {
+            return Err(corrupt(
+                "Session Environment phase count is quarantined by a corrupt canonical root",
+            ));
+        }
+        let count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM managed_session WHERE environment_phase = ?1")
+                .bind(environment_phase_str(phase))
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(storage)?;
+        tx.commit().await.map_err(storage)?;
+        u64::try_from(count).map_err(corrupt)
     }
 
     async fn idempotency_receipt(

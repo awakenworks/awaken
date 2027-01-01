@@ -7,8 +7,9 @@ use super::{
 };
 use awaken_agent_contract::{agent::run::Id as RunId, agent::thread::Id as ThreadId};
 use awaken_coordinator_client::HttpDispatchQueue;
-use awaken_dispatch::{Claimed, PlacementRequirements, PostgresDispatchStore, RunDispatch};
+use awaken_dispatch::{Claimed, PlacementRequirements, RunDispatch};
 use awaken_dispatch_contract::{DispatchEnqueue as _, Outbox as _};
+use awaken_dispatch_store::PostgresDispatchStore;
 use awaken_worker_contract::WorkerIdentity;
 use serde::Deserialize;
 use sqlx::{PgPool, Postgres, Transaction};

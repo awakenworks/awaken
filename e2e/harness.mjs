@@ -59,6 +59,12 @@ export const SKILLS_BETAS = [SKILLS_BETA];
 // this selector; GA Files callers deliberately omit it and test that route.
 export const FILES_BETA = 'files-api-2025-04-14';
 export const FILES_BETAS = [FILES_BETA];
+// Canonical recovery/takeover convergence timeout for E2E waits that span
+// process crash/restart, lease expiry (default 30s), or sweep cadence (5s).
+// Covers worst-case phase alignment (30s lease TTL + 2x5s sweep + 5s CI
+// scheduling margin) so loaded hosts never fail with false-positive 10s-15s
+// timeouts while genuine deadlocks still fail promptly.
+export const RECOVERY_CONVERGENCE_TIMEOUT_MS = 45_000;
 // The Memory/full-chain scenario publishes exactly one real Resource definition
 // before mounting its immutable Agent publication. Cause/effect rule: C1 the
 // deterministic scenario exposes one terminal list page with exactly one Store

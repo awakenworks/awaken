@@ -1,0 +1,1912 @@
+{
+  "components": {
+    "schemas": {
+      "ActiveCatalogView": {
+        "properties": {
+          "offerings": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "type": "object"
+      },
+      "AgentExecutionEvidenceList": {
+        "properties": {
+          "data": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "type": "object"
+      },
+      "AgentExtensionsView": {
+        "properties": {
+          "agent_id": {
+            "type": "string"
+          },
+          "changed": {
+            "type": "boolean"
+          },
+          "changed_fields": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "compaction": {
+            "additionalProperties": true,
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "context_policy": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "delegation_limits": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "dry_run": {
+            "type": "boolean"
+          },
+          "fingerprint": {
+            "type": "string"
+          },
+          "max_steps": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "model_candidates": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "next_version": {
+            "type": "integer"
+          },
+          "object": {
+            "const": "awaken.agent_extensions"
+          },
+          "plugin_config": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "plugins": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "publication_id": {
+            "type": "string"
+          },
+          "published": {
+            "type": "boolean"
+          },
+          "recovery_policies": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "tool_discovery": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "tool_exposure": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "tool_overrides": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "tool_patterns": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "version": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "agent_id",
+          "object",
+          "version",
+          "published",
+          "plugins",
+          "plugin_config"
+        ],
+        "type": "object"
+      },
+      "AgentSpecView": {
+        "properties": {
+          "agent_id": {
+            "type": "string"
+          },
+          "changed": {
+            "type": "boolean"
+          },
+          "changed_fields": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "core": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "dry_run": {
+            "type": "boolean"
+          },
+          "extensions": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "fingerprint": {
+            "type": "string"
+          },
+          "next_version": {
+            "type": "integer"
+          },
+          "object": {
+            "const": "awaken.agent_spec"
+          },
+          "publication_id": {
+            "type": "string"
+          },
+          "published": {
+            "type": "boolean"
+          },
+          "updated_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "valid": {
+            "type": "boolean"
+          },
+          "version": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "agent_id",
+          "object",
+          "version",
+          "published",
+          "core",
+          "extensions"
+        ],
+        "type": "object"
+      },
+      "BindEnvironmentSandboxPolicyRequest": {
+        "properties": {
+          "policy_id": {
+            "type": "string"
+          },
+          "version": {
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "policy_id",
+          "version"
+        ],
+        "type": "object"
+      },
+      "EvaluatorBackendConfig": {
+        "properties": {
+          "kind": {
+            "enum": [
+              "system_one",
+              "llm"
+            ],
+            "type": "string"
+          },
+          "model_ref": {
+            "type": "string"
+          },
+          "thresholds": {
+            "properties": {
+              "allow_min_prob": {
+                "exclusiveMinimum": 0.0,
+                "maximum": 1.0,
+                "type": "number"
+              },
+              "deny_min_prob": {
+                "exclusiveMinimum": 0.0,
+                "maximum": 1.0,
+                "type": "number"
+              },
+              "max_injection_prob": {
+                "exclusiveMinimum": 0.0,
+                "maximum": 1.0,
+                "type": "number"
+              }
+            },
+            "type": "object"
+          },
+          "timeout_ms": {
+            "default": 2000,
+            "maximum": 30000,
+            "minimum": 100,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "kind",
+          "model_ref"
+        ],
+        "type": "object"
+      },
+      "IssuedBrowserToken": {
+        "properties": {
+          "access_token": {
+            "description": "Short-lived aat_* browser capability token",
+            "type": "string"
+          },
+          "allowed_origin": {
+            "type": "string"
+          },
+          "endpoints": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "expires_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "external_thread_id": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "object": {
+            "const": "client_token"
+          },
+          "operations": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "protocols": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "session_id": {
+            "type": "string"
+          },
+          "token_type": {
+            "const": "Bearer"
+          }
+        },
+        "required": [
+          "id",
+          "object",
+          "token_type",
+          "access_token",
+          "expires_at",
+          "session_id",
+          "external_thread_id",
+          "protocols",
+          "operations",
+          "endpoints"
+        ],
+        "type": "object"
+      },
+      "MintSessionTokenRequest": {
+        "properties": {
+          "allowed_origin": {
+            "format": "uri",
+            "type": "string"
+          },
+          "expires_in_seconds": {
+            "default": 300,
+            "maximum": 900,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "external_thread_id": {
+            "type": "string"
+          },
+          "operations": {
+            "items": {
+              "enum": [
+                "thread.run",
+                "thread.messages.read",
+                "thread.attachments.upload"
+              ],
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "protocols": {
+            "items": {
+              "enum": [
+                "ai-sdk",
+                "ag-ui"
+              ],
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "type": "object"
+      },
+      "PatchAgentExtensionsRequest": {
+        "properties": {
+          "compaction": {
+            "additionalProperties": true,
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "context_policy": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "delegation_limits": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "dry_run": {
+            "default": false,
+            "type": "boolean"
+          },
+          "max_steps": {
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "model_candidates": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "plugin_config": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "plugins": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "publish": {
+            "default": true,
+            "type": "boolean"
+          },
+          "recovery_policies": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "tool_discovery": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "tool_exposure": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "tool_overrides": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "tool_patterns": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "version": {
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "PatchSessionPermissionRequest": {
+        "properties": {
+          "checks": {
+            "items": {
+              "$ref": "#/components/schemas/PermissionCheckRule"
+            },
+            "type": "array"
+          },
+          "escalation": {
+            "$ref": "#/components/schemas/EvaluatorBackendConfig"
+          },
+          "guidance": {
+            "maxLength": 4096,
+            "type": "string"
+          },
+          "mode": {
+            "enum": [
+              "observing_only",
+              "system_one",
+              "llm",
+              "hybrid",
+              "disabled"
+            ],
+            "type": "string"
+          },
+          "on_error": {
+            "enum": [
+              "indeterminate",
+              "deny"
+            ],
+            "type": "string"
+          },
+          "primary": {
+            "$ref": "#/components/schemas/EvaluatorBackendConfig"
+          }
+        },
+        "type": "object"
+      },
+      "PatchSessionRetentionRequest": {
+        "properties": {
+          "archived_delete_after_secs": {
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "idle_archive_after_secs": {
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "idle_suspend_after_secs": {
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "PermissionArgMatcher": {
+        "description": "Zero-latency deterministic argument condition evaluated in-process without calling an LLM.",
+        "properties": {
+          "case_insensitive": {
+            "default": true,
+            "type": "boolean"
+          },
+          "contains": {
+            "type": "string"
+          },
+          "glob": {
+            "type": "string"
+          },
+          "key": {
+            "description": "Optional dot-separated argument key path (omit to inspect full JSON arguments)",
+            "type": "string"
+          },
+          "prefix": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "PermissionCheckRule": {
+        "properties": {
+          "effect": {
+            "enum": [
+              "deny",
+              "ask"
+            ],
+            "type": "string"
+          },
+          "id": {
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          },
+          "match_args": {
+            "items": {
+              "$ref": "#/components/schemas/PermissionArgMatcher"
+            },
+            "type": "array"
+          },
+          "match_tools": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "prompt": {
+            "maxLength": 1024,
+            "type": "string"
+          },
+          "scope": {
+            "default": "auto_only",
+            "enum": [
+              "auto_only",
+              "all_allowed"
+            ],
+            "type": "string"
+          },
+          "threshold": {
+            "exclusiveMinimum": 0.0,
+            "maximum": 1.0,
+            "type": "number"
+          }
+        },
+        "required": [
+          "id",
+          "effect"
+        ],
+        "type": "object"
+      },
+      "ProblemDetails": {
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "current_metadata": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "current_updated_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "current_version": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "detail": {
+            "type": "string"
+          },
+          "status": {
+            "type": "integer"
+          },
+          "title": {
+            "type": "string"
+          },
+          "type": {
+            "format": "uri",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "title"
+        ],
+        "type": "object"
+      },
+      "PutAgentSpecRequest": {
+        "properties": {
+          "core": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "dry_run": {
+            "default": false,
+            "type": "boolean"
+          },
+          "expected_version": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "extensions": {
+            "additionalProperties": true,
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "publish": {
+            "default": true,
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "core"
+        ],
+        "type": "object"
+      },
+      "SandboxExecutionPolicyInput": {
+        "properties": {
+          "config": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "id": {
+            "type": "string"
+          },
+          "idle_retention": {
+            "additionalProperties": true,
+            "type": "object"
+          }
+        },
+        "type": "object"
+      },
+      "SandboxExecutionPolicyView": {
+        "properties": {
+          "config": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "id": {
+            "type": "string"
+          },
+          "idle_retention": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "version": {
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "SessionPermissionView": {
+        "properties": {
+          "checks": {
+            "items": {
+              "$ref": "#/components/schemas/PermissionCheckRule"
+            },
+            "type": "array"
+          },
+          "escalation": {
+            "$ref": "#/components/schemas/EvaluatorBackendConfig"
+          },
+          "guidance": {
+            "type": "string"
+          },
+          "mode": {
+            "enum": [
+              "observing_only",
+              "system_one",
+              "llm",
+              "hybrid",
+              "disabled"
+            ],
+            "type": "string"
+          },
+          "object": {
+            "const": "awaken.session_permission"
+          },
+          "on_error": {
+            "enum": [
+              "indeterminate",
+              "deny"
+            ],
+            "type": "string"
+          },
+          "primary": {
+            "$ref": "#/components/schemas/EvaluatorBackendConfig"
+          },
+          "revision": {
+            "type": "integer"
+          },
+          "session_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "object",
+          "session_id",
+          "revision",
+          "checks"
+        ],
+        "type": "object"
+      },
+      "SessionRetentionView": {
+        "properties": {
+          "archived_delete_after_secs": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "effective_idle_suspend_after_secs": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "idle_archive_after_secs": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "idle_suspend_after_secs": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "inherited_environment_idle_mode": {
+            "type": "string"
+          },
+          "inherited_environment_idle_suspend_after_secs": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "object": {
+            "const": "awaken.session_retention"
+          },
+          "session_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "object",
+          "session_id"
+        ],
+        "type": "object"
+      },
+      "SessionSuspendResult": {
+        "properties": {
+          "checkpoint_id": {
+            "type": "string"
+          },
+          "sandbox_state": {
+            "enum": [
+              "unmaterialized",
+              "hibernated",
+              "suspending",
+              "resident",
+              "restoring"
+            ],
+            "type": "string"
+          },
+          "session_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "session_id",
+          "sandbox_state"
+        ],
+        "type": "object"
+      }
+    },
+    "securitySchemes": {
+      "WorkspaceApiKey": {
+        "description": "Server-only Workspace Service API Key (AWAKEN_API_KEY). Never embed in browser code.",
+        "scheme": "bearer",
+        "type": "http"
+      }
+    }
+  },
+  "info": {
+    "summary": "Server-only Awaken backend extensions paired with the official @anthropic-ai/sdk / anthropic Tier 1 Managed Agents surface. Never call these endpoints from a browser or with browser aat_* tokens.",
+    "title": "Awaken App Backend API (Tier 2 Extensions)",
+    "version": "0",
+    "x-awaken-audience": "server-only",
+    "x-awaken-surface": "app-backend"
+  },
+  "openapi": "3.1.0",
+  "paths": {
+    "/v1/awaken/agents/execution-evidence": {
+      "get": {
+        "operationId": "get_agent_execution_evidence",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "agent_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Optional exact published version",
+            "in": "query",
+            "name": "version",
+            "required": false,
+            "schema": {
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentExecutionEvidenceList"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Error (RFC 9457 Problem Details)"
+          }
+        },
+        "summary": "Read diagnostic execution coordinates for published Agent revisions",
+        "tags": [
+          "agents"
+        ],
+        "x-awaken-audience": "server-only",
+        "x-awaken-surface": "app-backend"
+      }
+    },
+    "/v1/awaken/agents/{id}/extensions": {
+      "get": {
+        "operationId": "get_agent_extensions",
+        "parameters": [
+          {
+            "description": "Agent identifier or deterministic slug",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Optional exact historical version",
+            "in": "query",
+            "name": "version",
+            "required": false,
+            "schema": {
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentExtensionsView"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Error (RFC 9457 Problem Details)"
+          }
+        },
+        "summary": "Read Awaken-native Agent runtime extensions at latest or ?version=N",
+        "tags": [
+          "agents"
+        ],
+        "x-awaken-audience": "server-only",
+        "x-awaken-surface": "app-backend"
+      },
+      "patch": {
+        "operationId": "patch_agent_extensions",
+        "parameters": [
+          {
+            "description": "Agent identifier or deterministic slug",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PatchAgentExtensionsRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentExtensionsView"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Error (RFC 9457 Problem Details)"
+          }
+        },
+        "summary": "Incrementally patch Awaken runtime extensions without modifying Anthropic Core fields",
+        "tags": [
+          "agents"
+        ],
+        "x-awaken-audience": "server-only",
+        "x-awaken-surface": "app-backend"
+      }
+    },
+    "/v1/awaken/agents/{id}/spec": {
+      "get": {
+        "operationId": "get_agent_spec",
+        "parameters": [
+          {
+            "description": "Agent identifier or deterministic slug",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Optional exact historical version",
+            "in": "query",
+            "name": "version",
+            "required": false,
+            "schema": {
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentSpecView"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Error (RFC 9457 Problem Details)"
+          }
+        },
+        "summary": "Read the unified lossless Agent spec (Core + Awaken Overlay) at latest or ?version=N",
+        "tags": [
+          "agents"
+        ],
+        "x-awaken-audience": "server-only",
+        "x-awaken-surface": "app-backend"
+      },
+      "put": {
+        "operationId": "put_agent_spec",
+        "parameters": [
+          {
+            "description": "Agent identifier or deterministic slug",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PutAgentSpecRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentSpecView"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Error (RFC 9457 Problem Details)"
+          }
+        },
+        "summary": "Atomically push Core + Awaken Overlay (single immutable version, idempotent no-op, optional dry_run diff)",
+        "tags": [
+          "agents"
+        ],
+        "x-awaken-audience": "server-only",
+        "x-awaken-surface": "app-backend"
+      }
+    },
+    "/v1/awaken/environments/default": {
+      "get": {
+        "operationId": "get_default_environment",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Error (RFC 9457 Problem Details)"
+          }
+        },
+        "summary": "Read the Workspace default Environment binding",
+        "tags": [
+          "sandbox-policies"
+        ],
+        "x-awaken-audience": "server-only",
+        "x-awaken-surface": "app-backend"
+      },
+      "put": {
+        "operationId": "set_default_environment",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "properties": {
+                  "environment_id": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "environment_id"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Error (RFC 9457 Problem Details)"
+          }
+        },
+        "summary": "Set the Workspace default Environment binding",
+        "tags": [
+          "sandbox-policies"
+        ],
+        "x-awaken-audience": "server-only",
+        "x-awaken-surface": "app-backend"
+      }
+    },
+    "/v1/awaken/environments/{id}/sandbox-execution-policy": {
+      "get": {
+        "operationId": "get_environment_sandbox_policy",
+        "parameters": [
+          {
+            "description": "Environment identifier",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Error (RFC 9457 Problem Details)"
+          }
+        },
+        "summary": "Read the SandboxExecutionPolicy bound to an Environment",
+        "tags": [
+          "sandbox-policies"
+        ],
+        "x-awaken-audience": "server-only",
+        "x-awaken-surface": "app-backend"
+      },
+      "post": {
+        "operationId": "bind_environment_sandbox_policy",
+        "parameters": [
+          {
+            "description": "Environment identifier",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BindEnvironmentSandboxPolicyRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Error (RFC 9457 Problem Details)"
+          }
+        },
+        "summary": "Bind a specific immutable SandboxExecutionPolicy version to an Environment",
+        "tags": [
+          "sandbox-policies"
+        ],
+        "x-awaken-audience": "server-only",
+        "x-awaken-surface": "app-backend"
+      }
+    },
+    "/v1/awaken/sandbox-execution-policies": {
+      "post": {
+        "operationId": "create_sandbox_execution_policy",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SandboxExecutionPolicyInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SandboxExecutionPolicyView"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Error (RFC 9457 Problem Details)"
+          }
+        },
+        "summary": "Create a versioned SandboxExecutionPolicy (startup mode, CPU/memory/disk, network allowlist, idle checkpointing)",
+        "tags": [
+          "sandbox-policies"
+        ],
+        "x-awaken-audience": "server-only",
+        "x-awaken-surface": "app-backend"
+      }
+    },
+    "/v1/awaken/sandbox-execution-policies/{id}/versions": {
+      "post": {
+        "operationId": "create_sandbox_execution_policy_version",
+        "parameters": [
+          {
+            "description": "Sandbox execution policy identifier",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SandboxExecutionPolicyInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SandboxExecutionPolicyView"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Error (RFC 9457 Problem Details)"
+          }
+        },
+        "summary": "Publish a new immutable version of an existing SandboxExecutionPolicy",
+        "tags": [
+          "sandbox-policies"
+        ],
+        "x-awaken-audience": "server-only",
+        "x-awaken-surface": "app-backend"
+      }
+    },
+    "/v1/awaken/sandbox-execution-policies/{id}/versions/{version}": {
+      "get": {
+        "operationId": "get_sandbox_execution_policy_version",
+        "parameters": [
+          {
+            "description": "Sandbox execution policy identifier",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Policy version number",
+            "in": "path",
+            "name": "version",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SandboxExecutionPolicyView"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Error (RFC 9457 Problem Details)"
+          }
+        },
+        "summary": "Read one exact immutable SandboxExecutionPolicy version",
+        "tags": [
+          "sandbox-policies"
+        ],
+        "x-awaken-audience": "server-only",
+        "x-awaken-surface": "app-backend"
+      }
+    },
+    "/v1/awaken/sessions/{id}/execution-evidence": {
+      "get": {
+        "operationId": "get_session_execution_evidence",
+        "parameters": [
+          {
+            "description": "Managed Session identifier",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Error (RFC 9457 Problem Details)"
+          }
+        },
+        "summary": "Read diagnostic execution and sandbox state evidence for a Session",
+        "tags": [
+          "sessions"
+        ],
+        "x-awaken-audience": "server-only",
+        "x-awaken-surface": "app-backend"
+      }
+    },
+    "/v1/awaken/sessions/{id}/permission": {
+      "get": {
+        "operationId": "get_session_permission",
+        "parameters": [
+          {
+            "description": "Managed Session identifier",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionPermissionView"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Error (RFC 9457 Problem Details)"
+          }
+        },
+        "summary": "Read per-Session permission narrowing overrides and guardrail checks",
+        "tags": [
+          "sessions"
+        ],
+        "x-awaken-audience": "server-only",
+        "x-awaken-surface": "app-backend"
+      },
+      "patch": {
+        "operationId": "patch_session_permission",
+        "parameters": [
+          {
+            "description": "Managed Session identifier",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PatchSessionPermissionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionPermissionView"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Error (RFC 9457 Problem Details)"
+          }
+        },
+        "summary": "Set per-Session permission narrowing overrides (mode, on_error, allowlisted evaluator models, appended guidance, and deterministic/semantic guardrail checks)",
+        "tags": [
+          "sessions"
+        ],
+        "x-awaken-audience": "server-only",
+        "x-awaken-surface": "app-backend"
+      }
+    },
+    "/v1/awaken/sessions/{id}/release": {
+      "post": {
+        "operationId": "release_session_sandbox",
+        "parameters": [
+          {
+            "description": "Managed Session identifier",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Error (RFC 9457 Problem Details)"
+          }
+        },
+        "summary": "Release active compute resources for a Session",
+        "tags": [
+          "sessions"
+        ],
+        "x-awaken-audience": "server-only",
+        "x-awaken-surface": "app-backend"
+      }
+    },
+    "/v1/awaken/sessions/{id}/retention": {
+      "get": {
+        "operationId": "get_session_retention",
+        "parameters": [
+          {
+            "description": "Managed Session identifier",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionRetentionView"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Error (RFC 9457 Problem Details)"
+          }
+        },
+        "summary": "Read effective per-Session idle suspend, archive, and delete retention policy",
+        "tags": [
+          "sessions"
+        ],
+        "x-awaken-audience": "server-only",
+        "x-awaken-surface": "app-backend"
+      },
+      "patch": {
+        "operationId": "patch_session_retention",
+        "parameters": [
+          {
+            "description": "Managed Session identifier",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PatchSessionRetentionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionRetentionView"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Error (RFC 9457 Problem Details)"
+          }
+        },
+        "summary": "Override per-Session idle suspend, auto-archive, and auto-delete thresholds",
+        "tags": [
+          "sessions"
+        ],
+        "x-awaken-audience": "server-only",
+        "x-awaken-surface": "app-backend"
+      }
+    },
+    "/v1/awaken/sessions/{id}/suspend": {
+      "post": {
+        "operationId": "suspend_session_sandbox",
+        "parameters": [
+          {
+            "description": "Managed Session identifier",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionSuspendResult"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Error (RFC 9457 Problem Details)"
+          }
+        },
+        "summary": "Explicitly hibernate idle Sandbox compute while keeping the Session resumable",
+        "tags": [
+          "sessions"
+        ],
+        "x-awaken-audience": "server-only",
+        "x-awaken-surface": "app-backend"
+      }
+    },
+    "/v1/awaken/sessions/{id}/tokens": {
+      "post": {
+        "operationId": "mint_session_browser_token",
+        "parameters": [
+          {
+            "description": "Managed Session identifier",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MintSessionTokenRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IssuedBrowserToken"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Error (RFC 9457 Problem Details)"
+          }
+        },
+        "summary": "Mint or renew a short-lived (<= 900s) browser capability token (aat_*) bound to one Managed Session",
+        "tags": [
+          "sessions"
+        ],
+        "x-awaken-audience": "server-only",
+        "x-awaken-surface": "app-backend"
+      }
+    },
+    "/v1/awaken/sessions/{id}/tokens/{token_id}": {
+      "delete": {
+        "operationId": "revoke_session_browser_token",
+        "parameters": [
+          {
+            "description": "Managed Session identifier",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Browser capability token id",
+            "in": "path",
+            "name": "token_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Error (RFC 9457 Problem Details)"
+          }
+        },
+        "summary": "Immediately revoke a browser capability token bound to this Session",
+        "tags": [
+          "sessions"
+        ],
+        "x-awaken-audience": "server-only",
+        "x-awaken-surface": "app-backend"
+      }
+    },
+    "/v1/config/catalog": {
+      "get": {
+        "operationId": "get_active_model_catalog",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ActiveCatalogView"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Error (RFC 9457 Problem Details)"
+          }
+        },
+        "summary": "Read active connected BYOK and local ACP model offerings",
+        "tags": [
+          "catalog"
+        ],
+        "x-awaken-audience": "server-only",
+        "x-awaken-surface": "app-backend"
+      }
+    }
+  },
+  "security": [
+    {
+      "WorkspaceApiKey": []
+    }
+  ],
+  "tags": [
+    {
+      "description": "Declarative Agent Core+Overlay push and incremental runtime extensions",
+      "name": "agents"
+    },
+    {
+      "description": "User-blind browser token minting, sandbox suspend, retention, and execution evidence",
+      "name": "sessions"
+    },
+    {
+      "description": "Fine-grained Sandbox execution, resource, network, and idle checkpoint policies",
+      "name": "sandbox-policies"
+    },
+    {
+      "description": "Read-only active BYOK and local ACP model discovery",
+      "name": "catalog"
+    }
+  ]
+}

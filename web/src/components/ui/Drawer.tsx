@@ -1,5 +1,5 @@
 import { text as uiText, useTranslationUpdates } from "../../i18n";
-import { Drawer as SharedDrawer } from "@awaken/ui";
+import { Drawer as SharedDrawer } from "@awaken/ui/core";
 import type { ReactNode } from "react";
 
 /** Awaken always-open API adapter over the shared focus-managed drawer. */

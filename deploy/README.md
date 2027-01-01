@@ -69,9 +69,14 @@ awaken config --json                 # redacted effective configuration
 awaken doctor --json                 # check config, storage, and listener readiness
 ```
 
-`awaken` owns AllInOne, Control, and Coordinator composition. Execution-only
-Worker deployment uses the separate `awaken-worker` binary; there is no
-overlapping `awaken worker` compatibility command.
+`awaken` owns AllInOne, Control, and Coordinator composition. Running `awaken`
+or `awaken [OPTIONS]` (for example `awaken --no-browser` or `awaken --port 8181`)
+is an exact shorthand for `awaken all-in-one [OPTIONS]`; prefer explicit
+`awaken all-in-one` in scripts, service units, and container entrypoints, and
+always write explicit subcommands for split roles (`control`, `coordinator`) and
+operational tooling (`console`, `database migrate`, `data`, `config`, `doctor`).
+Execution-only Worker deployment uses the separate `awaken-worker` binary; there
+is no overlapping `awaken worker` compatibility command.
 
 ## Docker Compose quickstart
 

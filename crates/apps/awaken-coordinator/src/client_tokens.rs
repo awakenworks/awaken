@@ -2,15 +2,14 @@
 // @formal reason: Single-call backend adapter over the sole Session creation and application-access
 // @formal reason: issuance owners; every minted capability is still validated and persisted through
 // @formal reason: issue_application_access without widening authority or introducing a second issuer.
-//! Coordinator API for Awaken-native client-token issuance and revocation.
+//! Coordinator API for Awaken-native client-token issuance and revocation
+//! (**deprecated** in favor of official `POST /v1/sessions` +
+//! `POST /v1/awaken/sessions/{id}/tokens`).
 //!
-//! `POST /v1/awaken/client-tokens` lets a trusted backend either attach to an
-//! existing Managed Session (`session_id`) or atomically create one inheriting
-//! the published Agent's Environment (`create_session`), then mint a narrow,
-//! short-lived frontend capability (`<= 900s`) for AI SDK and/or AG-UI.
+//! Kept for backwards compatibility; responses include RFC 8594
+//! `Deprecation: true` and `Link: </v1/awaken/sessions>; rel="successor-version"`.
 
 use std::collections::BTreeMap;
-use std::fmt::Write as _;
 use std::sync::Arc;
 
 use awaken_protocol_managed::{
@@ -28,7 +27,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::application_access::{
     CreateApplicationThreadBinding, CreateApplicationToken, RequiredWorkspaceScope,
-    issuance_problem, issue_application_access, problem, revoke_token, validate,
+    THREAD_ATTACHMENTS_UPLOAD_OPERATION, issuance_problem, issue_application_access,
+    mark_deprecated_client_sessions, percent_encode_path_segment, problem, revoke_token, validate,
 };
 use crate::application_access_store::ApplicationAccessStore;
 
@@ -97,16 +97,22 @@ pub struct CreateClientToken {
     pub operations: Vec<String>,
     #[serde(default = "default_ttl")]
     pub expires_in_seconds: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_origin: Option<String>,
 }
 
-/// Ready-to-use frontend endpoints derived from the granted protocols and
-/// bound `external_thread_id`.
+/// Ready-to-use frontend endpoints derived from the granted protocols,
+/// operations, and bound `external_thread_id`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct ClientTokenEndpoints {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ai_sdk: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub ai_sdk_chat: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub ag_ui: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attachments: Option<String>,
 }
 
 /// Response body for `POST /v1/awaken/client-tokens`.
@@ -121,6 +127,8 @@ pub struct IssuedClientToken {
     pub external_thread_id: String,
     pub protocols: Vec<String>,
     pub operations: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_origin: Option<String>,
     pub endpoints: ClientTokenEndpoints,
 }
 
@@ -129,6 +137,7 @@ struct ClientTokenState {
     store: Arc<ApplicationAccessStore>,
     sessions: Arc<dyn SessionRepository>,
     managed: Arc<ManagedState>,
+    client_base_url: Option<String>,
 }
 
 /// Mount `/v1/awaken/client-tokens` and `/v1/awaken/client-tokens/{id}` behind
@@ -138,6 +147,15 @@ pub fn router(
     sessions: Arc<dyn SessionRepository>,
     managed: Arc<ManagedState>,
 ) -> Router {
+    router_with_client_base_url(store, sessions, managed, None)
+}
+
+pub fn router_with_client_base_url(
+    store: Arc<ApplicationAccessStore>,
+    sessions: Arc<dyn SessionRepository>,
+    managed: Arc<ManagedState>,
+    client_base_url: Option<String>,
+) -> Router {
     Router::new()
         .route("/v1/awaken/client-tokens", post(create))
         .route("/v1/awaken/client-tokens/{id}", delete(revoke))
@@ -145,6 +163,7 @@ pub fn router(
             store,
             sessions,
             managed,
+            client_base_url,
         })
 }
 
@@ -154,7 +173,18 @@ async fn create(
     headers: HeaderMap,
     Json(request): Json<CreateClientToken>,
 ) -> Response {
-    let idempotency_key = match parse_idempotency_key_header(&headers) {
+    let mut response = create_inner(&state, &workspace_id, &headers, request).await;
+    mark_deprecated_client_sessions(&mut response);
+    response
+}
+
+async fn create_inner(
+    state: &ClientTokenState,
+    workspace_id: &str,
+    headers: &HeaderMap,
+    request: CreateClientToken,
+) -> Response {
+    let idempotency_key = match parse_idempotency_key_header(headers) {
         Ok(key) => key,
         Err(detail) => return problem(StatusCode::BAD_REQUEST, detail),
     };
@@ -184,6 +214,7 @@ async fn create(
             managed_session_id: sentinel_session_id,
         }],
         expires_in_seconds: request.expires_in_seconds,
+        allowed_origin: request.allowed_origin.clone(),
     };
     if let Err(detail) = validate(&preflight) {
         return problem(StatusCode::UNPROCESSABLE_ENTITY, detail);
@@ -199,10 +230,11 @@ async fn create(
                 environment_id: create_session.environment_id,
                 title: create_session.title,
                 metadata: create_session.metadata,
+                ..ClientSessionCreate::default()
             };
             match create_client_session(
                 state.managed.as_ref(),
-                &workspace_id,
+                workspace_id,
                 input,
                 idempotency_key.as_deref(),
             )
@@ -222,17 +254,23 @@ async fn create(
             managed_session_id: managed_session_id.clone(),
         }],
         expires_in_seconds: request.expires_in_seconds,
+        allowed_origin: request.allowed_origin,
     };
     match issue_application_access(
         state.store.as_ref(),
         state.sessions.as_ref(),
-        &workspace_id,
+        workspace_id,
         issuance_request,
     )
     .await
     {
         Ok(issued) => {
-            let endpoints = build_endpoints(&issued.protocols, &request.external_thread_id);
+            let endpoints = build_endpoints(
+                state.client_base_url.as_deref(),
+                &issued.protocols,
+                &issued.operations,
+                &request.external_thread_id,
+            );
             let body = IssuedClientToken {
                 id: issued.id,
                 object: "client_token".into(),
@@ -243,6 +281,7 @@ async fn create(
                 external_thread_id: request.external_thread_id,
                 protocols: issued.protocols,
                 operations: issued.operations,
+                allowed_origin: issued.allowed_origin,
                 endpoints,
             };
             let mut response = (StatusCode::CREATED, Json(body)).into_response();
@@ -260,7 +299,9 @@ async fn revoke(
     RequiredWorkspaceScope(workspace_id): RequiredWorkspaceScope,
     Path(id): Path<String>,
 ) -> Response {
-    revoke_token(state.store.as_ref(), &workspace_id, &id).await
+    let mut response = revoke_token(state.store.as_ref(), &workspace_id, &id).await;
+    mark_deprecated_client_sessions(&mut response);
+    response
 }
 
 enum ClientTokenTarget {
@@ -268,34 +309,31 @@ enum ClientTokenTarget {
     Create(CreateClientTokenSession),
 }
 
-fn build_endpoints(protocols: &[String], external_thread_id: &str) -> ClientTokenEndpoints {
-    let ai_sdk = protocols
-        .iter()
-        .any(|protocol| protocol == "ai-sdk")
-        .then(|| {
-            format!(
-                "/v1/ai-sdk/threads/{}/runs",
-                percent_encode_path_segment(external_thread_id)
-            )
-        });
+fn build_endpoints(
+    client_base_url: Option<&str>,
+    protocols: &[String],
+    operations: &[String],
+    external_thread_id: &str,
+) -> ClientTokenEndpoints {
+    let prefix = client_base_url.unwrap_or("");
+    let encoded = percent_encode_path_segment(external_thread_id);
+    let has_ai_sdk = protocols.iter().any(|protocol| protocol == "ai-sdk");
+    let ai_sdk = has_ai_sdk.then(|| format!("{prefix}/v1/ai-sdk/threads/{encoded}/runs"));
+    let ai_sdk_chat = has_ai_sdk.then(|| format!("{prefix}/v1/ai-sdk/chat"));
     let ag_ui = protocols
         .iter()
         .any(|protocol| protocol == "ag-ui")
-        .then(|| "/v1/ag-ui".to_owned());
-    ClientTokenEndpoints { ai_sdk, ag_ui }
-}
-
-/// RFC 3986 unreserved-byte percent-encoding for a single URL path segment.
-fn percent_encode_path_segment(input: &str) -> String {
-    let mut encoded = String::with_capacity(input.len());
-    for byte in input.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
-            encoded.push(char::from(byte));
-        } else {
-            let _ = write!(&mut encoded, "%{byte:02X}");
-        }
+        .then(|| format!("{prefix}/v1/ag-ui"));
+    let attachments = operations
+        .iter()
+        .any(|operation| operation == THREAD_ATTACHMENTS_UPLOAD_OPERATION)
+        .then(|| format!("{prefix}/v1/client/threads/{encoded}/attachments"));
+    ClientTokenEndpoints {
+        ai_sdk,
+        ai_sdk_chat,
+        ag_ui,
+        attachments,
     }
-    encoded
 }
 
 fn creation_problem(error: StateError) -> Response {
@@ -434,6 +472,16 @@ mod tests {
         assert_eq!(
             response.headers().get(header::CACHE_CONTROL),
             Some(&HeaderValue::from_static("no-store"))
+        );
+        assert_eq!(
+            response.headers().get("deprecation"),
+            Some(&HeaderValue::from_static("true"))
+        );
+        assert_eq!(
+            response.headers().get(header::LINK),
+            Some(&HeaderValue::from_static(
+                "</v1/awaken/sessions>; rel=\"successor-version\""
+            ))
         );
         let issued: IssuedClientToken =
             serde_json::from_slice(&to_bytes(response.into_body(), 1024 * 64).await.unwrap())
@@ -904,7 +952,7 @@ mod tests {
             "foreign workspace must not invalidate ws_a token"
         );
 
-        // R2: malformed token id -> 422 Unprocessable Entity.
+        // R2: malformed token id -> 422 Unprocessable Entity (still emits Deprecation + Link).
         let malformed = ws_a
             .clone()
             .oneshot(
@@ -915,6 +963,41 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(malformed.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            malformed.headers().get("deprecation"),
+            Some(&HeaderValue::from_static("true"))
+        );
+        assert_eq!(
+            malformed.headers().get(header::LINK),
+            Some(&HeaderValue::from_static(
+                "</v1/awaken/sessions>; rel=\"successor-version\""
+            ))
+        );
+
+        // Error response on POST /v1/awaken/client-tokens also emits Deprecation + Link.
+        let bad_create = ws_a
+            .clone()
+            .oneshot(
+                Request::post("/v1/awaken/client-tokens")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({ "external_thread_id": "chat_err" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_create.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            bad_create.headers().get("deprecation"),
+            Some(&HeaderValue::from_static("true"))
+        );
+        assert_eq!(
+            bad_create.headers().get(header::LINK),
+            Some(&HeaderValue::from_static(
+                "</v1/awaken/sessions>; rel=\"successor-version\""
+            ))
+        );
 
         // R3: nonexistent well-formed aat_ UUIDv7 -> 204 No Content (idempotent / no oracle).
         let nonexistent_id = format!("aat_{}", uuid::Uuid::now_v7());
@@ -951,5 +1034,59 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(second_revoke.status(), StatusCode::NO_CONTENT);
+    }
+
+    #[tokio::test]
+    async fn client_token_endpoints_include_attachments_only_when_explicitly_requested() {
+        let (app, _, _) = fixture().await;
+
+        // Default operations omit thread.attachments.upload and endpoints.attachments.
+        let default_resp = app
+            .clone()
+            .oneshot(
+                Request::post("/v1/awaken/client-tokens")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "external_thread_id": "chat/default",
+                            "create_session": { "agent": "coder" }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(default_resp.status(), StatusCode::CREATED);
+        let default_json: Value =
+            serde_json::from_slice(&to_bytes(default_resp.into_body(), 1024 * 64).await.unwrap())
+                .unwrap();
+        assert!(default_json["endpoints"].get("attachments").is_none());
+
+        // Opt-in operations include endpoints.attachments.
+        let opt_in_resp = app
+            .oneshot(
+                Request::post("/v1/awaken/client-tokens")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "external_thread_id": "chat/attach",
+                            "create_session": { "agent": "coder" },
+                            "operations": ["thread.run", "thread.messages.read", "thread.attachments.upload"]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(opt_in_resp.status(), StatusCode::CREATED);
+        let opt_in_json: Value =
+            serde_json::from_slice(&to_bytes(opt_in_resp.into_body(), 1024 * 64).await.unwrap())
+                .unwrap();
+        assert_eq!(
+            opt_in_json["endpoints"]["attachments"],
+            "/v1/client/threads/chat%2Fattach/attachments"
+        );
     }
 }

@@ -51,6 +51,38 @@ or test crates.
 If a tool is visible to a model, that grants perception only. Invocation still
 runs through permission and capability checks.
 
+### Deferred Tool Loading And Prompt-Cache Stability
+
+Tools configured with `ToolExposure::OnDemand` are withheld from initial model
+requests and discovered through the reserved `tool_search` meta-tool. To avoid
+KV prompt-cache invalidation when tools are revealed mid-run:
+
+- **Append-stable tool prefix**: Whenever any tool is on-demand,
+  `ToolPresentation::model_projection` emits `[visible..., tool_search, revealed...]`.
+  `tool_search` stays pinned right after the eager tools for the entire Run, and
+  newly revealed descriptors are appended after it rather than shifting earlier
+  entries.
+- **Immutable discovery system prompt**: The `Automatic` discovery prompt is
+  derived from the full presented on-demand catalog (`presented.discoverable`)
+  and never shrinks or disappears as tools are revealed. When the on-demand
+  catalog exceeds 30 tools, the prompt summarizes by namespace prefix (for
+  example `mcp__github__ (24 tools), mcp__docs__ (12 tools), + 5 other tools`)
+  instead of flat-listing every tool name.
+- **Local `tool_search` ranking**: `awaken-runtime` ranks unrevealed candidates
+  using a deterministic, zero-dependency field-weighted BM25 (`k1 = 1.2`,
+  `b = 0.75`) over an identifier tokenizer (`snake_case`, `camelCase`,
+  `PascalCase`, `kebab-case`, and `mcp__server__tool` splitting), plus exact
+  `select:<name,...>` and bounded linear-time Thompson-NFA `regex:<pattern>`
+  queries.
+- **Anthropic prompt-cache breakpoints**: `awaken-provider-genai` places
+  deterministic `cache_control: {"type": "ephemeral"}` breakpoints on the stable
+  tool prefix (`tool_search` when deferred discovery is active, otherwise the
+  last tool) and on the last contiguous leading `system` block. Anthropic
+  `tool_result` blocks already emit native `tool_reference` parts; Anthropic's
+  server-side `defer_loading: true` tool field is not yet supported by
+  `genai 0.7.6` (`genai::chat::Tool` lacks `defer_loading`) and remains deferred
+  to a future `genai` or direct Anthropic transport extension.
+
 Tool decisions follow the ladder in
 [runtime-interface-boundaries.md](runtime-interface-boundaries.md#tool-decision-ladder):
 registered catalog, merged tool sources, descriptor visibility, model-visible

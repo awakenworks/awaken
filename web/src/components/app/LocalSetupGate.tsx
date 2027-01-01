@@ -2,7 +2,7 @@
 // @formal reason: Local setup coordinates authentication requests, route state, and mutations at the
 // @formal reason: browser boundary.
 import { text as uiText, useTranslationUpdates } from "../../i18n";
-import { Button, Card, CopyButton } from "@awaken/ui";
+import { Button, Card, CopyButton } from "@awaken/ui/core";
 import { useQueryClient } from "@tanstack/react-query";
 import { FormEvent, ReactNode, useEffect, useRef, useState } from "react";
 import {

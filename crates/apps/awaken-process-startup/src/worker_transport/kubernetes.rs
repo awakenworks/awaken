@@ -492,6 +492,49 @@ impl KubernetesWorkerStops {
     }
 }
 
+/// Closed classification of Kubernetes Create-ledger binding lookup failures.
+/// Keeping the variants explicit prevents accidental erasure of terminal
+/// pruned-ledger / config-mismatch signals into opaque retryable errors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProcessBindingFailureKind {
+    LedgerMissingOrPruned,
+    ProviderConfigurationChanged,
+    TransientUnavailable,
+}
+
+impl ProcessBindingFailureKind {
+    fn classify(message: &str) -> Self {
+        if message.contains("Create ledger ConfigMap was not found") {
+            Self::LedgerMissingOrPruned
+        } else if message.contains("Worker Create ledger provider configuration changed") {
+            Self::ProviderConfigurationChanged
+        } else {
+            Self::TransientUnavailable
+        }
+    }
+
+    fn into_application_error(self, raw_message: &str) -> ApplicationError {
+        match self {
+            Self::LedgerMissingOrPruned => ApplicationError::unavailable(
+                "old Worker Create ledger ConfigMap was not found (pruned or deleted)",
+            ),
+            Self::ProviderConfigurationChanged => {
+                ApplicationError::unavailable("Worker Create ledger provider configuration changed")
+            }
+            Self::TransientUnavailable => ApplicationError::unavailable(format!(
+                "idle Worker process binding unavailable: {raw_message}"
+            )),
+        }
+    }
+}
+
+fn map_process_binding_unavailable(
+    error: awaken_container_contract::RuntimeError,
+) -> ApplicationError {
+    let message = error.to_string();
+    ProcessBindingFailureKind::classify(&message).into_application_error(&message)
+}
+
 #[async_trait::async_trait]
 impl WorkerExecutionStopSource for KubernetesWorkerStops {
     fn owns_worker_evidence(&self, worker: &WorkerIdentity) -> bool {
@@ -545,9 +588,7 @@ impl WorkerExecutionStopSource for KubernetesWorkerStops {
             .create_ledger
             .read_process_binding(binding)
             .await
-            .map_err(|_| {
-                ApplicationError::unavailable("idle Worker process binding unavailable")
-            })?
+            .map_err(map_process_binding_unavailable)?
         else {
             return Ok(None);
         };
@@ -613,9 +654,7 @@ impl WorkerExecutionStopSource for KubernetesWorkerStops {
                     configuration_fingerprint: anchor.configuration_fingerprint(),
                 })
                 .await
-                .map_err(|_| {
-                    ApplicationError::unavailable("idle Worker process binding unavailable")
-                })?,
+                .map_err(map_process_binding_unavailable)?,
             None => None,
         };
         let retired = match &process {

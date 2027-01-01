@@ -3119,3 +3119,93 @@ async fn model_attempt_rechecks_unavailable_ownership_before_sending() {
         }
     }
 }
+
+#[tokio::test]
+async fn s4_mid_stream_tcp_drop_and_confirmed_interruption_prevent_duplicate_emission() {
+    // S4 mid-stream LLM fault amplification table:
+    //   M1: Ambiguous mid-stream TCP drop after partial text -> must NOT blindly
+    //       replay (prevents duplicate remote effects) and must surface a typed error
+    //       so the Session transitions cleanly out of `running`.
+    //   M2: Confirmed mid-stream termination after partial text -> continues cleanly
+    //       with retry_count=1 and streams each text fragment strictly ONCE.
+    let drop_llm = Arc::new(FlakyStreamLlm {
+        interruption: StreamInterruption::ReturnedEof {
+            scope: awaken_runtime_contract::model_operation::ModelEffectScope::Opaque,
+            failures: 1,
+        },
+        requests: Default::default(),
+        first_partial: "Chunk1-Chunk2-Chunk3-",
+        first_tool: None,
+        continuation: "SHOULD_NOT_BE_CALLED",
+    });
+    let llm_m1: Arc<dyn LlmExecutor> = drop_llm.clone();
+    let sink_m1 = recording();
+    let observed_m1 = infer_with_retry_observed(
+        &llm_m1,
+        one_step_request(),
+        &policy(2),
+        &crate::circuit_breaker::CircuitBreaker::default(),
+        &sink_m1,
+        None,
+        None,
+        &awaken_runtime_contract::CaptureDecision::default(),
+        None,
+        &awaken_runtime_contract::metrics::NoopRecorder,
+        None,
+        None,
+    )
+    .await
+    .expect("M1 no checkpoint retirement failure");
+    assert!(
+        observed_m1.result.is_err(),
+        "M1 ambiguous mid-stream drop must fail closed without silent duplicate replay"
+    );
+    assert_eq!(
+        drop_llm.requests.lock().unwrap().len(),
+        1,
+        "M1 must not blindly replay after ambiguous mid-stream TCP drop"
+    );
+    assert_eq!(
+        *sink_m1.chunks.lock().unwrap(),
+        vec!["Chunk1-Chunk2-Chunk3-".to_string()]
+    );
+
+    let term_llm = Arc::new(FlakyStreamLlm {
+        interruption: StreamInterruption::TerminatedDeadline,
+        requests: Default::default(),
+        first_partial: "Chunk1-Chunk2-Chunk3-",
+        first_tool: None,
+        continuation: "RecoveredTail",
+    });
+    let llm_m2: Arc<dyn LlmExecutor> = term_llm.clone();
+    let sink_m2 = recording();
+    let observed_m2 = infer_with_retry_observed(
+        &llm_m2,
+        one_step_request(),
+        &policy(2),
+        &crate::circuit_breaker::CircuitBreaker::default(),
+        &sink_m2,
+        None,
+        None,
+        &awaken_runtime_contract::CaptureDecision::default(),
+        None,
+        &awaken_runtime_contract::metrics::NoopRecorder,
+        None,
+        None,
+    )
+    .await
+    .expect("M2 confirmed termination continues");
+    let response = observed_m2.result.expect("M2 stitched response");
+    assert_eq!(
+        response.output.text_content(),
+        "Chunk1-Chunk2-Chunk3-RecoveredTail"
+    );
+    assert_eq!(observed_m2.observation.retry_count, 1);
+    assert_eq!(
+        *sink_m2.chunks.lock().unwrap(),
+        vec![
+            "Chunk1-Chunk2-Chunk3-".to_string(),
+            "RecoveredTail".to_string(),
+        ]
+    );
+}

@@ -10,6 +10,7 @@ import {
   type CreateClientSessionInput,
   type IssueClientTokenInput,
   type IssuedClientToken,
+  type PatchSessionPermissionInput,
 } from "./client.js";
 import {
   AwakenApiError,
@@ -26,7 +27,14 @@ interface AuthorizeCommon {
   readonly protocols?: readonly ClientTokenProtocol[];
   readonly operations?: readonly ClientTokenOperation[];
   readonly expiresInSeconds?: number;
+  readonly allowedOrigin?: string;
   readonly idempotencyKey?: string;
+  /**
+   * Optional per-Session permission narrowing overrides (mode, on_error,
+   * allowlisted evaluator models, appended guidance, and deterministic/semantic
+   * checks) applied fail-closed BEFORE returning the browser capability token.
+   */
+  readonly sessionPermission?: PatchSessionPermissionInput;
 }
 
 export type ClientTokenAuthorization =
@@ -228,6 +236,9 @@ export function createClientTokenHandler(
             ...(decision.expiresInSeconds === undefined
               ? {}
               : { expiresInSeconds: decision.expiresInSeconds }),
+            ...(decision.allowedOrigin === undefined
+              ? {}
+              : { allowedOrigin: decision.allowedOrigin }),
           }
         : {
             externalThreadId,
@@ -237,6 +248,9 @@ export function createClientTokenHandler(
             ...(decision.expiresInSeconds === undefined
               ? {}
               : { expiresInSeconds: decision.expiresInSeconds }),
+            ...(decision.allowedOrigin === undefined
+              ? {}
+              : { allowedOrigin: decision.allowedOrigin }),
             ...(idempotencyKey === undefined ? {} : { idempotencyKey }),
           };
 
@@ -253,6 +267,12 @@ export function createClientTokenHandler(
         if (!flight) {
           flight = (async () => {
             const minted = await client.issueClientToken(issueInput);
+            if (decision.sessionPermission !== undefined) {
+              await client.patchSessionPermission(
+                minted.session_id,
+                decision.sessionPermission,
+              );
+            }
             if (options.onSessionCreated) {
               await options.onSessionCreated({
                 externalThreadId,
@@ -275,6 +295,13 @@ export function createClientTokenHandler(
         issued = await client.issueClientToken(issueInput, {
           signal: request.signal,
         });
+        if (decision.sessionPermission !== undefined) {
+          await client.patchSessionPermission(
+            issued.session_id,
+            decision.sessionPermission,
+            { signal: request.signal },
+          );
+        }
         if (options.onSessionCreated) {
           await options.onSessionCreated({
             externalThreadId,
@@ -286,6 +313,13 @@ export function createClientTokenHandler(
         issued = await client.issueClientToken(issueInput, {
           signal: request.signal,
         });
+        if (decision.sessionPermission !== undefined) {
+          await client.patchSessionPermission(
+            issued.session_id,
+            decision.sessionPermission,
+            { signal: request.signal },
+          );
+        }
       }
     } catch (error) {
       if (error instanceof AwakenValidationError) {

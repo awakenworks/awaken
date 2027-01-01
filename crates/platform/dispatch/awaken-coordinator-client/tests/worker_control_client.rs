@@ -2,10 +2,12 @@ use awaken_coordinator_client::{WorkerControlClient, WorkerRegistrationError};
 use awaken_worker_contract::{WorkerHeartbeat, WorkerIdentity, WorkerManifest};
 use awaken_worker_transport_security::WorkerUpstream;
 use axum::extract::State;
+use axum::http::StatusCode;
 use axum::routing::post;
 use axum::{Json, Router};
 use serde_json::{Value, json};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[tokio::test]
 async fn worker_control_rpc_continues_trace_without_exporting_payload() {
@@ -122,7 +124,14 @@ async fn worker_control_rpc_continues_trace_without_exporting_payload() {
             "request bodies never enter diagnostics"
         );
     } else {
-        assert!(carrier.is_none(), "R2 unconfigured tracing");
+        // Sinkless observability still preserves W3C traceparent continuity
+        // across plane boundaries with zero exporter/file side effects.
+        assert!(
+            carrier
+                .unwrap()
+                .contains("0af7651916cd43dd8448eb211c80319c"),
+            "R2 sinkless tracing still propagates W3C traceparent"
+        );
         assert!(!trace_file.exists(), "R2 no exporter effect");
     }
 }
@@ -570,4 +579,296 @@ async fn a_task_tenure_read_carries_the_partition_its_task_was_committed_in() {
             .unwrap_err();
         assert_eq!(error.kind, RunErrorKind::BadRequest, "{rule}");
     }
+}
+
+#[tokio::test]
+async fn real_tcp_drop_on_worker_control_and_claimed_commit_preserves_safety_and_recovery() {
+    use awaken_agent_contract::agent::message::{Id as MessageId, Message, Role};
+    use awaken_agent_contract::agent::run::{EndCause, Id as RunId};
+    use awaken_agent_contract::agent::thread::Id as ThreadId;
+    use awaken_agent_contract::thread::commit::RunDisposition;
+    use awaken_agent_contract::thread::commit::coordinator::Error as CommitError;
+    use awaken_agent_contract::thread::commit::operation::{
+        CommitOperation, CommitOperationId, CommitReceipt, commit_payload_hash,
+    };
+    use awaken_agent_contract::thread::commit::staged::ThreadCommit;
+    use awaken_coordinator_client::RemoteClaimedRunCommit;
+    use awaken_dispatch_contract::{ClaimedCommitCommand, ClaimedRunCommit as _};
+    use awaken_worker_contract::RunClaim;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    // 1. WorkerControlClient: abrupt TCP drop on register classifies as Unavailable (retryable),
+    // and immediate retry on fresh socket succeeds cleanly.
+    let reg_hits = Arc::new(AtomicUsize::new(0));
+    let reg_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let reg_url = format!("http://{}", reg_listener.local_addr().unwrap());
+    let reg_ok = serde_json::to_string(&register_zero_ttl().await.0).unwrap();
+    let reg_server = tokio::spawn({
+        let reg_hits = reg_hits.clone();
+        async move {
+            loop {
+                let Ok((mut socket, _)) = reg_listener.accept().await else {
+                    break;
+                };
+                let reg_hits = reg_hits.clone();
+                let reg_ok = reg_ok.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0_u8; 8192];
+                    let _ = socket.read(&mut buf).await;
+                    if reg_hits.fetch_add(1, Ordering::SeqCst) == 0 {
+                        drop(socket);
+                    } else {
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            reg_ok.len(),
+                            reg_ok
+                        );
+                        let _ = socket.write_all(resp.as_bytes()).await;
+                    }
+                });
+            }
+        }
+    });
+    let control = WorkerControlClient::new(WorkerUpstream::new(reg_url).with_worker_id("worker-a"));
+    assert!(matches!(
+        control
+            .register_classified("inc-a", WorkerManifest::default())
+            .await,
+        Err(WorkerRegistrationError::Unavailable(_))
+    ));
+    let registered = control
+        .register_classified("inc-a", WorkerManifest::default())
+        .await
+        .expect("fresh connection recovers after abrupt TCP drop");
+    assert_eq!(registered.worker.snapshot.identity.worker_id, "worker-a");
+    reg_server.abort();
+
+    // 2. RemoteClaimedRunCommit: attempt 1 drops TCP, attempt 2 returns 400 Bad Request ->
+    // monotonic uncertainty latch MUST return OutcomeUnknown, NEVER Rejected.
+    let commit_hits = Arc::new(AtomicUsize::new(0));
+    let commit_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let commit_url = format!("http://{}", commit_listener.local_addr().unwrap());
+    let commit_server = tokio::spawn({
+        let commit_hits = commit_hits.clone();
+        async move {
+            loop {
+                let Ok((mut socket, _)) = commit_listener.accept().await else {
+                    break;
+                };
+                let commit_hits = commit_hits.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0_u8; 8192];
+                    let _ = socket.read(&mut buf).await;
+                    let attempt = commit_hits.fetch_add(1, Ordering::SeqCst);
+                    if attempt == 0 {
+                        drop(socket);
+                    } else {
+                        let body = r#"{"code":"rejected","error":"late refusal"}"#;
+                        let resp = format!(
+                            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = socket.write_all(resp.as_bytes()).await;
+                    }
+                });
+            }
+        }
+    });
+    let identity = WorkerIdentity::new("worker-commit", "inc-1", 1);
+    let commit_client = RemoteClaimedRunCommit::new(commit_url, identity.clone());
+    let commit = ThreadCommit {
+        thread_id: ThreadId("thread-1".into()),
+        run: RunDisposition::ended(RunId("run-1".into()), EndCause::NaturalEnd),
+        messages: vec![Message::text(
+            MessageId("msg-1".into()),
+            Role::Assistant,
+            "commit body",
+        )],
+        state: Vec::new(),
+        events: Vec::new(),
+    };
+    let operation = CommitOperation {
+        operation_id: CommitOperationId::new(RunId("run-1".into()), 0),
+        expected_thread_version: 0,
+        payload_hash: commit_payload_hash(&commit).unwrap(),
+        commit,
+    };
+    let cmd = ClaimedCommitCommand {
+        claim: RunClaim {
+            run_id: RunId("run-1".into()),
+            owner: identity.lease_owner(),
+            epoch: 1,
+        },
+        operation: operation.clone(),
+    };
+    let err = commit_client
+        .commit_operation(cmd.clone())
+        .await
+        .expect_err("ambiguous first attempt followed by 400 must stay OutcomeUnknown");
+    assert!(
+        matches!(err, CommitError::OutcomeUnknown(_)),
+        "expected OutcomeUnknown, got {err:?}"
+    );
+    assert_eq!(commit_hits.load(Ordering::SeqCst), 2);
+    commit_server.abort();
+
+    // 3. RemoteClaimedRunCommit: attempt 1 returns truncated 200 JSON, attempt 2 returns full receipt -> Ok.
+    let trunc_hits = Arc::new(AtomicUsize::new(0));
+    let trunc_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let trunc_url = format!("http://{}", trunc_listener.local_addr().unwrap());
+    let receipt_json = serde_json::to_string(&CommitReceipt {
+        operation_id: operation.operation_id.clone(),
+        commit_sequence: 1,
+        thread_version: 1,
+        payload_hash: operation.payload_hash.clone(),
+        duplicate: false,
+    })
+    .unwrap();
+    let trunc_server = tokio::spawn({
+        let trunc_hits = trunc_hits.clone();
+        async move {
+            loop {
+                let Ok((mut socket, _)) = trunc_listener.accept().await else {
+                    break;
+                };
+                let trunc_hits = trunc_hits.clone();
+                let receipt_json = receipt_json.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0_u8; 8192];
+                    let _ = socket.read(&mut buf).await;
+                    if trunc_hits.fetch_add(1, Ordering::SeqCst) == 0 {
+                        let _ = socket
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\n{\"ope")
+                            .await;
+                    } else {
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            receipt_json.len(),
+                            receipt_json
+                        );
+                        let _ = socket.write_all(resp.as_bytes()).await;
+                    }
+                });
+            }
+        }
+    });
+    let trunc_client = RemoteClaimedRunCommit::new(trunc_url, identity);
+    let receipt = trunc_client
+        .commit_operation(cmd)
+        .await
+        .expect("truncated 200 receipt retries and converges");
+    assert_eq!(receipt.operation_id, operation.operation_id);
+    assert_eq!(trunc_hits.load(Ordering::SeqCst), 2);
+    trunc_server.abort();
+}
+
+#[tokio::test]
+async fn current_environment_warmups_retries_transient_failover_5xx_without_retrying_4xx() {
+    // P1b / T6 formal cause-effect table for idempotent read `current_environment_warmups`:
+    //   W1: 1 transient 503 (Coordinator failover / Envoy drain) then 200 -> retries & returns Ok.
+    //   W2: 502 then 503 then 200 -> retries twice & returns Ok.
+    //   W3: 400 Bad Request -> 0 retries, preserves exact Coordinator error detail.
+    //   W4: 3 consecutive 503s -> bounded retry stops after 3 attempts, returns Err.
+    async fn run_case(
+        responses: Vec<(StatusCode, Value)>,
+    ) -> (
+        Result<Vec<awaken_session_configuration_contract::EnvironmentSnapshot>, String>,
+        usize,
+    ) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let script = Arc::new(responses);
+        let calls_ref = calls.clone();
+        let app = Router::new().route(
+            "/v1/worker/environment/warmups",
+            post(move || {
+                let calls = calls_ref.clone();
+                let script = script.clone();
+                async move {
+                    let idx = calls.fetch_add(1, Ordering::SeqCst);
+                    let (status, body) = script
+                        .get(idx)
+                        .cloned()
+                        .unwrap_or((StatusCode::OK, json!({ "warmups": [] })));
+                    (status, Json(body))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = WorkerControlClient::new(
+            WorkerUpstream::new(format!("http://{address}")).with_worker_id("worker-a"),
+        );
+        let identity = WorkerIdentity::new("worker-a", "incarnation-a", 1);
+        let outcome = client.current_environment_warmups(&identity).await;
+        server.abort();
+        let _ = server.await;
+        (outcome, calls.load(Ordering::SeqCst))
+    }
+
+    let (w1, w1_calls) = run_case(vec![
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error": "draining"}),
+        ),
+        (StatusCode::OK, json!({"warmups": []})),
+    ])
+    .await;
+    assert!(
+        w1.is_ok(),
+        "W1 transient 503 must succeed after retry: {w1:?}"
+    );
+    assert_eq!(w1_calls, 2, "W1 must issue exactly 2 attempts");
+
+    let (w2, w2_calls) = run_case(vec![
+        (StatusCode::BAD_GATEWAY, json!({"error": "upstream reset"})),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error": "draining"}),
+        ),
+        (StatusCode::OK, json!({"warmups": []})),
+    ])
+    .await;
+    assert!(
+        w2.is_ok(),
+        "W2 two transient 5xx must succeed on 3rd attempt: {w2:?}"
+    );
+    assert_eq!(w2_calls, 3, "W2 must issue exactly 3 attempts");
+
+    let (w3, w3_calls) = run_case(vec![(
+        StatusCode::BAD_REQUEST,
+        json!({"error": "unknown worker identity"}),
+    )])
+    .await;
+    let w3_err = w3.expect_err("W3 400 must fail immediately");
+    assert_eq!(w3_calls, 1, "W3 400 must never retry");
+    assert!(
+        w3_err.contains("unknown worker identity"),
+        "T6 must preserve Coordinator error detail: {w3_err}"
+    );
+
+    let (w4, w4_calls) = run_case(vec![
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error": "outage-1"}),
+        ),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error": "outage-2"}),
+        ),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error": "outage-3"}),
+        ),
+        (StatusCode::OK, json!({"warmups": []})),
+    ])
+    .await;
+    let w4_err = w4.expect_err("W4 3 consecutive 503s must stop boundedly");
+    assert_eq!(w4_calls, 3, "W4 must cap attempts at 3");
+    assert!(
+        w4_err.contains("outage-3"),
+        "T6 final error preserved: {w4_err}"
+    );
 }

@@ -694,3 +694,182 @@ fn postgres_two_connection_late_hitl_frontier_preserves_old_cursors_fixture_admi
         "state::events::tests::hitl_frontier::postgres_two_connection_late_hitl_frontier_preserves_old_cursors",
     );
 }
+
+#[tokio::test]
+async fn pre_realization_settled_usage_survives_realization_ready_and_legacy_zero_anchor() {
+    // Regression for live ACK soak failure (sesn_fnv1a64:16e1bfcb21847675):
+    // C1 Session in Activating settles a cancelled Run at source_commit_cursor=1
+    //    before any SessionRuntimeInterval opens; warm GET emits fallback
+    //    session.usage + session.status_idle for cursor=1.
+    // C2 A second user batch is admitted while still Activating
+    //    (admission_projection_anchor=0), then realization_ready opens a
+    //    running_interval (and later closes with observation at cursor=2).
+    // C3 Legacy already-persisted root where running/closed interval stored
+    //    admitted_after_commit_cursor=Some(0) despite an earlier pre-interval
+    //    dispatch_settlement at cursor=1 for epoch 15 < interval.activity_epoch 22.
+    // Effects: E1 realization_ready anchors admitted_after_commit_cursor >= 1;
+    // E2 warm refresh NEVER fails with EventDeliveryConflict::Withdrawn on the
+    //    already-published session.usage event;
+    // E3 cold rebuild matches warm prefix exactly;
+    // E4 legacy root with admitted_after_commit_cursor=Some(0) also preserves
+    //    cursor=1 fallback usage without Withdrawn.
+    let id = "pre-realization-settled-usage";
+    let mut batch1 = awaken_session_contract::SessionEventBatch::compile(
+        &awaken_session_types::SessionId::from(id),
+        "batch-14",
+        vec![awaken_session_contract::SessionEventInput::UserMessage {
+            content: vec![awaken_agent_contract::agent::content::ContentBlock::text(
+                "Reply RACE_OK.",
+            )],
+        }],
+    )
+    .unwrap();
+    batch1.admitted_revision = awaken_session_types::SessionRevision(14);
+    batch1.admission_projection_anchor =
+        Some(awaken_session_contract::SessionEventProjectionAnchor {
+            source_commit_cursor: 0,
+        });
+    let awaken_session_contract::SessionEventCommand::UserMessage { run_id: run1, .. } =
+        batch1.events[0].event.clone()
+    else {
+        unreachable!()
+    };
+    batch1.events[0].processed = true;
+    batch1.events[0].processed_at_unix_ms = Some(1_000);
+    batch1.events[0].projection_anchor =
+        Some(awaken_session_contract::SessionEventProjectionAnchor {
+            source_commit_cursor: 1,
+        });
+    batch1.events[0].dispatch_settlement = Some(
+        awaken_session_contract::SessionEventDispatchSettlementReceipt {
+            session_activity_epoch: 15,
+            commit_observation_anchor: awaken_session_contract::SessionEventProjectionAnchor {
+                source_commit_cursor: 1,
+            },
+        },
+    );
+
+    let mut batch2 = awaken_session_contract::SessionEventBatch::compile(
+        &awaken_session_types::SessionId::from(id),
+        "batch-18",
+        vec![awaken_session_contract::SessionEventInput::UserMessage {
+            content: vec![awaken_agent_contract::agent::content::ContentBlock::text(
+                "Oscillate 0",
+            )],
+        }],
+    )
+    .unwrap();
+    batch2.admitted_revision = awaken_session_types::SessionRevision(18);
+    batch2.admission_projection_anchor =
+        Some(awaken_session_contract::SessionEventProjectionAnchor {
+            source_commit_cursor: 0,
+        });
+    let awaken_session_contract::SessionEventCommand::UserMessage { run_id: run2, .. } =
+        batch2.events[0].event.clone()
+    else {
+        unreachable!()
+    };
+
+    let mut persisted = crate::state::tests::sample_persisted(id);
+    persisted.revision = awaken_session_types::SessionRevision(25);
+    persisted.execution = awaken_session_contract::SessionExecutionState::Activating;
+    assert!(persisted.begin_activity_epoch_at(22, None));
+    persisted.event_batches.push(batch1);
+    persisted.event_batches.push(batch2);
+
+    let events_prefix = vec![lifecycle(
+        1,
+        id,
+        &run1,
+        RunLifecycleEventKind::Cancelled,
+        RunState::Ended(EndCause::Cancelled),
+    )];
+    let pending = std::collections::HashMap::new();
+    let before = plan_aggregate_from_fixture(&persisted, &events_prefix, &pending, &[])
+        .await
+        .unwrap();
+    assert_eq!(
+        before.fallback_closes.len(),
+        1,
+        "C1 pre-realization settled cursor=1 produces fallback session.usage"
+    );
+    let usage_id_before = before.fallback_closes[0].usage.clone();
+
+    // C2: realization_ready opens running_interval via PersistedSession aggregate.
+    let mut agg = awaken_session_contract::SessionAggregate::try_from(persisted.clone()).unwrap();
+    agg.activity().realization_ready(2_000).unwrap();
+    let after_ready = agg.into_snapshot();
+    assert_eq!(
+        after_ready
+            .running_interval
+            .as_ref()
+            .unwrap()
+            .admitted_after_commit_cursor,
+        Some(1),
+        "E1 realization_ready must anchor admitted_after_commit_cursor >= 1"
+    );
+
+    let plan_while_running =
+        plan_aggregate_from_fixture(&after_ready, &events_prefix, &pending, &[])
+            .await
+            .unwrap();
+    assert_eq!(
+        plan_while_running.fallback_closes.len(),
+        1,
+        "E2 running_interval must not withdraw already-published cursor=1 fallback usage"
+    );
+    assert_eq!(
+        plan_while_running.fallback_closes[0].usage, usage_id_before,
+        "E2 exact fallback usage identity preserved"
+    );
+
+    // C3: Legacy corrupt root with admitted_after_commit_cursor=Some(0) + closed interval at cursor=2.
+    let mut legacy = after_ready.clone();
+    legacy.running_interval = None;
+    legacy.execution = awaken_session_contract::SessionExecutionState::Idle;
+    legacy.active_activity_epochs.clear();
+    legacy
+        .closed_runtime_intervals
+        .push(awaken_session_contract::SessionRuntimeInterval {
+            interval_id: "fnv1a64:f7678bdb3ded4be8".into(),
+            activity_epoch: 22,
+            started_at_unix_ms: 2_000,
+            ended_at_unix_ms: 3_000,
+            opened_revision: awaken_session_types::SessionRevision(26),
+            closed_revision: awaken_session_types::SessionRevision(30),
+            admitted_after_commit_cursor: Some(0),
+            observations: vec![awaken_session_contract::SessionRuntimeIntervalObservation {
+                activity_epoch: 22,
+                thread_id: ThreadId(id.into()),
+                run_id: run2.clone(),
+                lifecycle_cursor: awaken_agent_contract::encode_run_lifecycle_cursor(2, 0).unwrap(),
+                source_commit_cursor: 2,
+            }],
+            usage: Default::default(),
+            max_list_cost_minor: None,
+        });
+    let events_full = vec![
+        events_prefix[0].clone(),
+        lifecycle(
+            2,
+            id,
+            &run2,
+            RunLifecycleEventKind::Failed,
+            RunState::Ended(EndCause::Indeterminate),
+        ),
+    ];
+    let legacy_plan = plan_aggregate_from_fixture(&legacy, &events_full, &pending, &[])
+        .await
+        .unwrap();
+    assert_eq!(
+        legacy_plan.fallback_closes.len(),
+        1,
+        "E4 legacy root with admitted_after_commit_cursor=0 must still preserve cursor=1 fallback usage"
+    );
+    assert_eq!(legacy_plan.fallback_closes[0].usage, usage_id_before, "E4");
+    assert_eq!(
+        legacy_plan.interval_closes.len(),
+        1,
+        "E4 cursor=2 still belongs to closed interval"
+    );
+}

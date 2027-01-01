@@ -53,12 +53,6 @@ fn reject_unsupported_portable_transfer_backends(
     deployment: &ResolvedDeployment,
     operation: &str,
 ) -> Result<(), String> {
-    if deployment.agent_object_storage.is_some() {
-        return Err(format!(
-            "data {operation} does not support agent_object_storage deployments; \
-             agent/session commits live in external object storage outside SQL snapshots"
-        ));
-    }
     if matches!(
         deployment.runtime.store,
         awaken_deployment_config::StoreKind::Fs

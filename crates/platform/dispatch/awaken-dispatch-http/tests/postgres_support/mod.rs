@@ -1,4 +1,6 @@
 //! One test-only PostgreSQL configuration contract for the HTTP gate.
+#![allow(unreachable_pub)]
+
 mod child_output;
 use std::process::{Command, Stdio};
 use std::time::Duration;

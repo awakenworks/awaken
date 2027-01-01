@@ -140,8 +140,8 @@ fn parse_tool_part(cursor: &mut Cursor<'_>) -> Result<ToolMatcher, PatternParseE
             match c {
                 '\\' => {
                     cursor.advance(1);
-                    if cursor.peek().is_some() {
-                        cursor.advance(1);
+                    if let Some(escaped) = cursor.peek() {
+                        cursor.advance(escaped.len_utf8());
                     }
                 }
                 '(' => {
@@ -192,11 +192,8 @@ fn parse_arg_part(cursor: &mut Cursor<'_>) -> Result<ArgMatcher, PatternParseErr
     cursor.skip_whitespace();
 
     if cursor.peek() == Some('*') {
-        let after = cursor.remaining().get(1..2);
-        if after.is_none_or(|s| {
-            let c = s.chars().next().unwrap_or(')');
-            c == ')' || c.is_ascii_whitespace()
-        }) {
+        let after = cursor.remaining()[1..].chars().next();
+        if after.is_none_or(|c| c == ')' || c.is_ascii_whitespace()) {
             cursor.advance(1);
             cursor.skip_whitespace();
             return Ok(ArgMatcher::Any);
@@ -926,5 +923,24 @@ mod tests {
         } else {
             panic!("expected Fields");
         }
+    }
+
+    #[test]
+    fn multibyte_utf8_escape_in_regex_and_wildcard_prefix_do_not_panic_or_reject() {
+        // Escaped multi-byte UTF-8 inside `/.../` must advance by full UTF-8 byte length,
+        // never slicing mid-codepoint (panicked previously on `/\é/`).
+        let _ = ToolCallPattern::parse(r"/\é/");
+        let _ = ToolCallPattern::parse(r"/\中/");
+
+        // Primary glob beginning with `*` followed immediately by multi-byte UTF-8
+        // must parse as Primary glob, not as ArgMatcher::Any with trailing error.
+        let p = ToolCallPattern::parse("Bash(*中文)").expect("multibyte primary glob");
+        assert_eq!(
+            p.args,
+            ArgMatcher::Primary {
+                op: MatchOp::Glob,
+                value: "*中文".into(),
+            }
+        );
     }
 }

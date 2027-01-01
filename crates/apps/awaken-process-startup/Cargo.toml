@@ -33,6 +33,8 @@ awaken-acp-contract = { workspace = true }
 # Deployment policy fields and the broker wire consume their canonical contract.
 awaken-container-contract.workspace = true
 awaken-tool-contract.workspace = true
+awaken-ext-permission.workspace = true
+awaken-ext-permission-evaluator.workspace = true
 awaken-data-governance-contract.workspace = true
 # The package-image builder the Environment image build stage builds through.
 awaken-package-image.workspace = true
@@ -68,7 +70,8 @@ awaken-environment-application.workspace = true
 awaken-environment-image-build.workspace = true
 awaken-environment-package-image-builder.workspace = true
 awaken-ext-builtin-tools.workspace = true
-awaken-dispatch = { workspace = true, features = ["durable"] }
+awaken-dispatch.workspace = true
+awaken-dispatch-store.workspace = true
 awaken-dispatch-contract.workspace = true
 awaken-dispatch-http.workspace = true
 awaken-session-execution-contract.workspace = true
@@ -114,6 +117,7 @@ opentelemetry = { version = "0.32", features = ["metrics"] }
 # Managed HTTP receives the Session repository, Vault, and Environment services
 # shared by its route families.
 awaken-protocol-managed = { workspace = true }
+awaken-protocol-llm-gateway = { workspace = true }
 awaken-protocol-awaken = { workspace = true }
 # The management stores this startup opens (in-memory / SQLite / Postgres).
 awaken-model-catalog.workspace = true
@@ -144,10 +148,12 @@ awaken-agent-contract = { workspace = true }
 awaken-runtime-contract = { workspace = true }
 async-trait.workspace = true
 thiserror.workspace = true
+tracing = "0.1"
 awaken-time.workspace = true
 axum = "0.8"
 bytes = "1"
 http-body = "1"
+tower = { version = "0.5", features = ["util"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "process", "signal", "sync"] }
 tokio-util.workspace = true
 serde.workspace = true
@@ -227,6 +233,7 @@ awaken-coordinator-client.workspace = true
 awaken-dispatch-testkit.workspace = true
 awaken-worker-registry = { workspace = true, features = ["test-support"] }
 awaken-dispatch = { workspace = true, features = ["test-support"] }
+awaken-dispatch-store = { workspace = true, features = ["test-support"] }
 tokio = { workspace = true, features = ["test-util"] }
 awaken-session-application = { workspace = true, features = ["test-support"] }
 awaken-environment-image-build = { workspace = true, features = ["test-support"] }
@@ -257,13 +264,13 @@ awaken-ext-mcp = { workspace = true }
 awaken-iam-contract = { workspace = true }
 awaken-iam-core = { workspace = true }
 awaken-lease-testkit.workspace = true
+proptest.workspace = true
 awaken-tool-relay = { workspace = true, features = ["test-support"] }
 awaken-session-executor-testkit = { workspace = true, features = ["host"] }
 # sqlite_process_store_contract holds an independent writer on the shared file.
 sqlx = { workspace = true, default-features = false, features = ["runtime-tokio", "sqlite"] }
 tempfile = "3"
 http-body-util = "0.1"
-tower = { version = "0.5", features = ["util"] }
 awaken-agent-channel.workspace = true
 
 [[test]]

@@ -1,7 +1,7 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import type { SuiteSwitcherProps } from "@awaken/ui";
+import type { SuiteSwitcherProps } from "@awaken/ui/suite";
 import { AgentsI18nProvider } from "../../i18n";
 import TopChrome from "./TopChrome";
 
@@ -11,7 +11,7 @@ vi.mock("../../lib/useConfigCapabilities", () => ({ useConfigCapabilities: () =>
 vi.mock("../../lib/suite-navigation", async (original) => ({ ...(await original()),
   useSuiteNavigation: () => ({ data: { hub_url: probe.hub }, isError: probe.failed }),
 }));
-vi.mock("@awaken/ui", async (original) => ({ ...(await original()), SuiteSwitcher: (props: SuiteSwitcherProps) => {
+vi.mock("@awaken/ui/suite", async (original) => ({ ...(await original()), SuiteSwitcher: (props: SuiteSwitcherProps) => {
   probe.props = props; return createElement("span", null, "Suite switcher");
 } }));
 
@@ -30,10 +30,11 @@ it("keeps the developer product distinct and makes business data a Workforce des
   expect(probe.props?.products.map(({ id }) => id)).toEqual(["awaken", "flow"]);
   expect(probe.props?.products[0]?.isCurrent).toBe(true);
   expect(probe.props?.products[1]?.href).toBe("https://cloud.example/entry?product=flow");
-  expect(probe.props?.destinations?.find(({ id }) => id === "business-data")).toMatchObject({
+  expect(probe.props?.products[1]?.subItems?.find(({ id }) => id === "business-data")).toMatchObject({
     label: "Business Data & Actions", description: "Workforce module",
     href: "https://cloud.example/products?filter=flow&destination=objects",
   });
+  expect(probe.props?.destinations?.find(({ id }) => id === "business-data")).toBeUndefined();
   // S3 visiting account pages -> current page is an untrusted continuation,
   // reusing the existing encoder. Product switching and logout transport none.
   for (const id of ["home", "billing", "settings"]) {

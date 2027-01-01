@@ -442,7 +442,7 @@ mod tests {
         snapshot.recompute_fingerprint().unwrap();
         let adapters = ChildExecutionAdapters {
             web_fetch: Some(Arc::new(awaken_ext_builtin_tools::WebFetchPlugin::new(
-                awaken_ext_builtin_tools::WebSearchProviderRegistry::builtins(),
+                awaken_ext_builtin_tools::WebSearchProviderRegistry::builtins_for_loopback_tests(),
                 None,
             ))),
             ..Default::default()

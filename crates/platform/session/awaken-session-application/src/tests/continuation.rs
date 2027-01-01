@@ -1015,6 +1015,81 @@ async fn due_idle_environment_suspends_once_in_order() {
 }
 
 #[tokio::test]
+async fn per_session_idle_suspend_override_drives_real_continuation_before_env_default() {
+    // Cause/effect table (P0-1):
+    // Environment frozen default is 600s (`checkpoint_after_secs = 600`), idle_since = 1_000ms.
+    // Per-Session override sets `idle_suspend_after_secs = 30`.
+    // - At now = 30_999ms (+29.999s): reconcile stays Resident, 0 quiesce/checkpoint effects.
+    // - At now = 31_000ms (+30.000s, 570s BEFORE Env default): reconcile drives the real
+    //   Quiesce -> Checkpoint -> PrepareSourceRelease -> DisposeSource -> Hibernated saga.
+    let repo = Arc::new(
+        awaken_session_store::SqliteManagedSessionRepository::open_in_memory()
+            .await
+            .unwrap(),
+    );
+    let mut session = generated_session("suspend-per-session-override");
+    if let awaken_session_configuration_contract::SessionBaselineState::Frozen(ref mut baseline) =
+        session.baseline
+    {
+        baseline.environment.idle_retention.checkpoint_after_secs = 600;
+        baseline.environment.idle_retention.retention_secs = 3_600;
+    }
+    if let awaken_session_contract::SessionEnvironmentState::Resident {
+        ref mut idle_since_unix_ms,
+        ..
+    } = session.environment
+    {
+        *idle_since_unix_ms = Some(1_000);
+    }
+    create(repo.as_ref(), session).await;
+
+    let runtime = Arc::new(ContinuationRuntime::default());
+    let app = application_with_runtime(
+        runtime.clone(),
+        repo.clone(),
+        Arc::new(RecordingEnvironmentSource::default()),
+    );
+    let id = SessionId::from("suspend-per-session-override");
+
+    let snap = app
+        .continuations
+        .patch_session_retention(
+            "workspace",
+            &id,
+            awaken_session_contract::SessionRetentionPolicyPatch::new(Some(Some(30)), None, None),
+        )
+        .await
+        .expect("apply per-session suspend override");
+    assert_eq!(snap.effective_idle_suspend_after_secs, Some(30));
+
+    // T_due - 1ms: still Resident, zero effects.
+    app.continuations
+        .reconcile_environment_continuation(&id, 30_999)
+        .await
+        .unwrap();
+    assert_eq!(runtime.quiesces.load(Ordering::SeqCst), 0);
+    assert_eq!(runtime.checkpoints.load(Ordering::SeqCst), 0);
+    assert!(matches!(
+        repo.get(&id).await.unwrap().environment,
+        awaken_session_contract::SessionEnvironmentState::Resident { .. }
+    ));
+
+    // T_due (31_000ms): per-Session override drives full hibernation 570s before Env default.
+    app.continuations
+        .reconcile_environment_continuation(&id, 31_000)
+        .await
+        .unwrap();
+    assert_eq!(runtime.quiesces.load(Ordering::SeqCst), 1);
+    assert_eq!(runtime.checkpoints.load(Ordering::SeqCst), 1);
+    assert_eq!(runtime.preparations.load(Ordering::SeqCst), 1);
+    assert_eq!(runtime.disposals.load(Ordering::SeqCst), 1);
+    assert!(matches!(
+        repo.get(&id).await.unwrap().environment,
+        awaken_session_contract::SessionEnvironmentState::Hibernated { .. }
+    ));
+}
+
+#[tokio::test]
 async fn explicit_suspend_hibernates_before_idle_deadline_and_auto_restores_on_next_turn() {
     // Cause/effect decision table for explicit backend suspend:
     // E1 Resident idle session BEFORE its idle timer expires -> passive reconcile

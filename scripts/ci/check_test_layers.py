@@ -178,11 +178,11 @@ def validate(value: dict, root: Path = ROOT) -> None:
     scale = by_id["dispatch-scale"]["entry"]["argv"]
     if "--ignored" not in scale or "--nocapture" in scale or "--show-output" not in scale:
         raise ValueError("scale must execute ignored observations with captured output")
-    validate_scale_inventory(value, (root / "crates/platform/dispatch/awaken-dispatch/tests/dispatch_claim_perf.rs")
+    validate_scale_inventory(value, (root / "crates/platform/dispatch/awaken-dispatch-store/tests/dispatch_claim_perf.rs")
                              .read_text(encoding="utf-8"))
     # Inspect the source inventory, not compiler inventory. In particular, a
     # fourth live lifecycle case must not disappear behind the old three-case plan.
-    notify = root / "crates/platform/dispatch/awaken-dispatch/tests/pg_notify_wake.rs"
+    notify = root / "crates/platform/dispatch/awaken-dispatch-store/tests/pg_notify_wake.rs"
     notify_names = set(re.findall(r"#\[tokio::test[^\]]*\]\s*async fn (\w+)\(", notify.read_text(encoding="utf-8")))
     if {case["name"] for case in by_id["pg-notify"]["cases"]} != notify_names:
         raise ValueError("PgNotify source test inventory drifted")
@@ -294,7 +294,7 @@ class MatrixTests(unittest.TestCase):
 
     def test_a_new_unregistered_source_measurement_cannot_pass(self):
         value = self.fixture()
-        source = (ROOT / "crates/platform/dispatch/awaken-dispatch/tests/dispatch_claim_perf.rs").read_text(encoding="utf-8")
+        source = (ROOT / "crates/platform/dispatch/awaken-dispatch-store/tests/dispatch_claim_perf.rs").read_text(encoding="utf-8")
         source += '\n#[tokio::test]\n#[ignore = "explicit native scale fixture"]\nasync fn new_unregistered_measurement() {}\n'
         with self.assertRaisesRegex(ValueError, "new_unregistered_measurement"):
             validate_scale_inventory(value, source)
@@ -323,7 +323,7 @@ class MatrixTests(unittest.TestCase):
 
     def test_removing_an_ignore_attribute_cannot_reclassify_a_measurement_silently(self):
         value = self.fixture()
-        source = (ROOT / "crates/platform/dispatch/awaken-dispatch/tests/dispatch_claim_perf.rs").read_text(encoding="utf-8")
+        source = (ROOT / "crates/platform/dispatch/awaken-dispatch-store/tests/dispatch_claim_perf.rs").read_text(encoding="utf-8")
         original = '#[ignore = "requires a live PostgreSQL fixture and intentionally creates a large queue"]'
         self.assertIn(original, source)
         with self.assertRaisesRegex(ValueError, "ignored classification"):

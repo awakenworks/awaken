@@ -360,7 +360,7 @@ mod recovery_tests {
         // can replace the two owners. No mock Applied fact, test state machine,
         // deadline extension, retry loop or extra receipt store participates.
         let clock = awaken_time::system_clock();
-        let dispatch = awaken_dispatch::SqliteDispatchStore::open_in_memory(clock.clone())
+        let dispatch = awaken_dispatch_store::SqliteDispatchStore::open_in_memory(clock.clone())
             .await
             .unwrap();
         let commit = awaken_store_inmem::MemoryCommitCoordinator::new(clock);

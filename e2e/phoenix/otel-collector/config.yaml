@@ -1,7 +1,9 @@
-# OTel Collector: receive OTLP from the Awaken server and fan the trace stream out
-# to both Phoenix (GenAI-native) and Jaeger (general span view), so one run's tree
-# is visible in each. `network_mode: host` on the collector means these 127.0.0.1
-# targets reach the other containers' published host ports.
+# OTel Collector: receive OTLP traces, metrics, and logs from Awaken and fan out:
+#   - traces  -> Arize Phoenix (GenAI-native UI) + GreptimeDB (SQL trace storage)
+#   - metrics -> GreptimeDB (SQL time-series storage)
+#   - logs    -> GreptimeDB (SQL log storage)
+# `network_mode: host` on the collector means these 127.0.0.1 targets reach the
+# other containers' published host ports directly.
 receivers:
   otlp:
     protocols:
@@ -11,17 +13,43 @@ receivers:
         endpoint: 0.0.0.0:4318
 
 processors:
-  batch: {}
+  batch:
+    timeout: 200ms
 
 exporters:
   otlphttp/phoenix:
     endpoint: http://127.0.0.1:6006
-  otlphttp/jaeger:
-    endpoint: http://127.0.0.1:14318
+  otlphttp/greptimedb_traces:
+    endpoint: http://127.0.0.1:4000/v1/otlp
+    headers:
+      x-greptime-db-name: public
+      x-greptime-pipeline-name: greptime_trace_v2
+    tls:
+      insecure: true
+  otlphttp/greptimedb_metrics:
+    endpoint: http://127.0.0.1:4000/v1/otlp
+    headers:
+      x-greptime-db-name: public
+    tls:
+      insecure: true
+  otlphttp/greptimedb_logs:
+    endpoint: http://127.0.0.1:4000/v1/otlp
+    headers:
+      x-greptime-db-name: public
+    tls:
+      insecure: true
 
 service:
   pipelines:
     traces:
       receivers: [otlp]
       processors: [batch]
-      exporters: [otlphttp/phoenix, otlphttp/jaeger]
+      exporters: [otlphttp/phoenix, otlphttp/greptimedb_traces]
+    metrics:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [otlphttp/greptimedb_metrics]
+    logs:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [otlphttp/greptimedb_logs]

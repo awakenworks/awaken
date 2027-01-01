@@ -28,15 +28,32 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use tokio::sync::mpsc;
 use tokio_stream::StreamExt;
-use tokio_stream::wrappers::UnboundedReceiverStream;
+use tokio_stream::wrappers::ReceiverStream;
 
 use awaken_runtime_contract::runs::scope::{
-    PresentedThreadId, ResolvedAgentId, ResolvedResourceId, WorkspaceScope,
+    PresentedThreadId, ResolvedAgentId, ResolvedParentSessionId, ResolvedResourceId, WorkspaceScope,
 };
 use awaken_runtime_contract::runs::{
-    EventForwardingSink, OwnedRuns, Pending, RunError, RunErrorKind, RunMode, RunResume, Runs,
-    StepOutcome, paginate_history,
+    OwnedRuns, Pending, RunError, RunErrorKind, RunMode, RunResume, Runs, StepOutcome,
+    paginate_history,
 };
+
+const AG_UI_LIVE_CHANNEL_CAPACITY: usize = 256;
+
+struct BoundedStreamSink(mpsc::Sender<AgentEvent>);
+
+#[async_trait::async_trait]
+impl StreamSink for BoundedStreamSink {
+    async fn send(
+        &self,
+        event: awaken_agent_contract::stream::Event,
+    ) -> Result<(), awaken_agent_contract::stream::sink::Error> {
+        self.0
+            .send(event.kind)
+            .await
+            .map_err(|_| awaken_agent_contract::stream::sink::Error::Closed)
+    }
+}
 
 use crate::encoder::{AgUiEncoder, encode_history, encode_step};
 use crate::request::{ToolResultInput, process};
@@ -102,7 +119,33 @@ fn router_with_ports(runtime: Runtime, mode: RunMode) -> Router {
             "/v1/ag-ui/threads/{thread_id}/messages",
             get(thread_messages),
         )
+        .route(
+            "/v1/ag-ui/threads/{thread_id}/children",
+            get(thread_children),
+        )
         .with_state((runtime, mode))
+}
+
+async fn thread_children(
+    State((_, mode)): State<RuntimeState>,
+    Path(thread_id): Path<String>,
+    resolved: Option<Extension<ResolvedResourceId>>,
+    Extension(scope): Extension<WorkspaceScope>,
+) -> Response {
+    let session_id = resolved
+        .map(|Extension(thread)| thread.0)
+        .unwrap_or(thread_id);
+    let items = match &mode {
+        RunMode::OwnerScoped(port) => match port
+            .list_child_threads_for_owner(&scope.0, &session_id)
+            .await
+        {
+            Ok(items) => items,
+            Err(error) => return query_error(error),
+        },
+        RunMode::Local => Vec::new(),
+    };
+    Json(serde_json::json!({ "items": items })).into_response()
 }
 
 /// `GET /v1/ag-ui/threads/{id}/messages` — the server-persisted history of a
@@ -110,17 +153,28 @@ fn router_with_ports(runtime: Runtime, mode: RunMode) -> Router {
 /// replays history in each run), so this endpoint lets a client that lost its
 /// state rehydrate from committed truth. Paginated by cursor (`next_page`).
 async fn thread_messages(
-    State((rt, _)): State<RuntimeState>,
+    State((rt, mode)): State<RuntimeState>,
     Path(thread_id): Path<String>,
     resolved: Option<Extension<ResolvedResourceId>>,
+    parent_session: Option<Extension<ResolvedParentSessionId>>,
+    Extension(scope): Extension<WorkspaceScope>,
     Query(params): Query<CursorParams>,
 ) -> Response {
     let thread_id = resolved
         .map(|Extension(thread)| thread.0)
         .unwrap_or(thread_id);
-    let history = match rt.history(&thread_id).await {
-        Ok(history) => history,
-        Err(error) => return query_error(error),
+    let history = match (parent_session, &mode) {
+        (Some(Extension(parent)), RunMode::OwnerScoped(port)) => match port
+            .history_child_thread_for_owner(&scope.0, &parent.0, &thread_id)
+            .await
+        {
+            Ok(history) => history,
+            Err(error) => return query_error(error),
+        },
+        _ => match rt.history(&thread_id).await {
+            Ok(history) => history,
+            Err(error) => return query_error(error),
+        },
     };
     match paginate_history(&history, params.cursor.as_deref(), params.limit()) {
         // Keep the cursor-page wire shape without a Git-only dependency.
@@ -179,10 +233,11 @@ async fn run_agent_scoped(
 /// A deliberate client Stop uses the existing neutral interrupt command. The
 /// application guard resolves an external Thread only for this exact token.
 async fn interrupt_threaded(
-    State((rt, _)): State<RuntimeState>,
+    State((rt, mode)): State<RuntimeState>,
     Path(thread_id): Path<String>,
     resolved: Option<Extension<ResolvedResourceId>>,
-    _owner: Extension<WorkspaceScope>,
+    parent_session: Option<Extension<ResolvedParentSessionId>>,
+    owner: Extension<WorkspaceScope>,
 ) -> Response {
     let thread = resolved
         .map(|Extension(thread)| thread.0)
@@ -190,7 +245,14 @@ async fn interrupt_threaded(
     if thread.trim().is_empty() {
         return query_error(RunError::bad_request("thread id is required"));
     }
-    match rt.stop(&thread).await {
+    let result = match (parent_session, &mode) {
+        (Some(Extension(parent)), RunMode::OwnerScoped(port)) => {
+            port.stop_child_thread_for_owner(&owner.0.0, &parent.0, &thread)
+                .await
+        }
+        _ => rt.stop(&thread).await,
+    };
+    match result {
         Ok(receipt) => (StatusCode::ACCEPTED, Json(receipt)).into_response(),
         Err(error) => query_error(error),
     }
@@ -304,14 +366,12 @@ fn stream_turn(
         runtime: thread,
         presented: wire_thread,
     } = threads;
-    let (out_tx, out_rx) = mpsc::unbounded_channel::<String>();
+    const AG_UI_SSE_CHANNEL_CAPACITY: usize = 256;
+    const AG_UI_KEEP_ALIVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
+    let (out_tx, out_rx) = mpsc::channel::<String>(AG_UI_SSE_CHANNEL_CAPACITY);
     tokio::spawn(async move {
-        let (live_tx, mut live_rx) = mpsc::unbounded_channel::<AgentEvent>();
-        let sink: Arc<dyn StreamSink> = Arc::new(EventForwardingSink::new(move |event| {
-            live_tx
-                .send(event)
-                .map_err(|_| awaken_agent_contract::stream::sink::Error::Closed)
-        }));
+        let (live_tx, mut live_rx) = mpsc::channel::<AgentEvent>(AG_UI_LIVE_CHANNEL_CAPACITY);
+        let sink: Arc<dyn StreamSink> = Arc::new(BoundedStreamSink(live_tx));
         // One transcoder instance for both tiers (ADR-0058 Axis 9): live `delta()`
         // for increments + `fact(RunStarted)` to open the stream. The authoritative
         // the end comes from the committed tail, not the live channel (G10/G13).
@@ -322,7 +382,7 @@ fn stream_turn(
         let rt_for_disconnect = rt.clone();
         let disconnect_mode = mode.clone();
         let operation_id = run_id.clone();
-        let turn = tokio::spawn(async move {
+        let mut turn = tokio::spawn(async move {
             match mode {
                 RunMode::OwnerScoped(port) => {
                     port.run_streaming_for_owner(
@@ -341,28 +401,77 @@ fn stream_turn(
                 }
             }
         });
-        while let Some(event) = live_rx.recv().await {
-            let wires = match &event {
-                AgentEvent::Delta(delta) => transcoder.delta(delta),
-                AgentEvent::Fact(fact @ Fact::RunStarted) => transcoder.fact(fact),
-                AgentEvent::Fact(_) => Vec::new(),
-            };
-            for wire in wires {
-                if out_tx.send(sse_line(&wire)).is_err() {
-                    let _ = disconnect_mode
-                        .on_stream_disconnect(rt_for_disconnect.as_ref(), &close_thread)
-                        .await;
-                    return;
+        let mut keep_alive = tokio::time::interval(AG_UI_KEEP_ALIVE_INTERVAL);
+        keep_alive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        keep_alive.tick().await;
+        let mut disconnected = false;
+        let mut live_closed = false;
+        let mut turn_result = None;
+        'live: loop {
+            if disconnected || (live_closed && turn_result.is_some()) {
+                break;
+            }
+            tokio::select! {
+                biased;
+                _ = out_tx.closed() => {
+                    disconnected = true;
+                    break 'live;
+                }
+                event = live_rx.recv(), if !live_closed => match event {
+                    Some(event) => {
+                        let wires = match &event {
+                            AgentEvent::Delta(delta) => transcoder.delta(delta),
+                            AgentEvent::Fact(fact @ Fact::RunStarted) => transcoder.fact(fact),
+                            AgentEvent::Fact(_) => Vec::new(),
+                        };
+                        for wire in wires {
+                            if out_tx.send(sse_line(&wire)).await.is_err() {
+                                disconnected = true;
+                                break 'live;
+                            }
+                        }
+                    }
+                    None => live_closed = true,
+                },
+                result = &mut turn, if turn_result.is_none() => {
+                    turn_result = Some(result);
+                    while let Ok(event) = live_rx.try_recv() {
+                        let wires = match &event {
+                            AgentEvent::Delta(delta) => transcoder.delta(delta),
+                            AgentEvent::Fact(fact @ Fact::RunStarted) => transcoder.fact(fact),
+                            AgentEvent::Fact(_) => Vec::new(),
+                        };
+                        for wire in wires {
+                            if out_tx.send(sse_line(&wire)).await.is_err() {
+                                disconnected = true;
+                                break 'live;
+                            }
+                        }
+                    }
+                    live_closed = true;
+                }
+                _ = keep_alive.tick() => {
+                    if out_tx.send(": keep-alive\n\n".to_string()).await.is_err() {
+                        disconnected = true;
+                        break 'live;
+                    }
                 }
             }
         }
-        let close = match turn.await {
+        drop(live_rx);
+        if disconnected {
+            let _ = disconnect_mode
+                .on_stream_disconnect(rt_for_disconnect.as_ref(), &close_thread)
+                .await;
+            return;
+        }
+        let close = match turn_result.expect("turn completes before stream closes") {
             Ok(Ok(outcome)) => transcoder.complete(&outcome),
             Ok(Err(err)) => transcoder.fail_with_code(err.code, err.message),
             Err(_) => transcoder.fail("turn task cancelled"),
         };
         for event in close {
-            if out_tx.send(sse_line(&event)).is_err() {
+            if out_tx.send(sse_line(&event)).await.is_err() {
                 return;
             }
         }
@@ -433,12 +542,23 @@ fn to_resume(content: &str, error: Option<&str>, pending: &Pending) -> RunResume
     }
 }
 
-/// The AG-UI SSE response headers.
-fn sse_headers() -> [(header::HeaderName, HeaderValue); 1] {
-    [(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("text/event-stream"),
-    )]
+/// The AG-UI SSE response headers (including anti-caching and reverse-proxy
+/// anti-buffering so Nginx/Ingress flushes events without hoarding chunks).
+fn sse_headers() -> [(header::HeaderName, HeaderValue); 3] {
+    [
+        (
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/event-stream"),
+        ),
+        (
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("no-cache, no-transform"),
+        ),
+        (
+            header::HeaderName::from_static("x-accel-buffering"),
+            HeaderValue::from_static("no"),
+        ),
+    ]
 }
 
 /// Frame one AG-UI event as an SSE data line (`data: <json>\n\n`).
@@ -449,8 +569,8 @@ fn sse_line(event: &AgUiEvent) -> String {
 
 /// A chunked SSE body fed from `out_rx`: each frame flushes as the producer
 /// sends it, so an AG-UI client sees the run progress live.
-fn stream_response(out_rx: mpsc::UnboundedReceiver<String>) -> Response {
-    let stream = UnboundedReceiverStream::new(out_rx).map(Ok::<String, Infallible>);
+fn stream_response(out_rx: mpsc::Receiver<String>) -> Response {
+    let stream = ReceiverStream::new(out_rx).map(Ok::<String, Infallible>);
     (StatusCode::OK, sse_headers(), Body::from_stream(stream)).into_response()
 }
 
@@ -539,5 +659,95 @@ mod tests {
             r,
             RunResume::Permission(PermissionDecision::Deny { reason: Some(n) }) if n == "not permitted"
         ));
+    }
+
+    #[tokio::test]
+    async fn disconnecting_ag_ui_stream_while_turn_is_silent_triggers_interrupt_immediately() {
+        use async_trait::async_trait;
+        use tokio::sync::Notify;
+
+        struct SilentBlockingRuns {
+            started: Arc<Notify>,
+            interrupted: Arc<Notify>,
+        }
+
+        #[async_trait]
+        impl Runs for SilentBlockingRuns {
+            async fn run(
+                &self,
+                _operation_id: &str,
+                _thread: &str,
+                _agent: Option<String>,
+                _messages: Vec<Message>,
+            ) -> Result<StepOutcome, RunError> {
+                unreachable!()
+            }
+
+            async fn run_streaming(
+                &self,
+                _operation_id: &str,
+                _thread: &str,
+                _agent: Option<String>,
+                _messages: Vec<Message>,
+                _sink: Arc<dyn StreamSink>,
+            ) -> Result<StepOutcome, RunError> {
+                self.started.notify_one();
+                std::future::pending::<Result<StepOutcome, RunError>>().await
+            }
+
+            async fn resume(
+                &self,
+                _operation_id: &str,
+                _thread: &str,
+                _tool_use_id: &str,
+                _resume: RunResume,
+            ) -> Result<StepOutcome, RunError> {
+                unreachable!()
+            }
+
+            async fn interrupt(&self, _thread: &str) -> Result<(), RunError> {
+                self.interrupted.notify_one();
+                Ok(())
+            }
+
+            async fn pending(&self, _thread: &str) -> Result<Option<Pending>, RunError> {
+                Ok(None)
+            }
+
+            async fn history(&self, _thread: &str) -> Result<Vec<Message>, RunError> {
+                Ok(Vec::new())
+            }
+
+            fn model(&self) -> String {
+                "silent".into()
+            }
+        }
+
+        let started = Arc::new(Notify::new());
+        let interrupted = Arc::new(Notify::new());
+        let rt: Runtime = Arc::new(SilentBlockingRuns {
+            started: Arc::clone(&started),
+            interrupted: Arc::clone(&interrupted),
+        });
+        let response = stream_turn(
+            rt,
+            RunMode::Local,
+            ThreadIds {
+                runtime: "thr-silent".into(),
+                presented: "thr-silent".into(),
+            },
+            "run-silent".into(),
+            None,
+            Vec::new(),
+            "ws".into(),
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(5), started.notified())
+            .await
+            .expect("silent turn started");
+        // Drop the SSE response before ANY live token is emitted.
+        drop(response);
+        tokio::time::timeout(std::time::Duration::from_secs(5), interrupted.notified())
+            .await
+            .expect("AG-UI must detect client disconnect immediately even when turn is silent");
     }
 }

@@ -23,34 +23,164 @@ pub(super) async fn insert_archive(
     archive: RunArchive,
 ) -> Result<(), Error> {
     let sequence = encode_authority(sequence)?;
-    if let Some(activation) = archive.activation {
-        sqlx::query("INSERT INTO runtime_run_activation (scope_id, session_id, thread_id, run_id, first_commit_sequence, data) VALUES ($1, $2, $3, $4, $5, $6)")
-            .bind(&archive.scope_id).bind(&archive.session_id)
-            .bind(&commit.thread_id.0).bind(&commit.run_id().0)
-            .bind(sequence).bind(Json(activation))
-            .execute(&mut *tx).await.map_err(reject)?;
+    match (archive.activation, archive.session_context) {
+        (Some(activation), Some(context)) => {
+            sqlx::query(
+                "WITH act AS ( \
+                     INSERT INTO runtime_run_activation \
+                         (scope_id, session_id, thread_id, run_id, first_commit_sequence, data) \
+                     VALUES ($1, $2, $3, $4, $5, $6) \
+                 ) \
+                 INSERT INTO runtime_session_execution_segment \
+                     (scope_id, session_id, thread_id, run_id, commit_sequence, data) \
+                 SELECT $1, $2, $3, $4, $5, $7::jsonb \
+                 WHERE $7::jsonb IS DISTINCT FROM ( \
+                     SELECT data FROM runtime_session_execution_segment \
+                     WHERE scope_id = $1 AND session_id = $2 AND thread_id = $3 AND run_id = $4 \
+                     ORDER BY commit_sequence DESC LIMIT 1 \
+                 )",
+            )
+            .bind(&archive.scope_id)
+            .bind(&archive.session_id)
+            .bind(&commit.thread_id.0)
+            .bind(&commit.run_id().0)
+            .bind(sequence)
+            .bind(Json(activation))
+            .bind(Json(context))
+            .execute(tx)
+            .await
+            .map_err(reject)?;
+        }
+        (Some(activation), None) => {
+            sqlx::query("INSERT INTO runtime_run_activation (scope_id, session_id, thread_id, run_id, first_commit_sequence, data) VALUES ($1, $2, $3, $4, $5, $6)")
+                .bind(&archive.scope_id).bind(&archive.session_id)
+                .bind(&commit.thread_id.0).bind(&commit.run_id().0)
+                .bind(sequence).bind(Json(activation))
+                .execute(tx).await.map_err(reject)?;
+        }
+        (None, Some(context)) => {
+            sqlx::query(
+                "INSERT INTO runtime_session_execution_segment \
+                     (scope_id, session_id, thread_id, run_id, commit_sequence, data) \
+                 SELECT $1, $2, $3, $4, $5, $6::jsonb \
+                 WHERE $6::jsonb IS DISTINCT FROM ( \
+                     SELECT data FROM runtime_session_execution_segment \
+                     WHERE scope_id = $1 AND session_id = $2 AND thread_id = $3 AND run_id = $4 \
+                     ORDER BY commit_sequence DESC LIMIT 1 \
+                 )",
+            )
+            .bind(&archive.scope_id)
+            .bind(&archive.session_id)
+            .bind(&commit.thread_id.0)
+            .bind(&commit.run_id().0)
+            .bind(sequence)
+            .bind(Json(context))
+            .execute(tx)
+            .await
+            .map_err(reject)?;
+        }
+        (None, None) => {}
     }
-    if let Some(context) = archive.session_context {
-        sqlx::query(
-            "INSERT INTO runtime_session_execution_segment
-                 (scope_id, session_id, thread_id, run_id, commit_sequence, data)
-             SELECT $1, $2, $3, $4, $5, $6::jsonb
-             WHERE $6::jsonb IS DISTINCT FROM (
-                 SELECT data FROM runtime_session_execution_segment
-                 WHERE scope_id = $1 AND session_id = $2 AND thread_id = $3 AND run_id = $4
-                 ORDER BY commit_sequence DESC LIMIT 1
-             )",
-        )
-        .bind(&archive.scope_id)
-        .bind(&archive.session_id)
-        .bind(&commit.thread_id.0)
-        .bind(&commit.run_id().0)
-        .bind(sequence)
-        .bind(Json(context))
-        .execute(tx)
-        .await
-        .map_err(reject)?;
+    Ok(())
+}
+
+#[derive(serde::Serialize)]
+struct BatchActivationRow {
+    scope_id: String,
+    session_id: String,
+    thread_id: String,
+    run_id: String,
+    first_commit_sequence: i64,
+    data: serde_json::Value,
+}
+
+#[derive(serde::Serialize)]
+struct BatchSegmentRow {
+    scope_id: String,
+    session_id: String,
+    thread_id: String,
+    run_id: String,
+    commit_sequence: i64,
+    data: serde_json::Value,
+}
+
+pub(super) async fn insert_archives_batch(
+    tx: &mut PgConnection,
+    entries: Vec<(&ThreadCommit, u64, RunArchive)>,
+) -> Result<(), Error> {
+    let mut activations = Vec::new();
+    let mut segments = Vec::new();
+    for (commit, sequence, archive) in entries {
+        let sequence = encode_authority(sequence)?;
+        if let Some(activation) = archive.activation {
+            activations.push(BatchActivationRow {
+                scope_id: archive.scope_id.clone(),
+                session_id: archive.session_id.clone(),
+                thread_id: commit.thread_id.0.clone(),
+                run_id: commit.run_id().0.clone(),
+                first_commit_sequence: sequence,
+                data: activation,
+            });
+        }
+        if let Some(context) = archive.session_context {
+            segments.push(BatchSegmentRow {
+                scope_id: archive.scope_id,
+                session_id: archive.session_id,
+                thread_id: commit.thread_id.0.clone(),
+                run_id: commit.run_id().0.clone(),
+                commit_sequence: sequence,
+                data: context,
+            });
+        }
     }
+    if activations.is_empty() && segments.is_empty() {
+        return Ok(());
+    }
+    sqlx::query(
+        "WITH act AS ( \
+             INSERT INTO runtime_run_activation \
+                 (scope_id, session_id, thread_id, run_id, first_commit_sequence, data) \
+             SELECT \
+                 entry.value->>'scope_id', \
+                 entry.value->>'session_id', \
+                 entry.value->>'thread_id', \
+                 entry.value->>'run_id', \
+                 (entry.value->>'first_commit_sequence')::bigint, \
+                 entry.value->'data' \
+             FROM jsonb_array_elements($1::jsonb) WITH ORDINALITY AS entry(value, ordinal) \
+             ORDER BY entry.ordinal \
+         ) \
+         INSERT INTO runtime_session_execution_segment \
+             (scope_id, session_id, thread_id, run_id, commit_sequence, data) \
+         SELECT \
+             seg.scope_id, seg.session_id, seg.thread_id, seg.run_id, seg.commit_sequence, seg.data \
+         FROM ( \
+             SELECT \
+                 entry.value->>'scope_id' AS scope_id, \
+                 entry.value->>'session_id' AS session_id, \
+                 entry.value->>'thread_id' AS thread_id, \
+                 entry.value->>'run_id' AS run_id, \
+                 (entry.value->>'commit_sequence')::bigint AS commit_sequence, \
+                 entry.value->'data' AS data, \
+                 entry.ordinal AS ord \
+             FROM jsonb_array_elements($2::jsonb) WITH ORDINALITY AS entry(value, ordinal) \
+         ) seg \
+         WHERE seg.data IS DISTINCT FROM ( \
+             SELECT existing.data FROM runtime_session_execution_segment existing \
+             WHERE existing.scope_id = seg.scope_id \
+               AND existing.session_id = seg.session_id \
+               AND existing.thread_id = seg.thread_id \
+               AND existing.run_id = seg.run_id \
+             ORDER BY existing.commit_sequence DESC \
+             LIMIT 1 \
+         ) \
+         ORDER BY seg.ord",
+    )
+    .bind(Json(&activations))
+    .bind(Json(&segments))
+    .execute(tx)
+    .await
+    .map_err(reject)?;
     Ok(())
 }
 

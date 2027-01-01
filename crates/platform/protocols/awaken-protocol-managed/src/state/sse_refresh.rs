@@ -77,7 +77,9 @@ impl SessionSseRefresh {
         let now = mono::now();
         let elapsed = now.duration_since(self.entry.started);
         let remaining = PERIOD - Duration::from_nanos(u64::from(elapsed.subsec_nanos()));
-        tokio::time::interval_at(now + remaining, PERIOD)
+        let mut interval = tokio::time::interval_at(now + remaining, PERIOD);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        interval
     }
 
     pub(crate) async fn initial(&self, state: &ManagedState) -> Observation {

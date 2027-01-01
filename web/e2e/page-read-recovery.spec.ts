@@ -66,7 +66,7 @@ test("Session destinations are ordinary keyboard-focusable links", async ({ page
   await page.route(/\/v1(?:\/workspaces\/[^/]+)?\/sessions(?:\?|$)/, route => route.fulfill({ json: { data: [{ id: "session-with-evidence", type: "session", title: "Review customer notes", status: "idle", agent: { id: "reviewer", name: "Reviewer" } }], has_more: false } }));
   await page.goto("/w/default/sessions");
   const link = page.getByRole("link", { name: "Review customer notes", exact: true });
-  await expect(link).toHaveAttribute("href", "/w/default/sessions/session-with-evidence");
+  await expect(link).toHaveAttribute("href", "/w/default/sessions/session-with-evidence?from=sessions");
   await link.focus(); await expect(link).toBeFocused();
 });
 

@@ -1,12 +1,18 @@
+// @formal surface requirement=model.routing.exact_binding
+// @formal reason: Console DTO aliases over generated model-config contract; Rust schemars and server remain authoritative.
 // Console aliases over the generated management-plane contract. Rust schemars
 // output in contracts/model-config.d.ts is the single wire-type authority; this
 // module only preserves the concise names already used by the UI.
 
 import type * as Contract from "../../../../contracts/model-config";
 
+import type { PermissionCapabilityView } from "./types";
+
 export type ApiDialect = Contract.APIDialect;
 export type CatalogSyncResult = Contract.CatalogSyncResult;
-export type ConfigCapabilitiesView = Contract.ConfigCapabilitiesView;
+export type ConfigCapabilitiesView = Contract.ConfigCapabilitiesView & {
+  permission?: PermissionCapabilityView;
+};
 export type ExecutableModelOption = Contract.ExecutableModelOption;
 export type ModelAttributes = Contract.ModelAttributes;
 export type ModelTarget = Contract.ModelTarget;

@@ -31,8 +31,10 @@
     )
 )]
 
+mod batch;
 mod queries;
 mod recovery;
+pub use batch::{BatchCommitItem, supports_batch_commit};
 pub use recovery::ClaimedPostgresReads;
 
 use std::collections::HashMap;
@@ -108,6 +110,62 @@ fn dense_commit_sequence_successor(last: i64) -> Result<u64, Error> {
     last.checked_add(1)
         .map(StoredU64::domain_value)
         .map_err(|error| Error::Rejected(error.to_string()))
+}
+
+const SINGLE_CTE_MAX_ITEMS: usize = 256;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CommitWriteStrategy {
+    SingleCte,
+    Chunked,
+}
+
+impl CommitWriteStrategy {
+    fn select(has_receipt: bool, messages: usize, state_commands: usize, events: usize) -> Self {
+        if has_receipt
+            && messages <= SINGLE_CTE_MAX_ITEMS
+            && state_commands <= SINGLE_CTE_MAX_ITEMS
+            && events <= SINGLE_CTE_MAX_ITEMS
+        {
+            Self::SingleCte
+        } else {
+            Self::Chunked
+        }
+    }
+}
+
+enum CommitWaitingAction<'a> {
+    Upsert(&'a ResumeTicket),
+    Clear,
+}
+
+impl<'a> CommitWaitingAction<'a> {
+    fn from_commit(commit: &'a ThreadCommit) -> Result<Self, Error> {
+        if matches!(commit.run_state(), RunState::Awaiting) {
+            commit
+                .resume_ticket()
+                .map(Self::Upsert)
+                .ok_or_else(|| Error::Rejected("awaiting commit missing resume ticket".into()))
+        } else {
+            Ok(Self::Clear)
+        }
+    }
+}
+
+#[cfg(kani)]
+/// @obligation store_history.commits_form_one_dense_stable_global_order
+#[kani::proof]
+fn commit_write_strategy_selects_single_cte_only_within_bounds() {
+    let has_receipt: bool = kani::any();
+    let messages: usize = kani::any();
+    let state_commands: usize = kani::any();
+    let events: usize = kani::any();
+    let strategy = CommitWriteStrategy::select(has_receipt, messages, state_commands, events);
+    let expected_single = has_receipt
+        && messages <= SINGLE_CTE_MAX_ITEMS
+        && state_commands <= SINGLE_CTE_MAX_ITEMS
+        && events <= SINGLE_CTE_MAX_ITEMS;
+    assert_eq!(strategy == CommitWriteStrategy::SingleCte, expected_single);
 }
 
 #[cfg(kani)]
@@ -614,6 +672,21 @@ impl PostgresCommitCoordinator {
             .await
             .map(|(receipt, _)| receipt)
     }
+
+    /// Publish a coalesced batch of distinct-thread operations in one shared
+    /// PostgreSQL transaction, one `LOCK TABLE runtime_commit`, and one WAL
+    /// fsync while preserving per-item admission isolation and dense gap-free
+    /// global commit order.
+    pub async fn commit_operations_batch_in_transaction(
+        &self,
+        tx: Transaction<'_, Postgres>,
+        items: Vec<BatchCommitItem>,
+    ) -> Result<Vec<Result<CommitReceipt, PostgresCommitFailure>>, PostgresCommitFailure> {
+        for item in &items {
+            self.require_projection_thread(&item.operation.commit.thread_id)?;
+        }
+        batch::persist_commit_operations_batch(tx, items).await
+    }
 }
 
 async fn persist_commit_operation(
@@ -629,8 +702,52 @@ async fn persist_commit_operation(
     let operation_ordinal = i64::try_from(operation.operation_id.ordinal).map_err(|_| {
         Error::Rejected("commit operation ordinal exceeds backend range".to_string())
     })?;
-    let current_version = lock_thread_version(&mut tx, &operation.commit.thread_id).await?;
-    let existing = load_receipt(&mut tx, operation).await?;
+    let row = sqlx::query(
+        "WITH locked AS MATERIALIZED ( \
+             SELECT pg_advisory_xact_lock(hashtextextended($1, 0)) \
+         ) \
+         SELECT \
+             (SELECT COUNT(*) FROM runtime_commit WHERE thread_id = $1) AS current_version, \
+             (SELECT COUNT(*) FROM runtime_commit WHERE run_id = $2) AS current_ordinal, \
+             r.thread_id AS receipt_thread_id, \
+             r.payload_hash AS receipt_payload_hash, \
+             r.commit_sequence AS receipt_commit_sequence, \
+             r.thread_version AS receipt_thread_version \
+         FROM locked \
+         LEFT JOIN runtime_commit_receipt r \
+           ON r.operation_run_id = $2 AND r.operation_ordinal = $3",
+    )
+    .bind(&operation.commit.thread_id.0)
+    .bind(&operation.operation_id.run_id.0)
+    .bind(operation_ordinal)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(reject)?;
+    let existing = match row
+        .try_get::<Option<String>, _>("receipt_thread_id")
+        .map_err(reject)?
+    {
+        Some(thread_id) => Some((
+            ThreadId(thread_id),
+            CommitReceipt {
+                operation_id: operation.operation_id.clone(),
+                commit_sequence: decode_authority(
+                    row.try_get::<i64, _>("receipt_commit_sequence")
+                        .map_err(reject)?,
+                )?,
+                thread_version: decode_authority(
+                    row.try_get::<i64, _>("receipt_thread_version")
+                        .map_err(reject)?,
+                )?,
+                payload_hash: CommitPayloadHash(
+                    row.try_get::<String, _>("receipt_payload_hash")
+                        .map_err(reject)?,
+                ),
+                duplicate: true,
+            },
+        )),
+        None => None,
+    };
     if let Some(receipt) = replay_commit_operation_receipt(
         operation,
         existing
@@ -642,37 +759,25 @@ async fn persist_commit_operation(
     }
     require_commit_operation_payload_hash(operation)
         .map_err(|error| Error::Rejected(error.to_string()))?;
-    let current_ordinal: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM runtime_commit WHERE run_id = $1")
-            .bind(&operation.operation_id.run_id.0)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(reject)?;
-    let current_ordinal = decode_authority(current_ordinal)?;
+    let current_version =
+        decode_authority(row.try_get::<i64, _>("current_version").map_err(reject)?)?;
+    let current_ordinal =
+        decode_authority(row.try_get::<i64, _>("current_ordinal").map_err(reject)?)?;
     let thread_version =
         admit_commit_operation_append(operation, current_version, current_ordinal)?;
-    let (next, committed_events) = append_commit(&mut tx, &operation.commit).await?;
+    let (next, committed_events) = append_commit_with_metadata(
+        &mut tx,
+        &operation.commit,
+        thread_version,
+        Some((operation_ordinal, &operation.payload_hash.0)),
+    )
+    .await?;
     if let Some(mut archive) = archive {
         if current_ordinal != 0 {
             archive.activation = None;
         }
         replay::insert_archive(&mut tx, &operation.commit, next, archive).await?;
     }
-    set_thread_version(&mut tx, &operation.commit.thread_id, thread_version).await?;
-    sqlx::query(
-        "INSERT INTO runtime_commit_receipt \
-             (operation_run_id, operation_ordinal, thread_id, payload_hash, \
-              commit_sequence, thread_version) VALUES ($1, $2, $3, $4, $5, $6)",
-    )
-    .bind(&operation.operation_id.run_id.0)
-    .bind(operation_ordinal)
-    .bind(&operation.commit.thread_id.0)
-    .bind(&operation.payload_hash.0)
-    .bind(encode_authority(next)?)
-    .bind(encode_authority(thread_version)?)
-    .execute(&mut *tx)
-    .await
-    .map_err(reject)?;
     tx.commit().await.map_err(|error| match error {
         sqlx::Error::Database(_) => PostgresCommitFailure::Rejected(reject(error)),
         _ => PostgresCommitFailure::OutcomeUnknown(error),
@@ -693,24 +798,14 @@ async fn lock_thread_version(
     // One transaction-scoped lock per Thread serializes its CAS without
     // serializing unrelated Threads. The hash may create a harmless false
     // serialization collision, but never a false version conflict.
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-        .bind(&thread_id.0)
-        .execute(&mut **tx)
-        .await
-        .map_err(reject)?;
-    let committed: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM runtime_commit WHERE thread_id = $1")
-            .bind(&thread_id.0)
-            .fetch_one(&mut **tx)
-            .await
-            .map_err(reject)?;
-    sqlx::query(
-        "INSERT INTO runtime_thread_version (thread_id, version) VALUES ($1, $2) \
-         ON CONFLICT (thread_id) DO UPDATE SET version = EXCLUDED.version",
+    let committed: i64 = sqlx::query_scalar(
+        "WITH locked AS MATERIALIZED ( \
+             SELECT pg_advisory_xact_lock(hashtextextended($1, 0)) \
+         ) \
+         SELECT (SELECT COUNT(*) FROM runtime_commit WHERE thread_id = $1) FROM locked",
     )
     .bind(&thread_id.0)
-    .bind(committed)
-    .execute(&mut **tx)
+    .fetch_one(&mut **tx)
     .await
     .map_err(reject)?;
     decode_authority(committed)
@@ -721,63 +816,61 @@ async fn set_thread_version(
     thread_id: &ThreadId,
     version: u64,
 ) -> Result<(), Error> {
-    sqlx::query("UPDATE runtime_thread_version SET version = $2 WHERE thread_id = $1")
-        .bind(&thread_id.0)
-        .bind(encode_authority(version)?)
-        .execute(&mut **tx)
-        .await
-        .map_err(reject)?;
-    Ok(())
-}
-
-async fn load_receipt(
-    tx: &mut Transaction<'_, Postgres>,
-    operation: &CommitOperation,
-) -> Result<Option<(ThreadId, CommitReceipt)>, Error> {
-    let row = sqlx::query(
-        "SELECT thread_id, payload_hash, commit_sequence, thread_version \
-         FROM runtime_commit_receipt \
-         WHERE operation_run_id = $1 AND operation_ordinal = $2",
+    sqlx::query(
+        "INSERT INTO runtime_thread_version (thread_id, version) VALUES ($1, $2) \
+         ON CONFLICT (thread_id) DO UPDATE SET version = EXCLUDED.version",
     )
-    .bind(&operation.operation_id.run_id.0)
-    .bind(encode_authority(operation.operation_id.ordinal)?)
-    .fetch_optional(&mut **tx)
+    .bind(&thread_id.0)
+    .bind(encode_authority(version)?)
+    .execute(&mut **tx)
     .await
     .map_err(reject)?;
-    let Some(row) = row else {
-        return Ok(None);
-    };
-    let thread_id: String = row.try_get("thread_id").map_err(reject)?;
-    let payload_hash: String = row.try_get("payload_hash").map_err(reject)?;
-    Ok(Some((
-        ThreadId(thread_id),
-        CommitReceipt {
-            operation_id: operation.operation_id.clone(),
-            commit_sequence: decode_authority(
-                row.try_get::<i64, _>("commit_sequence").map_err(reject)?,
-            )?,
-            thread_version: decode_authority(
-                row.try_get::<i64, _>("thread_version").map_err(reject)?,
-            )?,
-            payload_hash: CommitPayloadHash(payload_hash),
-            duplicate: true,
-        },
-    )))
+    Ok(())
 }
 
 async fn append_commit(
     tx: &mut Transaction<'_, Postgres>,
     commit: &ThreadCommit,
 ) -> Result<(u64, Vec<EventRecord>), Error> {
+    append_commit_inner(tx, commit, None).await
+}
+
+async fn append_commit_with_metadata(
+    tx: &mut Transaction<'_, Postgres>,
+    commit: &ThreadCommit,
+    thread_version: u64,
+    receipt: Option<(i64, &str)>,
+) -> Result<(u64, Vec<EventRecord>), Error> {
+    append_commit_inner(tx, commit, Some((thread_version, receipt))).await
+}
+
+async fn append_commit_inner(
+    tx: &mut Transaction<'_, Postgres>,
+    commit: &ThreadCommit,
+    version_and_receipt: Option<(u64, Option<(i64, &str)>)>,
+) -> Result<(u64, Vec<EventRecord>), Error> {
     let run_id = commit.run_id();
     let thread_id = &commit.thread_id;
     let run_state = commit.run_state();
-    let existing: Option<Json<RunState>> =
-        sqlx::query_scalar("SELECT phase FROM runtime_run_record WHERE run_id = $1 FOR UPDATE")
-            .bind(&run_id.0)
-            .fetch_optional(&mut **tx)
-            .await
-            .map_err(reject)?;
+    let waiting_action = CommitWaitingAction::from_commit(commit)?;
+
+    // One existing authority owns allocation and append: the transaction locks
+    // the commit table, observes its exact tail and current run phase, then
+    // inserts the successor. A rollback releases both lock and candidate, so no
+    // durable gap can be created by a failed later write.
+    sqlx::query("LOCK TABLE runtime_commit IN SHARE ROW EXCLUSIVE MODE")
+        .execute(&mut **tx)
+        .await
+        .map_err(reject)?;
+    let (last, existing): (i64, Option<Json<RunState>>) = sqlx::query_as(
+        "SELECT COALESCE(MAX(sequence), 0), \
+                (SELECT phase FROM runtime_run_record WHERE run_id = $1) \
+         FROM runtime_commit",
+    )
+    .bind(&run_id.0)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(reject)?;
     if existing
         .as_ref()
         .is_some_and(|Json(state)| !state.permits(&run_state))
@@ -787,33 +880,7 @@ async fn append_commit(
             run_id.0
         )));
     }
-
-    // One existing authority owns allocation and append: the transaction locks
-    // the commit table, observes its exact tail, then inserts the successor.
-    // A rollback releases both the lock and candidate, so no durable gap can be
-    // created by a failed later write.
-    sqlx::query("LOCK TABLE runtime_commit IN SHARE ROW EXCLUSIVE MODE")
-        .execute(&mut **tx)
-        .await
-        .map_err(reject)?;
-    let last: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(sequence), 0) FROM runtime_commit")
-        .fetch_one(&mut **tx)
-        .await
-        .map_err(reject)?;
     let next = dense_commit_sequence_successor(last)?;
-    sqlx::query(
-        "INSERT INTO runtime_commit (sequence, thread_id, run_id, phase) VALUES ($1, $2, $3, $4)",
-    )
-    .bind(encode_authority(next)?)
-    .bind(&thread_id.0)
-    .bind(&run_id.0)
-    .bind(Json(&run_state))
-    .execute(&mut **tx)
-    .await
-    .map_err(reject)?;
-
-    append_ordered_thread_facts(tx, "message", next, thread_id, &commit.messages).await?;
-    append_ordered_thread_facts(tx, "state_command", next, thread_id, &commit.state).await?;
     let mut committed_events = Vec::with_capacity(commit.events.len());
     for (offset, draft) in commit.events.iter().enumerate() {
         let sequence = encode_run_lifecycle_cursor(next, offset)
@@ -826,6 +893,137 @@ async fn append_commit(
             payload: draft.payload.clone(),
         });
     }
+    let next_i64 = encode_authority(next)?;
+    let strategy = CommitWriteStrategy::select(
+        matches!(version_and_receipt, Some((_, Some(_)))),
+        commit.messages.len(),
+        commit.state.len(),
+        committed_events.len(),
+    );
+    if strategy == CommitWriteStrategy::SingleCte
+        && let Some((thread_version, Some((operation_ordinal, payload_hash)))) = version_and_receipt
+    {
+        let thread_version_i64 = encode_authority(thread_version)?;
+        match waiting_action {
+            CommitWaitingAction::Upsert(ticket) => {
+                sqlx::query(
+                    "WITH c AS ( \
+                         INSERT INTO runtime_commit (sequence, thread_id, run_id, phase) \
+                         VALUES ($1, $2, $3, $4) \
+                     ), m AS ( \
+                         INSERT INTO runtime_message (commit_sequence, thread_id, data) \
+                         SELECT $1, $2, entry.value \
+                         FROM jsonb_array_elements($5::jsonb) WITH ORDINALITY AS entry(value, ordinal) \
+                         ORDER BY entry.ordinal \
+                     ), s AS ( \
+                         INSERT INTO runtime_state_command (commit_sequence, thread_id, data) \
+                         SELECT $1, $2, entry.value \
+                         FROM jsonb_array_elements($6::jsonb) WITH ORDINALITY AS entry(value, ordinal) \
+                         ORDER BY entry.ordinal \
+                     ), e AS ( \
+                         INSERT INTO runtime_event (sequence, run_id, kind, payload) \
+                         SELECT (entry.value->>'sequence')::bigint, $3, \
+                                entry.value->'kind', entry.value->'payload' \
+                         FROM jsonb_array_elements($7::jsonb) WITH ORDINALITY AS entry(value, ordinal) \
+                         ORDER BY entry.ordinal \
+                     ), r AS ( \
+                         INSERT INTO runtime_run_record (run_id, thread_id, phase) VALUES ($3, $2, $4) \
+                         ON CONFLICT (run_id) DO UPDATE \
+                         SET thread_id = EXCLUDED.thread_id, phase = EXCLUDED.phase, updated_at = now() \
+                     ), w AS ( \
+                         INSERT INTO runtime_waiting (run_id, ticket) VALUES ($3, $8) \
+                         ON CONFLICT (run_id) DO UPDATE SET ticket = EXCLUDED.ticket \
+                     ), tv AS ( \
+                         INSERT INTO runtime_thread_version (thread_id, version) VALUES ($2, $9) \
+                         ON CONFLICT (thread_id) DO UPDATE SET version = EXCLUDED.version \
+                     ) \
+                     INSERT INTO runtime_commit_receipt \
+                         (operation_run_id, operation_ordinal, thread_id, payload_hash, \
+                          commit_sequence, thread_version) \
+                     VALUES ($3, $10, $2, $11, $1, $9)",
+                )
+                .bind(next_i64)
+                .bind(&thread_id.0)
+                .bind(&run_id.0)
+                .bind(Json(&run_state))
+                .bind(Json(&commit.messages))
+                .bind(Json(&commit.state))
+                .bind(Json(&committed_events))
+                .bind(Json(ticket))
+                .bind(thread_version_i64)
+                .bind(operation_ordinal)
+                .bind(payload_hash)
+                .execute(&mut **tx)
+                .await
+                .map_err(reject)?;
+            }
+            CommitWaitingAction::Clear => {
+                sqlx::query(
+                    "WITH c AS ( \
+                         INSERT INTO runtime_commit (sequence, thread_id, run_id, phase) \
+                         VALUES ($1, $2, $3, $4) \
+                     ), m AS ( \
+                         INSERT INTO runtime_message (commit_sequence, thread_id, data) \
+                         SELECT $1, $2, entry.value \
+                         FROM jsonb_array_elements($5::jsonb) WITH ORDINALITY AS entry(value, ordinal) \
+                         ORDER BY entry.ordinal \
+                     ), s AS ( \
+                         INSERT INTO runtime_state_command (commit_sequence, thread_id, data) \
+                         SELECT $1, $2, entry.value \
+                         FROM jsonb_array_elements($6::jsonb) WITH ORDINALITY AS entry(value, ordinal) \
+                         ORDER BY entry.ordinal \
+                     ), e AS ( \
+                         INSERT INTO runtime_event (sequence, run_id, kind, payload) \
+                         SELECT (entry.value->>'sequence')::bigint, $3, \
+                                entry.value->'kind', entry.value->'payload' \
+                         FROM jsonb_array_elements($7::jsonb) WITH ORDINALITY AS entry(value, ordinal) \
+                         ORDER BY entry.ordinal \
+                     ), r AS ( \
+                         INSERT INTO runtime_run_record (run_id, thread_id, phase) VALUES ($3, $2, $4) \
+                         ON CONFLICT (run_id) DO UPDATE \
+                         SET thread_id = EXCLUDED.thread_id, phase = EXCLUDED.phase, updated_at = now() \
+                     ), w AS ( \
+                         DELETE FROM runtime_waiting WHERE run_id = $3 \
+                     ), tv AS ( \
+                         INSERT INTO runtime_thread_version (thread_id, version) VALUES ($2, $8) \
+                         ON CONFLICT (thread_id) DO UPDATE SET version = EXCLUDED.version \
+                     ) \
+                     INSERT INTO runtime_commit_receipt \
+                         (operation_run_id, operation_ordinal, thread_id, payload_hash, \
+                          commit_sequence, thread_version) \
+                     VALUES ($3, $9, $2, $10, $1, $8)",
+                )
+                .bind(next_i64)
+                .bind(&thread_id.0)
+                .bind(&run_id.0)
+                .bind(Json(&run_state))
+                .bind(Json(&commit.messages))
+                .bind(Json(&commit.state))
+                .bind(Json(&committed_events))
+                .bind(thread_version_i64)
+                .bind(operation_ordinal)
+                .bind(payload_hash)
+                .execute(&mut **tx)
+                .await
+                .map_err(reject)?;
+            }
+        }
+        return Ok((next, committed_events));
+    }
+
+    sqlx::query(
+        "INSERT INTO runtime_commit (sequence, thread_id, run_id, phase) VALUES ($1, $2, $3, $4)",
+    )
+    .bind(next_i64)
+    .bind(&thread_id.0)
+    .bind(&run_id.0)
+    .bind(Json(&run_state))
+    .execute(&mut **tx)
+    .await
+    .map_err(reject)?;
+
+    append_ordered_thread_facts(tx, "message", next, thread_id, &commit.messages).await?;
+    append_ordered_thread_facts(tx, "state_command", next, thread_id, &commit.state).await?;
     append_ordered_events(tx, run_id, &committed_events).await?;
     sqlx::query(
         "INSERT INTO runtime_run_record (run_id, thread_id, phase) VALUES ($1, $2, $3) \
@@ -839,25 +1037,44 @@ async fn append_commit(
     .await
     .map_err(reject)?;
 
-    if matches!(run_state, RunState::Awaiting) {
-        let ticket = commit
-            .resume_ticket()
-            .expect("awaiting disposition has a ticket");
-        sqlx::query(
-            "INSERT INTO runtime_waiting (run_id, ticket) VALUES ($1, $2) \
-             ON CONFLICT (run_id) DO UPDATE SET ticket = EXCLUDED.ticket",
-        )
-        .bind(&run_id.0)
-        .bind(Json(ticket))
-        .execute(&mut **tx)
-        .await
-        .map_err(reject)?;
-    } else {
-        sqlx::query("DELETE FROM runtime_waiting WHERE run_id = $1")
+    match waiting_action {
+        CommitWaitingAction::Upsert(ticket) => {
+            sqlx::query(
+                "INSERT INTO runtime_waiting (run_id, ticket) VALUES ($1, $2) \
+                 ON CONFLICT (run_id) DO UPDATE SET ticket = EXCLUDED.ticket",
+            )
             .bind(&run_id.0)
+            .bind(Json(ticket))
             .execute(&mut **tx)
             .await
             .map_err(reject)?;
+        }
+        CommitWaitingAction::Clear => {
+            sqlx::query("DELETE FROM runtime_waiting WHERE run_id = $1")
+                .bind(&run_id.0)
+                .execute(&mut **tx)
+                .await
+                .map_err(reject)?;
+        }
+    }
+    if let Some((thread_version, receipt)) = version_and_receipt {
+        set_thread_version(tx, thread_id, thread_version).await?;
+        if let Some((operation_ordinal, payload_hash)) = receipt {
+            sqlx::query(
+                "INSERT INTO runtime_commit_receipt \
+                 (operation_run_id, operation_ordinal, thread_id, payload_hash, \
+                  commit_sequence, thread_version) VALUES ($1, $2, $3, $4, $5, $6)",
+            )
+            .bind(&run_id.0)
+            .bind(operation_ordinal)
+            .bind(&thread_id.0)
+            .bind(payload_hash)
+            .bind(next_i64)
+            .bind(encode_authority(thread_version)?)
+            .execute(&mut **tx)
+            .await
+            .map_err(reject)?;
+        }
     }
     Ok((next, committed_events))
 }

@@ -6,10 +6,15 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 mod admin_authoring_cli;
+mod permission_eval_cli;
 mod v1_cli;
 
 type AcpLaunchArgs = (Vec<String>, Vec<(String, String)>);
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "top-level #[tokio::main] CLI entrypoint"
+)]
 #[tokio::main]
 async fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -45,6 +50,15 @@ async fn main() -> ExitCode {
     }
     if args.first().map(String::as_str) == Some("admin-authoring-score") {
         return admin_authoring_cli::score(&args[1..]);
+    }
+    if args.first().map(String::as_str) == Some("permission-eval-score") {
+        return permission_eval_cli::score(&args[1..]);
+    }
+    if args.first().map(String::as_str) == Some("permission-eval-sweep") {
+        return permission_eval_cli::sweep(&args[1..]);
+    }
+    if args.first().map(String::as_str) == Some("permission-eval-run-systemone") {
+        return permission_eval_cli::run_systemone(&args[1..]).await;
     }
     if args.first().map(String::as_str) == Some("outcome-score") {
         return score_outcome(&args[1..]);

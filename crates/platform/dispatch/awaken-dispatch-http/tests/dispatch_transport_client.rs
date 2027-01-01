@@ -645,6 +645,9 @@ async fn db_less_worker_drives_runs_over_real_http() {
         .expect("seed committed recovery truth");
     let clock = Arc::new(ManualClock::new(0));
     let workers = ready_workers(&["worker-1", "worker-2"]);
+    // Keep worker-1 strictly least-loaded so HRW equal-load tie-breaking never
+    // routes the initial claim to the standby recovery peer worker-2.
+    workers.set_in_flight("worker-2", 1);
     let checkpoints = Arc::new(checkpoint_counts::CheckpointCalls::default());
     let service = Arc::new(WorkerDispatchService::new(RegisteredDispatchDependencies {
         lease_policy: Arc::new(FixedWorkerLeasePolicy::new(1_000)),
@@ -777,7 +780,8 @@ async fn db_less_worker_drives_runs_over_real_http() {
     // epoch is fenced server-side and changes nothing.
     clock.set(40_000);
     dispatch_clock.set(40_000);
-    // The lapsed owner still counts its lost Run; placement prefers the idle peer.
+    // The lapsed owner still counts its lost Run; placement prefers the now-idle peer.
+    workers.set_in_flight("worker-2", 0);
     workers.set_in_flight("worker-1", 1);
     let reclaimed = recovery_queue
         .claim("worker-2", 30_000, &Default::default())
@@ -1062,6 +1066,9 @@ async fn credential_receipt_is_verified_and_fenced_over_real_http() {
         &["worker-1", "worker-2"],
         &credential_manifest(&capabilities),
     );
+    // Keep worker-1 strictly least-loaded so HRW equal-load tie-breaking never
+    // routes the initial claim to the standby recovery peer worker-2.
+    workers.set_in_flight("worker-2", 1);
     let service = Arc::new(WorkerDispatchService::new(RegisteredDispatchDependencies {
         lease_policy: Arc::new(FixedWorkerLeasePolicy::new(1_000)),
         recovery: Arc::new(CommittedRunRecovery(RunState::Ended(EndCause::NaturalEnd))),
@@ -1159,7 +1166,8 @@ async fn credential_receipt_is_verified_and_fenced_over_real_http() {
 
     clock.set(first.lease.expires_ms() + 1);
     dispatch_clock.set(first.lease.expires_ms() + 1);
-    // The lapsed owner still counts its lost Run; placement prefers the idle peer.
+    // The lapsed owner still counts its lost Run; placement prefers the now-idle peer.
+    workers.set_in_flight("worker-2", 0);
     workers.set_in_flight("worker-1", 1);
     let recovered = recovery_worker
         .claim("ignored", 30_000, &Default::default())

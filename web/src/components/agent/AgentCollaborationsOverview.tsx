@@ -4,7 +4,7 @@
 import { agentEditorPath } from "../../lib/navigation/paths";
 import { text as uiText, useTranslationUpdates } from "../../i18n";
 import { ArrowRight, Plus } from "@awaken/ui/icons";
-import { Button, Card } from "@awaken/ui";
+import { Button, Card } from "@awaken/ui/core";
 import { useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useNavigate } from "react-router";

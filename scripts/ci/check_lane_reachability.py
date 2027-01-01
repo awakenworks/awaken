@@ -62,6 +62,7 @@ INPUT_GLOBS: tuple[str, ...] = (
     "packages/**",
     "contracts/**",
     "web/scripts/**",
+    "web/e2e/**",
 )
 
 ROOT = Path(__file__).resolve().parents[2]

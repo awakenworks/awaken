@@ -29,16 +29,16 @@ use awaken_coordinator_client::HttpDispatchQueue;
 use awaken_coordinator_client::RemoteClaimedRunCommit;
 use awaken_dispatch::ClaimedCommitService;
 use awaken_dispatch::{
-    ClaimedCommitCommand, ClaimedRunCommit, DispatchOutcome, PostgresDispatchStore,
-    RegisteredWorker, RegistryError, RegistryMutation, RunClaim, RunDispatch, SettleOutcome,
-    WorkerDirectory, WorkerHeartbeat, WorkerIdentity, WorkerObservationSource, WorkerRegistration,
-    WorkerSnapshot, WorkerState,
+    ClaimedCommitCommand, ClaimedRunCommit, DispatchOutcome, RegisteredWorker, RegistryError,
+    RegistryMutation, RunClaim, RunDispatch, SettleOutcome, WorkerDirectory, WorkerHeartbeat,
+    WorkerIdentity, WorkerObservationSource, WorkerRegistration, WorkerSnapshot, WorkerState,
 };
 use awaken_dispatch_contract::ClaimedCheckpointTransport as _;
 use awaken_dispatch_http::{
     RegisteredDispatchDependencies, WorkerDispatchService, dispatch_transport_router_with_service,
     registered_worker_transport_router_with_services,
 };
+use awaken_dispatch_store::PostgresDispatchStore;
 use awaken_dispatch_testkit::worker_dispatch::worker_dispatch_dependencies;
 use awaken_dispatch_testkit::worker_http::current_dispatch_codec_manifest;
 use awaken_runtime_contract::activation::RunActivation;

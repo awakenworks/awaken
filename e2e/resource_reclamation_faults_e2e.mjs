@@ -28,10 +28,15 @@ function start(directory, { captureStderr = false } = {}) {
   const child = spawnProduction(directory, PORT, {
     workspace: WORKSPACE,
     controlSealKey: '00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff',
+    stdout: captureStderr ? 'pipe' : 'ignore',
     stderr: captureStderr ? 'pipe' : 'inherit',
   });
   child.stderrText = '';
   if (captureStderr) {
+    child.stdout.on('data', (chunk) => {
+      const text = chunk.toString();
+      child.stderrText += text;
+    });
     child.stderr.on('data', (chunk) => {
       const text = chunk.toString();
       child.stderrText += text;

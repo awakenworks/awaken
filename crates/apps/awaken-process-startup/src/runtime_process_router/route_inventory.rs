@@ -203,3 +203,57 @@ fn runtime_process_route_inventory_is_pinned() {
         }
     });
 }
+
+/// Auth-domain guardrail: every route guarded by the browser application-token
+/// guard (`app_token` domain, which returns `401` on the unsecured public
+/// listener before any handler runs) MUST sit strictly inside one of the three
+/// browser-callable namespaces: `/v1/ai-sdk/*`, `/v1/ag-ui/*`, or `/v1/client/*`.
+/// Backend-only namespaces (`/v1/awaken/*`, `/v1/sessions/*`, `/v1/files/*`,
+/// `/v1/config/*`) must never accept `aat_*` credentials.
+#[test]
+fn app_token_routes_stay_strictly_inside_browser_namespaces() {
+    let mut app_token_paths = Vec::new();
+    for line in INVENTORY
+        .lines()
+        .filter(|line| !line.starts_with('#') && !line.trim().is_empty())
+    {
+        let mut columns = line.split(" | ");
+        let path_col = columns.next().expect("path column");
+        let all_in_one_public = columns.next().expect("all-in-one public column");
+        let _all_in_one_private = columns.next().expect("all-in-one private column");
+        let _secured_public = columns.next().expect("secured public column");
+        let coordinator_public = columns.next().expect("coordinator public column");
+
+        let is_app_token =
+            all_in_one_public.starts_with("401 ") || coordinator_public.starts_with("401 ");
+        if !is_app_token {
+            continue;
+        }
+        let path = path_col.strip_suffix(" @ws").unwrap_or(path_col);
+        assert!(
+            path == "/v1/ai-sdk"
+                || path.starts_with("/v1/ai-sdk/")
+                || path == "/v1/ag-ui"
+                || path.starts_with("/v1/ag-ui/")
+                || path == "/v1/client"
+                || path.starts_with("/v1/client/"),
+            "app_token route `{path}` sits outside /v1/ai-sdk/*, /v1/ag-ui/*, and /v1/client/*"
+        );
+        app_token_paths.push(path);
+    }
+
+    assert!(
+        app_token_paths.contains(&"/v1/client/threads/{thread_id}/attachments"),
+        "POST /v1/client/threads/{{thread_id}}/attachments must be in the app_token domain"
+    );
+    assert!(
+        app_token_paths.contains(&"/v1/client/threads/{thread_id}/attachments/{resource_id}"),
+        "DELETE /v1/client/threads/{{thread_id}}/attachments/{{resource_id}} must be in the app_token domain"
+    );
+    assert!(
+        !app_token_paths
+            .iter()
+            .any(|path| path.starts_with("/v1/awaken/") || path.starts_with("/v1/config/")),
+        "backend namespaces must never enter the app_token domain"
+    );
+}

@@ -5,7 +5,7 @@ import { text as uiText, useTranslationUpdates } from "../../i18n";
 import ApiProblemNotice from "../app/ApiProblemNotice";
 import { useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Button, InlineNotice } from "@awaken/ui";
+import { Button, InlineNotice } from "@awaken/ui/core";
 import { Link, useParams, useSearchParams } from "react-router";
 import { api, ws } from "../../lib/api/client";
 import { useApp } from "../../lib/app-state";

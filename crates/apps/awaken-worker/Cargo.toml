@@ -42,6 +42,8 @@ container-k8s = [
 
 [dependencies]
 awaken-sync.workspace = true
+awaken-dispatch-contract.workspace = true
+awaken-ext-permission.workspace = true
 awaken-inference-endpoint.workspace = true
 awaken-deployment-config.workspace = true
 awaken-agent-contract.workspace = true

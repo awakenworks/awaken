@@ -561,7 +561,7 @@ async fn cold_durable_context_defers_terminal_delivery_to_guarded_settlement() {
         .build()
         .expect("validated Host dependencies");
     let queue = Arc::new(
-        awaken_dispatch::open_sqlite_dispatch_store_in_memory(awaken_time::system_clock())
+        awaken_dispatch_store::open_sqlite_dispatch_store_in_memory(awaken_time::system_clock())
             .await
             .expect("durable dispatch store"),
     );

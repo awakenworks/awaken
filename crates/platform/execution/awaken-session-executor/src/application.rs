@@ -250,7 +250,10 @@ impl crate::RunAssembly {
     /// Schedule one terminal cleanup recovery sweep for this Worker's
     /// `target`. The sweep (claims, bounds, absence handling, retirement and
     /// revocation) is the realization driver's one orchestration; this
-    /// executor serves only the process-local projections it installs.
+    /// executor serves only the process-local projections it installs, and
+    /// persists a process-local round-robin cursor across sweeps so failing
+    /// historical roots at the head cannot starve tail Sessions beyond the
+    /// per-sweep bound.
     pub async fn recover_terminal_cleanup_assignments(
         &self,
         target: awaken_session_execution_contract::SessionRealizationTarget,
@@ -260,9 +263,13 @@ impl crate::RunAssembly {
                 "active Worker Session projection has no terminal cleanup Control client",
             )
         })?;
-        awaken_session_realization_driver::recover_terminal_cleanup_assignments(
+        let mut state = self.cold_terminal_cleanup_cursor.lock().await;
+        let now_ms = awaken_time::WallClockExt::now_ms(self.clock.as_ref());
+        awaken_session_realization_driver::recover_terminal_cleanup_assignments_with_state(
             target,
             self.terminal_recovery_participants(control.as_ref()),
+            &mut state,
+            now_ms,
         )
         .await
         .map_err(terminal_recovery_sweep_error)

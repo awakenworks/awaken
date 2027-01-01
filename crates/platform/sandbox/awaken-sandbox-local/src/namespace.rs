@@ -37,6 +37,7 @@ use awaken_resource_contract::content_id;
 mod control;
 mod process;
 mod seatbelt;
+pub(crate) mod warm_pool;
 use crate::FilesystemHandleCodec as _;
 use control::{
     NamespaceControlPublicationRegistry, private_control_host_directory, private_control_mount,
@@ -47,6 +48,7 @@ use seatbelt::projected_runtime_roots_for_command;
 pub use seatbelt::sandbox_exec_argv;
 #[cfg(all(test, unix))]
 use seatbelt::{is_projectable_runtime_root, projected_runtime_roots};
+pub use warm_pool::{WarmNamespacePool, WarmNamespacePoolConfig};
 
 /// Probe the actual launch profile, not only the presence of a user namespace.
 /// This is deliberately not cached: installation, permissions and host policy
@@ -432,6 +434,8 @@ pub struct NamespaceProvider {
     /// Roots named by a creation claim that was dropped before it settled.
     abandoned: Arc<crate::AbandonedRealizations>,
     allowed_local_repository_roots: Arc<[PathBuf]>,
+    /// Optional pre-warmed Bubblewrap sandbox pool implementing `SandboxCapacity`.
+    warm_pool: Option<Arc<WarmNamespacePool>>,
 }
 
 impl NamespaceProvider {
@@ -458,6 +462,7 @@ impl NamespaceProvider {
             memory_mounts: crate::MemoryMountRegistry::default(),
             abandoned: Arc::default(),
             allowed_local_repository_roots: Arc::from([]),
+            warm_pool: None,
         }
     }
 
@@ -468,6 +473,20 @@ impl NamespaceProvider {
         self
     }
 
+    /// Attach a pre-warmed Bubblewrap sandbox pool (`SandboxCapacity`) to this
+    /// provider so poolable Sessions check out an already-running `bwrap` Hand
+    /// with zero cold-fork latency.
+    #[must_use]
+    pub fn with_warm_pool(mut self, pool: Arc<WarmNamespacePool>) -> Self {
+        self.warm_pool = Some(pool);
+        self
+    }
+
+    /// Return the installed warm pool, if any.
+    #[must_use]
+    pub fn warm_pool(&self) -> Option<&Arc<WarmNamespacePool>> {
+        self.warm_pool.as_ref()
+    }
     /// Every sandbox root a cancelled creation left behind on this provider,
     /// for the reconciler to read the durable marker of.
     #[must_use]
@@ -701,6 +720,10 @@ impl NamespaceProvider {
     /// thread before its `fsync`s block it. Mounts resolve through async
     /// sources a caller may abandon, and a current-thread runtime has no
     /// worker to hand off to; both stay inline.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "runs borrowed-authority fsync critical section whole in block_in_place on multi-thread runtimes"
+    )]
     pub async fn create_sandbox_for_effect(
         &self,
         spec: &pc::SandboxSpec,
@@ -888,6 +911,7 @@ impl NamespaceProvider {
                 allowed_local_repository_roots: Arc::clone(&self.allowed_local_repository_roots),
                 #[cfg(target_os = "linux")]
                 owned_executions: awaken_sync::LeafLock::new(Vec::new()),
+                prewarmed_hand: tokio::sync::Mutex::new(None),
             });
         }
         crate::memory_mount::prepare_memory_before_root(&memory_mounts, &realization_guard).await?;
@@ -929,25 +953,71 @@ impl NamespaceProvider {
                 .filter(|mount| matches!(mount.source, pc::MountSource::Secret { .. }))
                 .map(|mount| host_projection_path(&root, &host_workspace, &mount.mount_path))
                 .collect::<Result<Vec<_>, _>>()?;
-            realization_guard.with_mutation(|| {
-                awaken_fs_durability::create_relative_directory_all(
-                    root.root(),
-                    raw_identity,
-                    std::path::Path::new(pc::WorkspaceLayout::ROOT.trim_start_matches('/')),
-                )
-                .map_err(|error| pc::SandboxError::backend("create_sandbox_inner", error))
-            })?;
             let host_outputs = root
                 .resolve(&spec.outputs_path)
                 .map_err(pc::SandboxError::from)?;
-            realization_guard.with_mutation(|| {
-                awaken_fs_durability::create_relative_directory_all(
-                    root.root(),
-                    raw_identity,
-                    std::path::Path::new(spec.outputs_path.trim_start_matches('/')),
-                )
-                .map_err(|error| pc::SandboxError::backend("create_sandbox_inner", error))
-            })?;
+            let mut prewarmed_hand = None;
+            let mut dirs_from_warm_pool = false;
+            if source_handle.is_none()
+                && let Some(pool) = self.warm_pool.as_ref()
+                && warm_pool::poolable_namespace_shape(spec).is_some()
+            {
+                if let Some(mut checked_out) = pool.try_checkout(spec).await {
+                    let parent_ready = if let Some(outputs_parent) = host_outputs.parent()
+                        && outputs_parent != root.root()
+                        && let Ok(rel_parent) = outputs_parent.strip_prefix(root.root())
+                    {
+                        realization_guard
+                            .with_mutation(|| {
+                                awaken_fs_durability::create_relative_directory_all(
+                                    root.root(),
+                                    raw_identity,
+                                    rel_parent,
+                                )
+                                .map_err(|error| {
+                                    pc::SandboxError::backend("create_sandbox_inner", error)
+                                })
+                            })
+                            .is_ok()
+                    } else {
+                        true
+                    };
+                    let moved_ws = parent_ready
+                        && std::fs::rename(&checked_out.workspace_dir, &host_workspace).is_ok();
+                    let moved_out = moved_ws
+                        && std::fs::rename(&checked_out.outputs_dir, &host_outputs).is_ok();
+                    if moved_out {
+                        let _ = std::fs::remove_dir(&checked_out.dir);
+                        prewarmed_hand = checked_out.hand.take();
+                        dirs_from_warm_pool = true;
+                    } else {
+                        if moved_ws {
+                            let _ = std::fs::rename(&host_workspace, &checked_out.workspace_dir);
+                        }
+                        checked_out.retire();
+                    }
+                } else {
+                    pool.ensure_auto_warm(spec);
+                }
+            }
+            if !dirs_from_warm_pool {
+                realization_guard.with_mutation(|| {
+                    awaken_fs_durability::create_relative_directory_all(
+                        root.root(),
+                        raw_identity,
+                        std::path::Path::new(pc::WorkspaceLayout::ROOT.trim_start_matches('/')),
+                    )
+                    .map_err(|error| pc::SandboxError::backend("create_sandbox_inner", error))
+                })?;
+                realization_guard.with_mutation(|| {
+                    awaken_fs_durability::create_relative_directory_all(
+                        root.root(),
+                        raw_identity,
+                        std::path::Path::new(spec.outputs_path.trim_start_matches('/')),
+                    )
+                    .map_err(|error| pc::SandboxError::backend("create_sandbox_inner", error))
+                })?;
+            }
 
             // Only incomplete creation reaches materialization. Ready returned
             // above by projecting its receipt without rewriting Agent bytes.
@@ -982,6 +1052,7 @@ impl NamespaceProvider {
                 secret_paths,
                 control_directory,
                 receipt,
+                prewarmed_hand,
             ))
         }
         .await;
@@ -994,6 +1065,7 @@ impl NamespaceProvider {
             secret_paths,
             control_directory,
             receipt,
+            prewarmed_hand,
         ) = match realization {
             Ok(realization) => realization,
             Err(cause) => {
@@ -1058,6 +1130,7 @@ impl NamespaceProvider {
             allowed_local_repository_roots: Arc::clone(&self.allowed_local_repository_roots),
             #[cfg(target_os = "linux")]
             owned_executions: awaken_sync::LeafLock::new(Vec::new()),
+            prewarmed_hand: tokio::sync::Mutex::new(prewarmed_hand),
         })
     }
 
@@ -1250,6 +1323,7 @@ impl NamespaceProvider {
             allowed_local_repository_roots: Arc::clone(&self.allowed_local_repository_roots),
             #[cfg(target_os = "linux")]
             owned_executions: awaken_sync::LeafLock::new(Vec::new()),
+            prewarmed_hand: tokio::sync::Mutex::new(None),
         }))
     }
 
@@ -1425,6 +1499,7 @@ impl NamespaceProvider {
             allowed_local_repository_roots: Arc::clone(&self.allowed_local_repository_roots),
             #[cfg(target_os = "linux")]
             owned_executions: awaken_sync::LeafLock::new(Vec::new()),
+            prewarmed_hand: tokio::sync::Mutex::new(None),
         })
     }
 }
@@ -1482,9 +1557,26 @@ pub struct NamespaceSandbox {
     /// adoption, checkpointing, and disposal still require strict quiescence.
     #[cfg(target_os = "linux")]
     owned_executions: awaken_sync::LeafLock<Vec<awaken_local_process::ProcessExecutionIdentity>>,
+    /// Optional pre-warmed `bwrap + awaken-sandbox` Hand checked out from
+    /// [`WarmNamespacePool`], consumed once by the first matching `spawn_agent`.
+    prewarmed_hand: tokio::sync::Mutex<Option<warm_pool::PrewarmedNamespaceHand>>,
 }
 
 impl NamespaceSandbox {
+    #[cfg(test)]
+    pub(crate) async fn has_prewarmed_hand(&self) -> bool {
+        self.prewarmed_hand.lock().await.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn host_workspace(&self) -> &std::path::Path {
+        &self.host_workspace
+    }
+
+    #[cfg(test)]
+    pub(crate) fn host_outputs(&self) -> &std::path::Path {
+        &self.host_outputs
+    }
     fn root_identity_for_access(
         &self,
     ) -> Result<Option<awaken_fs_durability::DirectoryIdentity>, pc::SandboxError> {
@@ -1895,6 +1987,44 @@ impl NamespaceSandbox {
         #[cfg(target_os = "linux")]
         let mut execution_guard = self.begin_tracked_execution()?;
         let command = self.materialize_command(command).await?;
+        // Fast path: hand off a pre-warmed Bubblewrap Hand checked out from
+        // `WarmNamespacePool` iff it is still alive, no dynamic mounts were
+        // added after checkout, and the requested command matches exactly.
+        if let Some(mut hand) = self.prewarmed_hand.lock().await.take() {
+            let layout_empty = self.layout.read().map(|l| l.is_empty()).unwrap_or(false);
+            let command_matches = hand.matches_hand_command(&command);
+            let alive = if layout_empty && command_matches {
+                hand.is_alive().await
+            } else {
+                false
+            };
+            match warm_pool::warm_slot_checkout_decision(
+                false,
+                alive,
+                layout_empty,
+                command_matches,
+            ) {
+                warm_pool::WarmSlotDecision::Admit => {
+                    #[cfg(target_os = "linux")]
+                    if let Some((mut process, identity, channel)) = hand.into_parts() {
+                        if let Some(guard) = execution_guard.as_mut()
+                            && let Err(error) = guard.record_execution(&identity)
+                        {
+                            process.kill_and_reap_sync();
+                            return Err(error);
+                        }
+                        return Ok((Box::new(process), channel));
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    if let Some((process, channel)) = hand.into_parts() {
+                        return Ok((Box::new(process), channel));
+                    }
+                }
+                warm_pool::WarmSlotDecision::RetireAndFallback => {
+                    hand.retire_sync();
+                }
+            }
+        }
         #[cfg(target_os = "linux")]
         let with_pre_go_gate = execution_guard.is_some();
         #[cfg(not(target_os = "linux"))]

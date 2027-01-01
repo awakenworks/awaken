@@ -1745,9 +1745,146 @@ mod tests {
 
     #[test]
     fn least_loaded_is_deterministic() {
-        let workers = vec![manifest("b", 1), manifest("a", 1), manifest("c", 3)];
-        let selected = place(&LeastLoadedPolicy, &context(requirements()), &workers, 10).unwrap();
-        assert_eq!(selected.identity.worker_id, "a");
+        // Metamorphic permutation invariance: regardless of input ordering,
+        // the same PlacementContext deterministically selects the same worker
+        // among lowest-utilization peers (never selecting the higher-load "c").
+        let ctx = context(requirements());
+        let order_1 = vec![manifest("b", 1), manifest("a", 1), manifest("c", 3)];
+        let order_2 = vec![manifest("a", 1), manifest("c", 3), manifest("b", 1)];
+        let order_3 = vec![manifest("c", 3), manifest("b", 1), manifest("a", 1)];
+        let first = place(&LeastLoadedPolicy, &ctx, &order_1, 10).unwrap();
+        let second = place(&LeastLoadedPolicy, &ctx, &order_2, 10).unwrap();
+        let third = place(&LeastLoadedPolicy, &ctx, &order_3, 10).unwrap();
+        assert_eq!(first.identity, second.identity);
+        assert_eq!(second.identity, third.identity);
+        assert!(
+            matches!(first.identity.worker_id.as_str(), "a" | "b"),
+            "must select among minimum-utilization peers, got {}",
+            first.identity.worker_id
+        );
+    }
+
+    #[test]
+    fn least_loaded_prefers_lower_utilization_and_spreads_failover_ties() {
+        // 1. Heterogeneous capacity: 3/32 (9.4%) strictly beats 2/4 (50%).
+        let small = manifest("worker-a", 2);
+        let mut large = manifest("worker-b", 3);
+        large.manifest.capacity.max_concurrent = 32;
+        large.capability_fingerprint = large.manifest.fingerprint().unwrap();
+        let selected = place(
+            &LeastLoadedPolicy,
+            &context(requirements()),
+            &[small, large],
+            10,
+        )
+        .unwrap();
+        assert_eq!(selected.identity.worker_id, "worker-b");
+
+        // 2. Failover burst (recovered = true) across 4 equal-load healthy workers:
+        // stateless HRW tie-breaker distributes 40 sessions across all 4 workers
+        // instead of piling all 40 onto lexicographically smallest "worker-a".
+        let workers = vec![
+            manifest("worker-a", 0),
+            manifest("worker-b", 0),
+            manifest("worker-c", 0),
+            manifest("worker-d", 0),
+        ];
+        let mut counts = BTreeMap::<String, usize>::new();
+        for idx in 0..40_usize {
+            let mut ctx = context(requirements());
+            ctx.run_id = format!("failover-session-{idx:03}");
+            ctx.recovered = true;
+            let chosen = place(&LeastLoadedPolicy, &ctx, &workers, 10).unwrap();
+            *counts.entry(chosen.identity.worker_id).or_default() += 1;
+        }
+        assert_eq!(
+            counts.len(),
+            4,
+            "all 4 healthy workers should receive work: {counts:?}"
+        );
+        for (worker_id, count) in &counts {
+            assert!(
+                *count >= 4 && *count <= 20,
+                "expected balanced HRW spread for {worker_id}, got {counts:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn least_loaded_hrw_boundaries_empty_run_incarnation_and_1000_run_spread() {
+        // Boundary Value Analysis + Statistical Uniformity:
+        // 1. Single eligible worker always wins even with empty run_id.
+        let mut empty_ctx = context(requirements());
+        empty_ctx.run_id.clear();
+        let solo = manifest("worker-solo", 0);
+        assert_eq!(
+            place(&LeastLoadedPolicy, &empty_ctx, &[solo], 10)
+                .unwrap()
+                .identity
+                .worker_id,
+            "worker-solo"
+        );
+
+        // 2. Empty run_id across multiple equal-load workers stays permutation-invariant.
+        let peers = vec![
+            manifest("worker-a", 0),
+            manifest("worker-b", 0),
+            manifest("worker-c", 0),
+            manifest("worker-d", 0),
+        ];
+        let mut rev_peers = peers.clone();
+        rev_peers.reverse();
+        assert_eq!(
+            place(&LeastLoadedPolicy, &empty_ctx, &peers, 10)
+                .unwrap()
+                .identity,
+            place(&LeastLoadedPolicy, &empty_ctx, &rev_peers, 10)
+                .unwrap()
+                .identity
+        );
+
+        // 3. Same worker_id with distinct incarnation_id / generation produces
+        //    distinct HRW weights and spreads across incarnations deterministically.
+        let mut inc_1 = manifest("worker-same", 0);
+        inc_1.identity = WorkerIdentity::new("worker-same", "boot-1", 1);
+        let mut inc_2 = manifest("worker-same", 0);
+        inc_2.identity = WorkerIdentity::new("worker-same", "boot-2", 2);
+        let mut inc_counts = BTreeMap::<u64, usize>::new();
+        for idx in 0..40_usize {
+            let mut ctx = context(requirements());
+            ctx.run_id = format!("incarnation-run-{idx:03}");
+            let chosen = place(
+                &LeastLoadedPolicy,
+                &ctx,
+                &[inc_1.clone(), inc_2.clone()],
+                10,
+            )
+            .unwrap();
+            *inc_counts.entry(chosen.identity.generation).or_default() += 1;
+        }
+        assert_eq!(
+            inc_counts.len(),
+            2,
+            "both incarnations must win ties: {inc_counts:?}"
+        );
+
+        // 4. 1,000-run failover spread across 4 equal-load workers: each worker
+        //    must land cleanly near the expected 250 runs ([180..=320]).
+        let mut large_counts = BTreeMap::<String, usize>::new();
+        for idx in 0..1000_usize {
+            let mut ctx = context(requirements());
+            ctx.run_id = format!("burst-failover-{idx:04}");
+            ctx.recovered = true;
+            let chosen = place(&LeastLoadedPolicy, &ctx, &peers, 10).unwrap();
+            *large_counts.entry(chosen.identity.worker_id).or_default() += 1;
+        }
+        assert_eq!(large_counts.len(), 4);
+        for (worker_id, count) in &large_counts {
+            assert!(
+                (180..=320).contains(count),
+                "expected tight HRW spread near 250/1000 for {worker_id}, got {large_counts:?}"
+            );
+        }
     }
 
     #[test]

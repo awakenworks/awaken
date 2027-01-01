@@ -154,6 +154,7 @@ impl RunExecutor for A2aRunExecutor {
                 EndCause::Error(Failure::Inference {
                     code: "a2a_config".to_string(),
                     message: "backend is not a2a".to_string(),
+                    retry_after_secs: None,
                 }),
             )
             .await;

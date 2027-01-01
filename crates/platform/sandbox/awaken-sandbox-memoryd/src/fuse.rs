@@ -187,6 +187,10 @@ fn run_invalidation_listener(
                     }
                 }
             }
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "dedicated OS invalidation listener thread outside Tokio"
+            )]
             Err(broadcast::error::TryRecvError::Empty) => std::thread::sleep(INVALIDATION_POLL),
             Err(broadcast::error::TryRecvError::Lagged(_)) => {
                 cache.lock().clear();
@@ -214,6 +218,10 @@ impl MemoryMountHandle {
         drop(self.listener.take());
         let deadline = awaken_time::mono::MonoDeadline::after(self.drain_timeout);
         while self.state.open_fds.load(Ordering::SeqCst) != 0 && !deadline.has_passed() {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "synchronous FUSE unmount fd-drain wait (called from Drop)"
+            )]
             std::thread::sleep(Duration::from_millis(10));
         }
         let remaining = self.state.open_fds.load(Ordering::SeqCst);
@@ -434,6 +442,10 @@ impl ContentLruCache {
     }
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "kernel FUSE filesystem upcalls run synchronously on dedicated OS threads outside Tokio"
+)]
 impl MemoryFuse {
     /// Build a filesystem over `fs` for one `store_id` (no mount yet). `clock`
     /// stamps the mount instant: the synthetic root's times and the fallback
@@ -996,6 +1008,10 @@ impl MemoryFuse {
     }
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "fuser::Filesystem trait callbacks are synchronous kernel FUSE upcalls on dedicated OS threads"
+)]
 impl Filesystem for MemoryFuse {
     fn lookup(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEntry) {
         let Some(parent_node) = self.node(parent) else {

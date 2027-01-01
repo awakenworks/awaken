@@ -266,7 +266,7 @@ async function startProgrammableUpstream() {
           }], 'tool_use');
           return;
         }
-        sendAnthropicSse(res, model, [{ type: 'text', text: `WRAPPED_FETCH:${fetched.text.slice(0, 60)}` }], 'end_turn');
+        sendAnthropicSse(res, model, [{ type: 'text', text: `WRAPPED_FETCH:${fetched.text.slice(0, 240)}` }], 'end_turn');
         return;
       }
 
@@ -295,7 +295,7 @@ async function startProgrammableUpstream() {
         }
         sendAnthropicSse(res, model, [{
           type: 'text',
-          text: `FETCH_DONE:${fetched.isError ? 'ERR' : 'OK'}:${fetched.text.slice(0, 80)}`,
+          text: `FETCH_DONE:${fetched.isError ? 'ERR' : 'OK'}:${fetched.text.slice(0, 240)}`,
         }], 'end_turn');
         return;
       }

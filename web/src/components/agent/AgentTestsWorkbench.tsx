@@ -1,6 +1,6 @@
 // @formal surface requirement=control.admin_publication.audited_publication
 // @formal reason: The run dialog selects Draft trial, exact-version test or publication before a Session.
-import { Button, InlineNotice, SelectField } from "@awaken/ui";
+import { Button, InlineNotice, SelectField } from "@awaken/ui/core";
 import { useEffect, useState } from "react";
 import { text as uiText, useTranslationUpdates } from "../../i18n";
 import ApiProblemNotice from "../app/ApiProblemNotice";

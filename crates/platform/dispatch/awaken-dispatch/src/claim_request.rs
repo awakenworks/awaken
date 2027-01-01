@@ -3,17 +3,17 @@
 use crate::DispatchError;
 use awaken_dispatch_contract::ClaimRequest;
 
-pub(crate) const CLAIM_RECEIPT_TTL_MS: i64 = 15 * 60 * 1_000;
-pub(crate) const CLAIM_REQUEST_CLOCK_SKEW_MS: i64 = 60 * 1_000;
+pub const CLAIM_RECEIPT_TTL_MS: i64 = 15 * 60 * 1_000;
+pub const CLAIM_REQUEST_CLOCK_SKEW_MS: i64 = 60 * 1_000;
 
 #[derive(Clone, Copy)]
-pub(crate) struct ClaimReceiptRequest<'a> {
-    pub(crate) request: &'a ClaimRequest,
-    pub(crate) expires_at_ms: i64,
+pub struct ClaimReceiptRequest<'a> {
+    pub request: &'a ClaimRequest,
+    pub expires_at_ms: i64,
 }
 
 impl<'a> ClaimReceiptRequest<'a> {
-    pub(crate) fn new(request: &'a ClaimRequest) -> Result<Self, DispatchError> {
+    pub fn new(request: &'a ClaimRequest) -> Result<Self, DispatchError> {
         let invalid =
             || DispatchError::Rejected("claim request id must be a canonical UUIDv7".into());
         let id = uuid::Uuid::parse_str(&request.request_id).map_err(|_| invalid())?;
@@ -29,7 +29,7 @@ impl<'a> ClaimReceiptRequest<'a> {
         })
     }
 
-    pub(crate) fn live_at(self, now_ms: u64) -> Result<bool, DispatchError> {
+    pub fn live_at(self, now_ms: u64) -> Result<bool, DispatchError> {
         let now = crate::clock::db_millis(now_ms);
         if self.expires_at_ms
             > now.saturating_add(CLAIM_RECEIPT_TTL_MS + CLAIM_REQUEST_CLOCK_SKEW_MS)

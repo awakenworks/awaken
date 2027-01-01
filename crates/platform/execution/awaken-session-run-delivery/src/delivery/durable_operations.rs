@@ -21,7 +21,7 @@ use awaken_dispatch_execution::durable_control::DurableRunControl;
 use awaken_dispatch_execution::{AdmissionError, LiveRunControlError};
 use awaken_runtime_contract::runs::RunError;
 use awaken_session_execution_contract::{
-    ApplicationError, DurableDispatchStatus, DurableRunOperations,
+    ApplicationError, DurableDispatchStatus, DurableRunOperations, OperatorQuarantineOperations,
 };
 
 use super::WorkerPlacedSessions;
@@ -222,5 +222,269 @@ impl DurableRunOperations for WorkerPlacedSessions {
             .purge_dead_letters()
             .await
             .map_err(store_failure)
+    }
+}
+
+#[async_trait::async_trait]
+impl OperatorQuarantineOperations for WorkerPlacedSessions {
+    async fn retire_quarantined_attempt(
+        &self,
+        thread: &str,
+        expected_claim: &awaken_worker_contract::RunClaim,
+        operator_evidence_ref: &str,
+        now_ms: u64,
+    ) -> Result<bool, ApplicationError> {
+        let Some(directory) = self.ports.worker_directory.as_deref() else {
+            return Err(ApplicationError::conflict(
+                "operator quarantine retirement requires a Worker directory on this runtime",
+            ));
+        };
+        awaken_dispatch_execution::retire_quarantined_physical_attempt(
+            self.ports.owner.as_ref(),
+            directory,
+            &ThreadId(thread.to_owned()),
+            expected_claim,
+            operator_evidence_ref,
+            now_ms,
+        )
+        .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use awaken_agent_contract::agent::message::{Id as MessageId, Message, Role};
+    use awaken_dispatch_contract::{
+        DispatchClaims as _, DispatchControlReads as _, DispatchEnqueue as _,
+        DispatchExecution as _, RunDispatch,
+    };
+    use awaken_runtime_contract::activation::RunActivation;
+    use awaken_runtime_contract::resolved::{
+        CatalogFingerprint, ModelBinding, ResolvedModelCandidate, ResolvedSpec,
+    };
+    use awaken_runtime_contract::snapshot::{
+        AgentId, ExecutableAgentSnapshot, ExecutableAgentSnapshotId,
+    };
+    use awaken_session_execution_contract::ApplicationErrorKind;
+    use awaken_worker_contract::{
+        RegisteredWorker, RegistryError, RegistryMutation, WorkerCurrentSource, WorkerDirectory,
+        WorkerHeartbeat, WorkerIdentity, WorkerIncarnationGuard, WorkerIncarnationSource,
+        WorkerObservationSource, WorkerProcessExit, WorkerRegistration,
+    };
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    };
+
+    struct ManualClock(AtomicU64);
+    impl ManualClock {
+        fn new(ms: u64) -> Self {
+            Self(AtomicU64::new(ms))
+        }
+        fn set(&self, ms: u64) {
+            self.0.store(ms, Ordering::SeqCst);
+        }
+    }
+    impl awaken_time::WallClock for ManualClock {
+        fn now(&self) -> awaken_time::UtcTime {
+            awaken_time::UtcTime::from_epoch_ms(self.0.load(Ordering::SeqCst))
+        }
+    }
+
+    struct EmptyWorkerDirectory;
+    #[async_trait::async_trait]
+    impl WorkerObservationSource for EmptyWorkerDirectory {
+        async fn list(&self) -> Result<Vec<RegisteredWorker>, RegistryError> {
+            Ok(Vec::new())
+        }
+    }
+    #[async_trait::async_trait]
+    impl WorkerCurrentSource for EmptyWorkerDirectory {
+        async fn current(
+            &self,
+            _worker_id: &str,
+        ) -> Result<Option<RegisteredWorker>, RegistryError> {
+            Ok(None)
+        }
+    }
+    #[async_trait::async_trait]
+    impl WorkerIncarnationSource for EmptyWorkerDirectory {
+        async fn incarnation(
+            &self,
+            _identity: &WorkerIdentity,
+        ) -> Result<Option<RegisteredWorker>, RegistryError> {
+            Ok(None)
+        }
+    }
+    #[async_trait::async_trait]
+    impl WorkerDirectory for EmptyWorkerDirectory {
+        async fn lock_incarnation(
+            &self,
+            _identity: &WorkerIdentity,
+        ) -> Result<Option<WorkerIncarnationGuard>, RegistryError> {
+            Ok(None)
+        }
+        async fn register(
+            &self,
+            _registration: WorkerRegistration,
+            _now_ms: u64,
+            _ttl_ms: u64,
+        ) -> Result<RegisteredWorker, RegistryError> {
+            Err(RegistryError::Persistence("unused in fixture".into()))
+        }
+        async fn heartbeat(
+            &self,
+            _identity: &WorkerIdentity,
+            _heartbeat: WorkerHeartbeat,
+            _now_ms: u64,
+            _ttl_ms: u64,
+        ) -> Result<RegistryMutation, RegistryError> {
+            Ok(RegistryMutation::NotFound)
+        }
+        async fn begin_drain(
+            &self,
+            _identity: &WorkerIdentity,
+            _deadline_ms: u64,
+        ) -> Result<RegistryMutation, RegistryError> {
+            Ok(RegistryMutation::NotFound)
+        }
+        async fn mark_quiesced(
+            &self,
+            _guard: WorkerIncarnationGuard,
+            _occupies_physical_slot: bool,
+        ) -> Result<RegistryMutation, RegistryError> {
+            Ok(RegistryMutation::NotFound)
+        }
+        async fn deregister(
+            &self,
+            _identity: &WorkerIdentity,
+        ) -> Result<RegistryMutation, RegistryError> {
+            Ok(RegistryMutation::NotFound)
+        }
+        async fn expire_incarnation(
+            &self,
+            _identity: &WorkerIdentity,
+            _now_ms: u64,
+        ) -> Result<RegistryMutation, RegistryError> {
+            Ok(RegistryMutation::NotFound)
+        }
+        async fn record_process_exit(
+            &self,
+            _identity: &WorkerIdentity,
+            _receipt: WorkerProcessExit,
+        ) -> Result<RegistryMutation, RegistryError> {
+            Ok(RegistryMutation::NotFound)
+        }
+    }
+
+    fn test_activation(run: &str, thread: &str) -> RunActivation {
+        RunActivation::new(
+            RunId(run.into()),
+            ThreadId(thread.into()),
+            ExecutableAgentSnapshot {
+                id: ExecutableAgentSnapshotId("snap".into()),
+                metadata: Default::default(),
+                root_agent_id: AgentId("agent".into()),
+                resolved_spec: ResolvedSpec {
+                    model_candidates: Vec::new(),
+                    catalog_fingerprint: CatalogFingerprint("fp".into()),
+                    instructions: "test".into(),
+                    max_steps: Some(4),
+                    delegation_limits: Default::default(),
+                    model_binding: ResolvedModelCandidate::host(
+                        ModelBinding::parse("prov", "model", "acp:test")
+                            .expect("valid test model binding"),
+                    ),
+                    tool_descriptors: Vec::new(),
+                    plugin_ids: Vec::new(),
+                    plugin_config: Default::default(),
+                    context_policy: Default::default(),
+                    tool_presentation: Default::default(),
+                },
+                fingerprint: CatalogFingerprint("fp".into()),
+            },
+            vec![Message::text(MessageId("u1".into()), Role::User, "go")],
+        )
+    }
+
+    #[tokio::test]
+    async fn worker_placed_sessions_retire_quarantined_attempt_enforces_directory_and_cas() {
+        let clock = Arc::new(ManualClock::new(1_000));
+        let store = Arc::new(awaken_dispatch::MemoryDispatchStore::new(clock.clone()));
+        let owner = Arc::new(
+            awaken_dispatch_erasure::AnyCoordinatorDispatch::from_durable_dispatch(store.clone()),
+        );
+        let mut sessions = super::super::tests::delivery(None).await;
+        sessions.ports.owner = owner.clone();
+
+        // Missing directory fails closed.
+        let missing_dir_claim = awaken_worker_contract::RunClaim {
+            run_id: RunId("run-q".into()),
+            owner: "worker-a:1:inc".into(),
+            epoch: 1,
+        };
+        let err = sessions
+            .retire_quarantined_attempt("thread-q", &missing_dir_claim, "op:ref", 2_000)
+            .await
+            .expect_err("missing worker directory must fail closed");
+        assert_eq!(err.kind, ApplicationErrorKind::Conflict);
+
+        // Bind worker directory and create an expired, cancelled, occupied slot.
+        sessions.ports.worker_directory = Some(Arc::new(EmptyWorkerDirectory));
+        store
+            .enqueue(RunDispatch::new(test_activation("run-q", "thread-q")))
+            .await
+            .unwrap();
+        let claimed = store
+            .claim("worker-a:1:inc", 100, &Default::default())
+            .await
+            .unwrap()
+            .expect("claim run");
+        let claim = awaken_worker_contract::RunClaim::from(&claimed.lease);
+        assert_eq!(
+            store.begin_attempt(&claim, None).await.unwrap(),
+            awaken_dispatch_contract::AttemptAdmission::Applied
+        );
+        assert!(store.cancel(&claim.run_id).await.unwrap().is_some());
+        clock.set(5_000);
+
+        // Wrong epoch (literal 99) fails closed.
+        let wrong_claim = awaken_worker_contract::RunClaim {
+            epoch: 99,
+            ..claim.clone()
+        };
+        let wrong_epoch = sessions
+            .retire_quarantined_attempt("thread-q", &wrong_claim, "operator:quarantine:1", 5_000)
+            .await
+            .expect_err("wrong epoch must fail closed");
+        assert_eq!(wrong_epoch.kind, ApplicationErrorKind::Conflict);
+
+        // Exact CAS match retires the slot.
+        let retired = sessions
+            .retire_quarantined_attempt("thread-q", &claim, "operator:quarantine:1", 5_000)
+            .await
+            .expect("exact match retires slot");
+        assert!(retired);
+        assert!(
+            store
+                .load_physical_attempt(&claim.run_id)
+                .await
+                .unwrap()
+                .is_none(),
+            "occupied slot cleared after retirement"
+        );
+
+        // Exact replay is idempotent (Ok(false)); conflicting evidence fails closed.
+        let replay = sessions
+            .retire_quarantined_attempt("thread-q", &claim, "operator:quarantine:1", 5_000)
+            .await
+            .expect("exact replay is idempotent");
+        assert!(!replay);
+        let conflict = sessions
+            .retire_quarantined_attempt("thread-q", &claim, "operator:quarantine:different", 5_000)
+            .await
+            .expect_err("conflicting replay must fail closed");
+        assert_eq!(conflict.kind, ApplicationErrorKind::Conflict);
     }
 }

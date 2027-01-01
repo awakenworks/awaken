@@ -24,6 +24,7 @@ mod activity_settlement_owner;
 mod archive_race;
 mod budget_resume;
 mod budget_tightening;
+mod fault_amplification_s1_s8;
 mod file_authorization;
 mod first_materialization;
 mod input_mounts;
@@ -3455,6 +3456,7 @@ async fn coordinated_follow_up_admission_uses_existing_thread_authorities() {
             RunState::Ended(EndCause::Error(Failure::Inference {
                 code: "unauthorized".into(),
                 message: "terminal child failure".into(),
+                retry_after_secs: None,
             })),
             false,
         ),

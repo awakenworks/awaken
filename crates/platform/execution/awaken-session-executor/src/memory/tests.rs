@@ -636,6 +636,7 @@ async fn agent_selector_runs_the_subagent_and_parses_its_reply() {
             clock.clone(),
         )),
     )));
+    let temp = tempfile::tempdir().expect("selector sandbox temp dir");
     let selector = AgentSelector::new(
         Arc::new(IndexModel),
         awaken_ext_memory::default_selector_agent(
@@ -645,9 +646,7 @@ async fn agent_selector_runs_the_subagent_and_parses_its_reply() {
         .expect("literal model reference"),
         commit,
         clock.clone(),
-        Arc::new(LocalProvider::new(
-            std::env::temp_dir().join(format!("awaken-mem-select-{}", std::process::id())),
-        )),
+        Arc::new(LocalProvider::new(temp.path())),
     );
     let manifest = vec![
         (0usize, "alpha".to_string()),

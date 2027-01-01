@@ -29,6 +29,8 @@ pub mod application_access;
 pub mod application_access_store;
 mod artifact_publication;
 mod browser_cors;
+pub mod client_attachments;
+pub mod client_sessions;
 pub mod client_tokens;
 pub mod console;
 pub mod control_service_boundary;
@@ -59,6 +61,7 @@ mod execution_ports;
 mod extraction_references;
 #[cfg(test)]
 mod inference_publication_tests;
+mod internal_http_retry;
 mod managed_lifecycle;
 pub mod mcp_export;
 mod org_admission;
@@ -90,11 +93,10 @@ pub use coordinator_component::{
 pub use coordinator_persistence::open_durable_runtime_authority;
 pub use coordinator_persistence::{
     AgentMaintenanceInstaller, CoordinatorPersistence, ExternalAgentPersistence,
-    ObjectAgentPersistence, migrate_postgres_schema as migrate_postgres_coordinator_schema,
+    migrate_postgres_schema as migrate_postgres_coordinator_schema,
     migrate_postgres_schema_with_pool as migrate_postgres_coordinator_schema_with_pool,
-    object_agent_persistence, open as open_coordinator_persistence,
-    open_existing as open_existing_coordinator_persistence, open_external_coordinator_persistence,
-    open_object_coordinator_persistence,
+    open as open_coordinator_persistence, open_existing as open_existing_coordinator_persistence,
+    open_external_coordinator_persistence,
     open_with_worker_directory as open_coordinator_persistence_with_worker_directory,
     postgres_migration_profiles as postgres_coordinator_migration_profiles,
 };
@@ -420,6 +422,7 @@ pub async fn mount_with_managed_and_application_access_and_models(
             worker_execution_stops: None,
             worker_create_broker_router: None,
             credential_grants: Default::default(),
+            worker_permission_evaluator: None,
             repository_transport_authorizer: None,
             worker_directory: managed_state.worker_directory.clone(),
             ai_sdk_browser_cors: AiSdkBrowserCors::default(),
@@ -463,6 +466,9 @@ pub struct ManagedRoutingExtensions {
     pub worker_create_broker_router: Option<Router>,
     /// The issuers of the one Worker credential grant endpoint.
     pub credential_grants: awaken_dispatch_http::WorkerCredentialGrantIssuers,
+    /// Optional remote Worker permission evaluator (`POST /v1/worker/permission/evaluate`).
+    pub worker_permission_evaluator:
+        Option<Arc<dyn awaken_dispatch_contract::WorkerPermissionEvaluator>>,
     pub repository_transport_authorizer:
         Option<Arc<dyn awaken_resource_worker_http::RepositoryTransportAuthorizer>>,
     pub worker_directory: Arc<dyn awaken_worker_registry::WorkerDirectory>,
@@ -1048,6 +1054,10 @@ async fn mount_with_managed_over(
                     awaken_worker_transport_security::HeaderWorkerAuthenticator,
                 ),
                 worker_placement_policy: None,
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "test-support scenario harness reads optional scenario binding toggle from environment"
+                )]
                 worker_execution_bindings: std::env::var_os("AWAKEN_SCENARIO_EXECUTION_BINDING")
                     .filter(|value| !value.is_empty() && value != "0")
                     .map(|_| {
@@ -1057,6 +1067,7 @@ async fn mount_with_managed_over(
                 worker_execution_stops: None,
                 worker_create_broker_router: None,
                 credential_grants: Default::default(),
+                worker_permission_evaluator: None,
                 repository_transport_authorizer: None,
                 worker_directory: managed_state.worker_directory.clone(),
                 ai_sdk_browser_cors: AiSdkBrowserCors::default(),
@@ -1214,6 +1225,7 @@ async fn mount_with_managed_over_and_models(
         worker_execution_stops,
         worker_create_broker_router,
         credential_grants,
+        worker_permission_evaluator,
         repository_transport_authorizer,
         worker_directory,
         ai_sdk_browser_cors,
@@ -1347,6 +1359,11 @@ async fn mount_with_managed_over_and_models(
     // already bound it back into the executor as its background submission.
     let session_runs = execution.session_runs.clone();
     let admitted_runs: Arc<dyn Runs> = session_runs.clone();
+    let client_attachments = client_attachments_router(
+        managed_state.clone(),
+        worker_file_application.clone(),
+        &application_access,
+    );
     let (ai_sdk, ag_ui) = application_protocol_routers(
         &session_runs,
         application_access,
@@ -1354,6 +1371,7 @@ async fn mount_with_managed_over_and_models(
         org_admission.as_ref(),
     );
     let application = ai_sdk.merge(ag_ui);
+    let application = application.merge(client_attachments);
     // Inside the local Workspace scope this composition stamps below.
     let a2a = org_admission::admitted(
         awaken_protocol_a2a::router_with_storage_root(
@@ -1429,6 +1447,9 @@ async fn mount_with_managed_over_and_models(
     ) {
         worker_dispatch =
             worker_dispatch.with_session_publication(session_application.realizations());
+    }
+    if let Some(evaluator) = worker_permission_evaluator {
+        worker_dispatch = worker_dispatch.with_permission_evaluator(evaluator);
     }
     let dispatch_router =
         awaken_dispatch_http::dispatch_transport_router_with_service(Arc::new(worker_dispatch));
@@ -1579,10 +1600,51 @@ mod dream_model_runtime_tests {
     }
 }
 
-/// The browser application protocols (AI SDK and AG-UI) over one Session Run
-/// application, kept apart so the caller merges them: Org admission inside the
-/// application guard, which stamps the authenticated Workspace scope it meters,
-/// and CORS outside the AI SDK guard only.
+struct SessionRunChildThreadResolver {
+    session_runs: Arc<awaken_session_application::SessionRunApplication>,
+}
+
+#[async_trait::async_trait]
+impl awaken_authz_enforce::SessionChildThreadResolver for SessionRunChildThreadResolver {
+    async fn owns_child_thread(
+        &self,
+        workspace_id: &str,
+        managed_session_id: &str,
+        child_thread_id: &str,
+    ) -> Result<bool, awaken_authz_enforce::ApplicationAuthenticationError> {
+        self.session_runs
+            .owns_child_thread(workspace_id, managed_session_id, child_thread_id)
+            .await
+            .map_err(|_| awaken_authz_enforce::ApplicationAuthenticationError::Unavailable)
+    }
+}
+
+/// The browser application protocols (AI SDK, AG-UI, and protocol-neutral
+/// client thread attachments) over one Session Run / Resource application, kept
+/// apart so the caller merges them: Org admission inside the application guard,
+/// which stamps the authenticated Workspace scope it meters, and CORS outside
+/// the browser guards.
+fn client_attachments_router(
+    managed_state: Arc<ManagedState>,
+    files: Arc<dyn awaken_resource_contract::FileApplicationService>,
+    application_access: &ApplicationAccessMount,
+) -> Router {
+    let attachments = crate::client_attachments::router(managed_state, files);
+    match application_access {
+        ApplicationAccessMount::Guarded(application_access) => {
+            let application_authenticator: Arc<
+                dyn awaken_authz_enforce::ApplicationAccessAuthenticator,
+            > = application_access.clone();
+            attachments.layer(axum::middleware::from_fn_with_state(
+                application_authenticator,
+                awaken_authz_enforce::application_guard,
+            ))
+        }
+        #[cfg(feature = "test-support")]
+        ApplicationAccessMount::ExplicitlyUnguardedTest => attachments,
+    }
+}
+
 fn application_protocol_routers(
     session_runs: &Arc<awaken_session_application::SessionRunApplication>,
     application_access: ApplicationAccessMount,
@@ -1599,6 +1661,10 @@ fn application_protocol_routers(
             Arc::new(session_runs.as_ref().clone().with_first_run_creation())
         }
     };
+    let child_resolver: Arc<dyn awaken_authz_enforce::SessionChildThreadResolver> =
+        Arc::new(SessionRunChildThreadResolver {
+            session_runs: session_runs.clone(),
+        });
     let ai_sdk = org_admission::admitted(
         awaken_protocol_ai_sdk::router_with_owner_scope(session_runs.clone()),
         org_admission,
@@ -1615,23 +1681,32 @@ fn application_protocol_routers(
                 dyn awaken_authz_enforce::ApplicationAccessAuthenticator,
             > = application_access;
             (
-                ai_sdk.layer(axum::middleware::from_fn_with_state(
-                    application_authenticator.clone(),
-                    awaken_authz_enforce::application_guard,
-                )),
-                ag_ui.layer(axum::middleware::from_fn_with_state(
-                    application_authenticator,
-                    awaken_authz_enforce::application_guard,
-                )),
+                ai_sdk
+                    .layer(axum::middleware::from_fn_with_state(
+                        application_authenticator.clone(),
+                        awaken_authz_enforce::application_guard,
+                    ))
+                    .layer(axum::Extension(child_resolver.clone())),
+                ag_ui
+                    .layer(axum::middleware::from_fn_with_state(
+                        application_authenticator,
+                        awaken_authz_enforce::application_guard,
+                    ))
+                    .layer(axum::Extension(child_resolver)),
             )
         }
         #[cfg(feature = "test-support")]
         ApplicationAccessMount::ExplicitlyUnguardedTest => (ai_sdk, ag_ui),
     };
-    // CORS wraps the already guarded AI SDK router so a matching browser
-    // preflight is answered before bearer classification. It is deliberately
-    // applied before merging AG-UI, keeping every sibling protocol closed.
-    (ai_sdk_browser_cors.apply(ai_sdk), ag_ui)
+    // CORS wraps the already guarded browser application routers so a matching
+    // browser preflight is answered before bearer classification. `apply` uses
+    // the AI SDK allowlist; `apply_ag_ui` uses `browser_origins` only, keeping
+    // legacy `ai_sdk_browser_origins` deployments from widening AG-UI while
+    // never exposing control-plane or management routes.
+    (
+        ai_sdk_browser_cors.apply(ai_sdk),
+        ai_sdk_browser_cors.apply_ag_ui(ag_ui),
+    )
 }
 
 fn with_local_workspace_scope(router: Router, local_workspace: String) -> Router {
@@ -1687,5 +1762,311 @@ fn resource_manifest_routes(state: Arc<awaken_protocol_managed::ManagedState>) -
     .with_state(state)
 }
 
-/// Object transport configuration for the canonical paired Agent persistence selection.
-pub use awaken_store_s3::S3Config as AgentObjectStorageConfig;
+#[cfg(test)]
+mod application_protocol_wiring_tests {
+    use std::sync::Arc;
+
+    use awaken_protocol_managed_testkit::{
+        RehydrateFake, create_session_fixture, environment_fixture, sample_persisted,
+    };
+    use awaken_session_execution_contract::{
+        CoordinatedThreadLink, CoordinatedThreadTarget, SessionExecutionRoles,
+    };
+    use awaken_session_types::SessionId;
+    use axum::body::{Body, to_bytes};
+    use axum::http::{HeaderValue, Method, Request, StatusCode, header};
+    use serde_json::{Value, json};
+    use tower::ServiceExt as _;
+
+    use super::*;
+    use crate::application_access::{CreateApplicationThreadBinding, CreateApplicationToken};
+    use crate::application_access_store::ApplicationAccessStore;
+
+    struct WiredChildRuns;
+
+    #[async_trait::async_trait]
+    impl awaken_runtime_contract::runs::Runs for WiredChildRuns {
+        async fn run(
+            &self,
+            _: &str,
+            _: &str,
+            _: Option<String>,
+            _: Vec<awaken_agent_contract::agent::message::Message>,
+        ) -> Result<
+            awaken_runtime_contract::runs::StepOutcome,
+            awaken_runtime_contract::runs::RunError,
+        > {
+            unreachable!("not used")
+        }
+        async fn resume(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: awaken_runtime_contract::runs::RunResume,
+        ) -> Result<
+            awaken_runtime_contract::runs::StepOutcome,
+            awaken_runtime_contract::runs::RunError,
+        > {
+            unreachable!("not used")
+        }
+        async fn pending(
+            &self,
+            _: &str,
+        ) -> Result<
+            Option<awaken_runtime_contract::runs::Pending>,
+            awaken_runtime_contract::runs::RunError,
+        > {
+            Ok(None)
+        }
+        async fn history(
+            &self,
+            thread: &str,
+        ) -> Result<
+            Vec<awaken_agent_contract::agent::message::Message>,
+            awaken_runtime_contract::runs::RunError,
+        > {
+            if thread == "sthr_wired_child_1" {
+                return Ok(vec![awaken_agent_contract::agent::message::Message::text(
+                    awaken_agent_contract::agent::message::Id("m_wired_child".into()),
+                    awaken_agent_contract::agent::message::Role::Assistant,
+                    "wired child finding",
+                )]);
+            }
+            Ok(Vec::new())
+        }
+        fn model(&self) -> String {
+            "wired-child".into()
+        }
+    }
+
+    #[tokio::test]
+    async fn application_protocol_routers_wire_real_child_thread_resolver_and_cors_end_to_end() {
+        // P1-5: exercises the real Coordinator `application_protocol_routers` seam:
+        // AiSdkBrowserCors -> application_guard -> real SessionRunChildThreadResolver ->
+        // real SessionRunApplication -> AI SDK & AG-UI routers.
+        let clock: Arc<dyn awaken_time::WallClock> =
+            Arc::new(awaken_lease_testkit::ManualClock::new(1_700_000_000_000));
+        let directory: Arc<dyn awaken_worker_registry::WorkerDirectory> =
+            Arc::new(awaken_worker_registry::MemoryWorkerDirectory::new());
+        let dispatch = Arc::new(
+            awaken_dispatch_erasure::AnyCoordinatorDispatch::from_durable_dispatch(Arc::new(
+                awaken_dispatch::MemoryDispatchStore::new(clock.clone()),
+            )),
+        );
+        let repo = awaken_protocol_managed_testkit::ephemeral_session_repository().await;
+        let runtime = Arc::new(RehydrateFake::default());
+        runtime.coordinated.lock().push(CoordinatedThreadLink {
+            session_id: SessionId::from("sesn_wired_parent"),
+            thread_id: awaken_agent_contract::agent::thread::Id("sthr_wired_child_1".into()),
+            target: CoordinatedThreadTarget::Agent {
+                agent_id: "researcher".into(),
+            },
+            created_by_operation_id: "op_wired_1".into(),
+            latest_run_id: Some(awaken_agent_contract::agent::run::Id("run_wired_1".into())),
+        });
+
+        let probe = Arc::new(awaken_session_application::ExecutionObservationProbe::default());
+        let sessions_app = Arc::new(
+            awaken_session_application::SessionApplicationBuilder::new(
+                SessionExecutionRoles::colocated(runtime.clone(), runtime.clone()),
+                awaken_session_application::SessionPersistence::new(repo.clone(), clock.clone()),
+                environment_fixture(clock.clone()).execution,
+                awaken_session_application::SessionExecutionAdmission::new(
+                    dispatch, directory, probe,
+                ),
+                Arc::new(awaken_ext_builtin_tools::WebToolConfigurationCompiler),
+            )
+            .build()
+            .expect("session application"),
+        );
+
+        create_session_fixture(
+            repo.as_ref(),
+            "ws_wired",
+            sample_persisted("sesn_wired_parent"),
+        )
+        .await;
+
+        let session_runs = Arc::new(awaken_session_application::SessionRunApplication::new(
+            Arc::new(WiredChildRuns),
+            sessions_app.run_admissions(),
+            sessions_app.coordination(),
+            |_| Ok("ws_wired".into()),
+            |_| Ok(Some("agent".into())),
+        ));
+        let access_store = Arc::new(
+            ApplicationAccessStore::open_in_memory(clock.clone())
+                .await
+                .expect("access store"),
+        );
+        let issued = crate::application_access::issue_application_access(
+            access_store.as_ref(),
+            repo.as_ref(),
+            "ws_wired",
+            CreateApplicationToken {
+                protocols: vec!["ai-sdk".into(), "ag-ui".into()],
+                operations: vec!["thread.run".into(), "thread.messages.read".into()],
+                thread_bindings: vec![CreateApplicationThreadBinding {
+                    external_thread_id: "thr_wired_ext".into(),
+                    managed_session_id: "sesn_wired_parent".into(),
+                }],
+                expires_in_seconds: 300,
+                allowed_origin: Some("https://app.wired.example".into()),
+            },
+        )
+        .await
+        .expect("issue token");
+        let bearer = format!("Bearer {}", issued.access_token);
+        let cors = AiSdkBrowserCors::try_from_config(
+            vec![],
+            vec!["https://app.wired.example".into()],
+            None,
+        )
+        .unwrap();
+
+        let (ai_sdk, ag_ui) = application_protocol_routers(
+            &session_runs,
+            ApplicationAccessMount::Guarded(access_store),
+            &cors,
+            None,
+        );
+        let app = ai_sdk.merge(ag_ui);
+
+        // 1) GET .../children on AI SDK & AG-UI lists the real coordinated child thread + CORS
+        for path in [
+            "/v1/ai-sdk/threads/thr_wired_ext/children",
+            "/v1/ag-ui/threads/thr_wired_ext/children",
+        ] {
+            let res = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::GET)
+                        .uri(path)
+                        .header(header::AUTHORIZATION, &bearer)
+                        .header(header::ORIGIN, "https://app.wired.example")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK, "children {path}");
+            assert_eq!(
+                res.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN),
+                Some(&HeaderValue::from_static("https://app.wired.example"))
+            );
+            let body: Value =
+                serde_json::from_slice(&to_bytes(res.into_body(), 64 * 1024).await.unwrap())
+                    .unwrap();
+            assert_eq!(body["items"][0]["id"], "sthr_wired_child_1");
+            assert_eq!(body["items"][0]["agent_id"], "researcher");
+        }
+
+        // 2) Real SessionRunChildThreadResolver admits owned child read/stream & refuses foreign/POST
+        let child_msg = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/v1/ai-sdk/threads/sthr_wired_child_1/messages")
+                    .header(header::AUTHORIZATION, &bearer)
+                    .header(header::ORIGIN, "https://app.wired.example")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(child_msg.status(), StatusCode::OK);
+        let child_msg_json: Value =
+            serde_json::from_slice(&to_bytes(child_msg.into_body(), 64 * 1024).await.unwrap())
+                .unwrap();
+        assert_eq!(child_msg_json["items"][0]["id"], "m_wired_child");
+
+        // 2b) Active child thread reconnect (`latest_run_id: Some(...)` -> RehydrateFake Running snapshot)
+        //     attaches via real `SessionRunApplication::observe_in_flight_child_thread_for_owner` -> 200 SSE!
+        let child_stream_active = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/v1/ai-sdk/chat/sthr_wired_child_1/stream")
+                    .header(header::AUTHORIZATION, &bearer)
+                    .header(header::ORIGIN, "https://app.wired.example")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(child_stream_active.status(), StatusCode::OK);
+        assert_eq!(
+            child_stream_active
+                .headers()
+                .get("x-vercel-ai-ui-message-stream"),
+            Some(&HeaderValue::from_static("v1"))
+        );
+        assert_eq!(
+            child_stream_active
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN),
+            Some(&HeaderValue::from_static("https://app.wired.example"))
+        );
+        assert_eq!(
+            child_stream_active.headers().get(header::CACHE_CONTROL),
+            Some(&HeaderValue::from_static("no-store"))
+        );
+
+        // 2c) Idle child thread reconnect (`latest_run_id: None`) returns 204 No Content (`no-store`).
+        runtime.coordinated.lock()[0].latest_run_id = None;
+        let child_stream_idle = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/v1/ai-sdk/chat/sthr_wired_child_1/stream")
+                    .header(header::AUTHORIZATION, &bearer)
+                    .header(header::ORIGIN, "https://app.wired.example")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(child_stream_idle.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            child_stream_idle.headers().get(header::CACHE_CONTROL),
+            Some(&HeaderValue::from_static("no-store"))
+        );
+
+        let foreign_child = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/v1/ai-sdk/threads/sthr_other_999/messages")
+                    .header(header::AUTHORIZATION, &bearer)
+                    .header(header::ORIGIN, "https://app.wired.example")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(foreign_child.status(), StatusCode::FORBIDDEN);
+
+        let child_post = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/ai-sdk/chat")
+                    .header(header::AUTHORIZATION, &bearer)
+                    .header(header::ORIGIN, "https://app.wired.example")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({ "id": "sthr_wired_child_1", "messages": [] }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(child_post.status(), StatusCode::FORBIDDEN);
+    }
+}

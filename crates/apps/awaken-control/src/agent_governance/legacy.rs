@@ -368,6 +368,7 @@ mod tests {
             "/v1/config/agents/__admin_assistant/ensure",
             "/v1/config/agent-previews/preview-a",
             "/v1/awaken/agents/execution-evidence",
+            "/v1/awaken/agents/a/extensions",
         ] {
             assert_eq!(
                 classify(&Method::POST, path),
@@ -375,6 +376,14 @@ mod tests {
                 "{path}"
             );
         }
+        assert_eq!(
+            classify(&Method::GET, "/v1/awaken/agents/a/extensions"),
+            Some(Operation::Closed)
+        );
+        assert_eq!(
+            classify(&Method::PATCH, "/v1/awaken/agents/a/extensions"),
+            Some(Operation::Closed)
+        );
         assert_eq!(
             classify(&Method::PUT, "/v1/config/agents/a"),
             Some(Operation::Agent("agent.definition.write"))

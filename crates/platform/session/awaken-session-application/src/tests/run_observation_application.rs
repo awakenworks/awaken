@@ -371,3 +371,92 @@ async fn a4_an_admitted_run_is_announced_from_the_session_root_before_its_first_
         vec!["u1", "a1"]
     );
 }
+
+#[tokio::test]
+async fn a5_child_thread_observation_streams_owned_child_and_hides_unowned_or_foreign() {
+    // Cause/effect decision table (P0-2) through the REAL SessionRunApplication:
+    // - A5a: unowned child id or foreign workspace -> Ok(None), nothing sent;
+    // - A5b: owned child with no running Run -> Ok(None), nothing sent;
+    // - A5c: owned child with an in-flight Run (while parent has no running Run) ->
+    //        emits RunStarted, follows child snapshot to NaturalEnd, returns child messages.
+    let parent = "parent-observed-child";
+    // `RecordingReplyRuntime::coordinated_threads` owns `reply-child` for any parent Session.
+    let child = "reply-child";
+    let fixture = fixture(vec![persisted(parent, false, "idle")], None).await;
+
+    // A5a: unowned child & foreign workspace return Ok(None) with zero events.
+    for (owner, child_id) in [(OWNER, "sthr_not_owned"), ("foreign-workspace", child)] {
+        let (sink, mut receiver) = channel();
+        let observed = fixture
+            .protocol
+            .observe_in_flight_child_thread_for_owner(owner, parent, child_id, None, sink)
+            .await
+            .expect("unowned/foreign child is not an error");
+        assert!(observed.is_none(), "A5a {owner}/{child_id}");
+        assert!(receiver.try_recv().is_err(), "A5a {owner}/{child_id}");
+    }
+
+    // A5b: owned child with no running Run returns Ok(None).
+    {
+        let (sink, mut receiver) = channel();
+        let observed = fixture
+            .protocol
+            .observe_in_flight_child_thread_for_owner(OWNER, parent, child, None, sink)
+            .await
+            .expect("idle child returns Ok(None)");
+        assert!(observed.is_none(), "A5b idle child");
+        assert!(receiver.try_recv().is_err(), "A5b idle child");
+    }
+
+    // A5c: owned child has a running Run while parent is idle -> follows child Run to End.
+    fixture.runtime.boundaries.set_recovery_snapshot(
+        parent,
+        &ThreadId(child.into()),
+        thread_snapshot(
+            child,
+            RunState::Running,
+            vec![text("cu1", Role::User, "dig")],
+        ),
+    );
+    let (sink, mut receiver) = channel();
+    let runtime = fixture.runtime.clone();
+    let protocol = Arc::new(fixture.protocol);
+    let observing = {
+        let protocol = protocol.clone();
+        tokio::spawn(async move {
+            protocol
+                .observe_in_flight_child_thread_for_owner(OWNER, parent, child, Some("cu1"), sink)
+                .await
+        })
+    };
+    assert_eq!(
+        next(&mut receiver, "child RunStarted").await,
+        AgentEvent::Fact(Fact::RunStarted)
+    );
+    runtime.boundaries.set_recovery_snapshot(
+        parent,
+        &ThreadId(child.into()),
+        thread_snapshot(
+            child,
+            RunState::Ended(EndCause::NaturalEnd),
+            vec![
+                text("cu1", Role::User, "dig"),
+                text("ca1", Role::Assistant, "child findings"),
+            ],
+        ),
+    );
+    let outcome = observing
+        .await
+        .unwrap()
+        .unwrap()
+        .expect("A5c child Run followed to settlement");
+    assert_eq!(outcome.run_id(), Some(&RunId(RUN.into())));
+    assert_eq!(
+        outcome
+            .new_messages
+            .iter()
+            .map(|message| message.id.0.as_str())
+            .collect::<Vec<_>>(),
+        vec!["ca1"]
+    );
+}

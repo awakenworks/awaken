@@ -17,25 +17,21 @@
 /// public contract is `u64`; all stores normalize through this one boundary so
 /// SQLite/Postgres never turn a far-future value into a negative integer and the
 /// memory backend observes the same due/lease semantics.
-#[cfg(any(feature = "durable", test, kani))]
-pub(crate) const MAX_STORE_MILLIS: u64 = i64::MAX as u64;
+pub const MAX_STORE_MILLIS: u64 = i64::MAX as u64;
 
 #[must_use]
-#[cfg(any(feature = "durable", test, kani))]
-pub(crate) fn normalize_millis(value: u64) -> u64 {
+pub fn normalize_millis(value: u64) -> u64 {
     value.min(MAX_STORE_MILLIS)
 }
 
 #[must_use]
-#[cfg(feature = "durable")]
-pub(crate) fn db_millis(value: u64) -> i64 {
+pub fn db_millis(value: u64) -> i64 {
     normalize_millis(value) as i64
 }
 
 /// Decode a persisted millisecond value without allowing a legacy negative
 /// integer to wrap into a far-future `u64` deadline.
-#[cfg(feature = "durable")]
-pub(crate) fn millis_from_db(value: i64) -> Result<u64, &'static str> {
+pub fn millis_from_db(value: i64) -> Result<u64, &'static str> {
     u64::try_from(value).map_err(|_| "persisted millisecond value is negative")
 }
 
@@ -46,12 +42,10 @@ pub(crate) fn millis_from_db(value: i64) -> Result<u64, &'static str> {
 /// half lives with the transition rules every backend already shares. Before it
 /// was named, the same comparison was spelled four times in Rust --- twice
 /// normalizing `now` and twice not --- plus once per SQL query.
-#[cfg(any(feature = "durable", test, kani))]
-pub(crate) use awaken_dispatch_contract::deadline_has_passed;
+pub use awaken_dispatch_contract::deadline_has_passed;
 
 #[must_use]
-#[cfg(any(feature = "durable", test, kani))]
-pub(crate) fn deadline_millis(now_ms: u64, lease_ms: u64) -> u64 {
+pub fn deadline_millis(now_ms: u64, lease_ms: u64) -> u64 {
     normalize_millis(now_ms.saturating_add(lease_ms))
 }
 

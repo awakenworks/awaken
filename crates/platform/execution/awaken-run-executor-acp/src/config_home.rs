@@ -58,6 +58,17 @@ pub struct ConfigHome {
     root: PathBuf,
 }
 
+fn ephemeral_config_home_base() -> &'static Path {
+    static BASE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    BASE.get_or_init(|| {
+        use std::collections::hash_map::RandomState;
+        use std::hash::BuildHasher;
+        let pid = std::process::id();
+        let nonce = RandomState::new().hash_one(pid);
+        std::env::temp_dir().join(format!("awaken-config-home-{pid}-{nonce:016x}"))
+    })
+}
+
 impl ConfigHome {
     /// Open (creating) the config home for `thread_id`. `store_dir` is the durable
     /// root (`DeploymentConfig::storage_dir`) when set; otherwise a per-process temp dir keeps
@@ -66,9 +77,7 @@ impl ConfigHome {
     pub fn open(store_dir: Option<&Path>, thread_id: &str) -> io::Result<Self> {
         let root = match store_dir {
             Some(dir) => dir.join("threads").join(thread_id).join("config_home"),
-            None => std::env::temp_dir()
-                .join(format!("awaken-config-home-{}", std::process::id()))
-                .join(thread_id),
+            None => ephemeral_config_home_base().join(thread_id),
         };
         fs::create_dir_all(&root)?;
         Ok(Self { root })
@@ -128,21 +137,23 @@ impl ConfigHome {
 mod tests {
     use super::*;
 
-    fn temp_root(tag: &str) -> PathBuf {
-        std::env::temp_dir().join(format!("awaken-ch-test-{}-{}", std::process::id(), tag))
+    fn temp_root(tag: &str) -> tempfile::TempDir {
+        tempfile::Builder::new()
+            .prefix(&format!("awaken-ch-test-{tag}-"))
+            .tempdir()
+            .unwrap()
     }
 
     #[test]
     fn durable_config_home_has_a_stable_per_thread_path_and_persists() {
         let base = temp_root("durable");
-        let _ = fs::remove_dir_all(&base);
 
-        let home = ConfigHome::open(Some(&base), "thr_1").unwrap();
+        let home = ConfigHome::open(Some(base.path()), "thr_1").unwrap();
         home.write("CLAUDE.md", b"# memory").unwrap();
 
         // A second open for the same thread lands on the same path and sees the file
         // (a warm cross-session resume).
-        let again = ConfigHome::open(Some(&base), "thr_1").unwrap();
+        let again = ConfigHome::open(Some(base.path()), "thr_1").unwrap();
         assert_eq!(again.root(), home.root());
         assert_eq!(
             again.read("CLAUDE.md").unwrap().as_deref(),
@@ -150,18 +161,15 @@ mod tests {
         );
 
         // A different thread gets a different home.
-        let other = ConfigHome::open(Some(&base), "thr_2").unwrap();
+        let other = ConfigHome::open(Some(base.path()), "thr_2").unwrap();
         assert_ne!(other.root(), home.root());
         assert!(other.read("CLAUDE.md").unwrap().is_none());
-
-        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
     fn forced_cold_drops_scratch_but_keeps_retained_across_sessions() {
         let base = temp_root("cold");
-        let _ = fs::remove_dir_all(&base);
-        let home = ConfigHome::open(Some(&base), "t").unwrap();
+        let home = ConfigHome::open(Some(base.path()), "t").unwrap();
         home.write(".credentials.json", b"token").unwrap();
         home.write("scratch.log", b"junk").unwrap();
         home.write("cache/x", b"junk").unwrap();
@@ -179,7 +187,6 @@ mod tests {
         );
         assert!(home.read("scratch.log").unwrap().is_none());
         assert!(home.read("cache/x").unwrap().is_none());
-        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -194,14 +201,12 @@ mod tests {
     #[test]
     fn write_creates_nested_parents_and_read_missing_is_none() {
         let base = temp_root("nested");
-        let _ = fs::remove_dir_all(&base);
-        let home = ConfigHome::open(Some(&base), "t").unwrap();
+        let home = ConfigHome::open(Some(base.path()), "t").unwrap();
         home.write(".config/mcp/config.toml", b"[servers]").unwrap();
         assert_eq!(
             home.read(".config/mcp/config.toml").unwrap().as_deref(),
             Some(&b"[servers]"[..])
         );
         assert!(home.read("absent").unwrap().is_none());
-        let _ = fs::remove_dir_all(&base);
     }
 }

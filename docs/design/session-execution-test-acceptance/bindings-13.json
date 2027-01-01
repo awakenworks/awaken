@@ -318,7 +318,7 @@
     "name": "work_and_dispatch_epochs_are_distinct_types",
     "source_locations": [
       {
-        "path": "crates/platform/dispatch/awaken-dispatch/tests/dispatch_lease_takeover.rs",
+        "path": "crates/platform/dispatch/awaken-dispatch-store/tests/dispatch_lease_takeover.rs",
         "file_sha256": "7b3a2df46f9541128b053391c987d9444ce8c4a9aa263f4301e6585a0eb24efb",
         "relocated_from": "crates/server/awaken-dispatch/tests/dispatch_lease_takeover.rs:402",
         "function": "work_and_dispatch_epochs_are_distinct_types"

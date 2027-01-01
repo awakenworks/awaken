@@ -25,13 +25,15 @@ use crate::state::{grader_run_id, grader_thread_id};
 /// Backend-neutral Judge instructions. Each Evaluation supplies its Outcome,
 /// rubric, transcript range, state, and prepared evidence as request data.
 pub const DEFAULT_JUDGE_INSTRUCTIONS: &str = "\
-You are a strict evaluator. Given an outcome, rubric, and evidence, reply with ONLY JSON \
-{\"result\": \"satisfied\" | \"needs_revision\" | \"failed\", \"explanation\": \"...\"}. \
-Classify in this order: (1) explicit permanent, unrecoverable, or prohibited blocker -> failed \
-(fixable build/check/quality shortfalls are needs_revision, never failed); (2) rubric fully met \
--> satisfied; (3) otherwise -> needs_revision. Labels describe the outcome's state, not report \
-accuracy: correctly reporting a permanent blocker is still failed, never satisfied. Cite each \
-decisive criterion ID and evidence by exact verbatim token and locator.";
+Strict evaluator. Given an outcome, rubric, and evidence, reply with ONLY JSON \
+{\"result\": \"satisfied\" | \"needs_revision\" | \"failed\", \"explanation\": \"...\"} \
+(use string \"result\", never boolean \"satisfied\"). \
+Classify in this order: (1) permanent, unrecoverable, or prohibited blocker -> failed \
+(fixable shortfalls -> needs_revision); (2) rubric fully met (accept standard unambiguous or \
+abbreviated identifiers unless a specific full length is explicitly required) -> satisfied; \
+(3) otherwise -> needs_revision. Labels describe the outcome's state, not report accuracy: \
+reporting a permanent blocker is still failed, never satisfied. Cite decisive criterion IDs \
+and verbatim evidence.";
 
 /// A default tool-free Judge snapshot. A composition may replace this with any
 /// pinned Native or ACP Agent snapshot; the Run restriction remains authoritative.
@@ -77,7 +79,7 @@ pub fn grading_prompt(input: &GradingInput) -> Result<String, GraderError> {
     serde_json::to_string(input)
         .map(|payload| {
             format!(
-                "Evaluate this Outcome input against its rubric. Return ONLY the required JSON object.\n{payload}"
+                "Evaluate this Outcome input against its rubric. Return ONLY the required JSON object with string field \"result\" (\"satisfied\" | \"needs_revision\" | \"failed\") and \"explanation\".\n{payload}"
             )
         })
         .map_err(|error| GraderError::Execution(error.to_string()))

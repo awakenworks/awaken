@@ -56,15 +56,16 @@ type FingerprintKey = (String, String);
 #[derive(Clone)]
 struct CurrentEntry {
     lifecycle_revision: u64,
-    registration: Option<Arc<ExecutableAgentRegistration>>,
+    registration: Option<Arc<CompactRegistration>>,
 }
 
-/// Compact historical registration kept in `CatalogState::revisions`.
+/// Compact registration kept in `CatalogState::current` and `CatalogState::revisions`.
 ///
-/// Storing immutable historical snapshots and profiles as compact JSON
-/// (`Arc<str>`, shared across revisions with the same fingerprint) eliminates
-/// both the ~5x Rust DOM (`IndexMap`/`Vec`/`String`) heap expansion and the
-/// 3x deep-clone amplification during startup hydration and projection refresh.
+/// Storing immutable snapshots and profiles as compact JSON (`Arc<str>`, shared
+/// across `current`, `revisions`, and `fingerprints`) eliminates both the ~6x
+/// Rust DOM (`IndexMap`/`Vec`/`String`) heap expansion across hundreds of active
+/// Agents and the 3x deep-clone amplification during startup hydration and
+/// projection refresh.
 #[derive(Clone)]
 struct CompactRegistration {
     workspace_id: String,
@@ -103,14 +104,19 @@ impl CompactRegistration {
         })
     }
 
+    fn decode_session_profile(
+        &self,
+    ) -> Result<ExecutableAgentSessionProfile, ExecutableAgentRegistrationError> {
+        serde_json::from_str(&self.session_profile_json).map_err(|error| {
+            ExecutableAgentRegistrationError::Storage(format!(
+                "decode executable Agent session profile: {error}"
+            ))
+        })
+    }
+
     fn decode(&self) -> Result<ExecutableAgentRegistration, ExecutableAgentRegistrationError> {
         let snapshot: ExecutableAgentSnapshot = decode_snapshot_json(&self.snapshot_json)?;
-        let session_profile: ExecutableAgentSessionProfile =
-            serde_json::from_str(&self.session_profile_json).map_err(|error| {
-                ExecutableAgentRegistrationError::Storage(format!(
-                    "decode executable Agent session profile: {error}"
-                ))
-            })?;
+        let session_profile = self.decode_session_profile()?;
         Ok(ExecutableAgentRegistration {
             workspace_id: self.workspace_id.clone(),
             agent_id: self.agent_id.clone(),
@@ -146,7 +152,53 @@ fn decode_snapshot_json(
 
 /// Default upper bound on cached historical snapshots retained in RAM when a
 /// durable backing store (e.g. PostgreSQL) is attached for on-demand cold reads.
-pub(crate) const DEFAULT_HISTORY_CACHE_CAPACITY: usize = 256;
+pub(crate) const DEFAULT_HISTORY_CACHE_CAPACITY: usize = 16;
+
+/// Upper bound on decoded active (`current`) registrations cached in RAM so hot
+/// Agents avoid repeated JSON decoding while cold active Agents stay compact JSON.
+const MAX_HOT_DECODED_CURRENT: usize = 16;
+
+#[derive(Default)]
+struct HotDecodedCache {
+    entries: BTreeMap<RevisionKey, Arc<ExecutableAgentRegistration>>,
+    order: VecDeque<RevisionKey>,
+}
+
+impl HotDecodedCache {
+    fn get(
+        &self,
+        key: &RevisionKey,
+        compact: &CompactRegistration,
+    ) -> Option<Arc<ExecutableAgentRegistration>> {
+        self.entries.get(key).and_then(|cached| {
+            (cached.published_at_unix_ms == compact.published_at_unix_ms
+                && cached.publication_sequence == compact.publication_sequence
+                && cached.publication_order_verified == compact.publication_order_verified
+                && cached.snapshot.fingerprint.0 == compact.fingerprint)
+                .then(|| Arc::clone(cached))
+        })
+    }
+
+    fn insert(&mut self, key: RevisionKey, registration: Arc<ExecutableAgentRegistration>) {
+        if self.entries.insert(key.clone(), registration).is_none() {
+            self.order.push_back(key);
+            while self.entries.len() > MAX_HOT_DECODED_CURRENT {
+                let Some(evicted) = self.order.pop_front() else {
+                    break;
+                };
+                self.entries.remove(&evicted);
+            }
+            if self.order.len() > MAX_HOT_DECODED_CURRENT.saturating_mul(2) {
+                self.order.retain(|k| self.entries.contains_key(k));
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+    }
+}
 
 /// On-demand cold-history reader attached by durable registrars so Coordinator
 /// replicas keep only active (`current`) registrations plus a bounded LRU cache
@@ -496,6 +548,7 @@ fn installed_lifecycle_revision_never_rolls_back() {
 #[derive(Default)]
 pub struct ExecutableAgentCatalog {
     state: InvariantRwLock<CatalogState>,
+    hot_decoded: InvariantRwLock<HotDecodedCache>,
     model_reference_projector: OnceLock<Arc<dyn PublishedModelReferenceProjector>>,
     custom_projector_installed: AtomicBool,
     historical_backing: OnceLock<Arc<dyn HistoricalCatalogBacking>>,
@@ -588,6 +641,36 @@ impl ExecutableAgentCatalog {
         self.state.write().map_err(catalog_poisoned)
     }
 
+    pub(crate) fn clear_hot_decoded(&self) -> Result<(), ExecutableAgentRegistrationError> {
+        self.hot_decoded.write().map_err(catalog_poisoned)?.clear();
+        Ok(())
+    }
+
+    fn decode_current_cached(
+        &self,
+        compact: &CompactRegistration,
+    ) -> Result<ExecutableAgentRegistration, ExecutableAgentRegistrationError> {
+        let key = (
+            compact.workspace_id.clone(),
+            compact.agent_id.clone(),
+            compact.source_revision,
+        );
+        if let Some(hit) = self
+            .hot_decoded
+            .read()
+            .map_err(catalog_poisoned)?
+            .get(&key, compact)
+        {
+            return Ok((*hit).clone());
+        }
+        let decoded = Arc::new(compact.decode()?);
+        self.hot_decoded
+            .write()
+            .map_err(catalog_poisoned)?
+            .insert(key, Arc::clone(&decoded));
+        Ok((*decoded).clone())
+    }
+
     fn try_exact(
         &self,
         workspace_id: &str,
@@ -604,7 +687,7 @@ impl ExecutableAgentCatalog {
         }
         // Hot current entries remain addressable by fingerprint even if the
         // bounded historical cache evicted older revisions.
-        let from_current = state
+        let from_current_json = state
             .current
             .iter()
             .filter(|((ws, _), _)| ws == workspace_id)
@@ -612,10 +695,14 @@ impl ExecutableAgentCatalog {
                 entry
                     .registration
                     .as_deref()
-                    .filter(|reg| reg.snapshot.fingerprint.0 == fingerprint)
-                    .map(|reg| reg.snapshot.clone())
+                    .filter(|reg| reg.fingerprint == fingerprint)
+                    .map(|reg| Arc::clone(&reg.snapshot_json))
             });
-        Ok(from_current)
+        drop(state);
+        from_current_json
+            .as_deref()
+            .map(decode_snapshot_json)
+            .transpose()
     }
 
     fn try_current(
@@ -623,11 +710,15 @@ impl ExecutableAgentCatalog {
         workspace_id: &str,
         agent_id: &str,
     ) -> Result<Option<ExecutableAgentRegistration>, ExecutableAgentRegistrationError> {
-        Ok(self
+        let compact = self
             .read_state()?
             .current
             .get(&(workspace_id.to_owned(), agent_id.to_owned()))
-            .and_then(|entry| entry.registration.as_deref().cloned()))
+            .and_then(|entry| entry.registration.clone());
+        compact
+            .as_deref()
+            .map(|entry| self.decode_current_cached(entry))
+            .transpose()
     }
 
     fn try_at_revision(
@@ -640,10 +731,11 @@ impl ExecutableAgentCatalog {
         if let Some(entry) = state
             .current
             .get(&(workspace_id.to_owned(), agent_id.to_owned()))
-            && let Some(current) = entry.registration.as_deref()
+            && let Some(current) = entry.registration.clone()
             && current.source_revision == source_revision
         {
-            return Ok(Some(current.clone()));
+            drop(state);
+            return self.decode_current_cached(&current).map(Some);
         }
         let compact = state
             .revisions
@@ -727,12 +819,23 @@ impl ExecutableAgentCatalog {
         registration: ExecutableAgentRegistration,
     ) -> Result<ExecutableAgentRegistrationOutcome, ExecutableAgentRegistrationError> {
         registration.validate()?;
+        let agent_key = (
+            registration.workspace_id.clone(),
+            registration.agent_id.clone(),
+        );
         let revision_key = (
             registration.workspace_id.clone(),
             registration.agent_id.clone(),
             registration.source_revision,
         );
-        if let Some(existing_compact) = state.revisions.get(&revision_key) {
+        let existing_compact = state.revisions.get(&revision_key).cloned().or_else(|| {
+            state
+                .current
+                .get(&agent_key)
+                .and_then(|entry| entry.registration.clone())
+                .filter(|entry| entry.source_revision == registration.source_revision)
+        });
+        if let Some(existing_compact) = existing_compact {
             let existing = existing_compact.decode()?;
             if existing == registration {
                 return Ok(ExecutableAgentRegistrationOutcome::AlreadyRegistered);
@@ -847,23 +950,24 @@ impl ExecutableAgentCatalog {
             .fingerprint_revisions
             .entry(fingerprint_key.clone())
             .or_insert_with(|| revision_key.clone());
-        state.cache_compact_revision(revision_key, fingerprint_key, compact, shared_snapshot_json);
-
-        let key = (
-            registration.workspace_id.clone(),
-            registration.agent_id.clone(),
+        state.cache_compact_revision(
+            revision_key,
+            fingerprint_key,
+            Arc::clone(&compact),
+            shared_snapshot_json,
         );
+
         let current = state
             .current
-            .get(&key)
+            .get(&agent_key)
             .map(|current| (current.lifecycle_revision, current.registration.is_some()));
         match current_lifecycle_disposition(current, registration.source_revision, true) {
             CurrentLifecycleDisposition::Advance => {
                 state.current.insert(
-                    key,
+                    agent_key,
                     CurrentEntry {
                         lifecycle_revision: registration.source_revision,
-                        registration: Some(Arc::new(registration)),
+                        registration: Some(compact),
                     },
                 );
                 Ok(ExecutableAgentRegistrationOutcome::RegisteredCurrent)
@@ -911,6 +1015,7 @@ impl ExecutableAgentCatalog {
         updated_meta.publication_sequence = Some(evidence.publication_sequence);
         updated_meta.publication_order_verified = evidence.publication_order_verified;
         updated_meta.is_unpublished_preview = false;
+        let mut refreshed_preview_models = false;
         if let Some(existing) = state.revisions.get(&key).cloned() {
             let mut updated = (*existing).clone();
             updated.published_at_unix_ms = Some(evidence.published_at_unix_ms);
@@ -922,11 +1027,10 @@ impl ExecutableAgentCatalog {
                     &CanonicalPublishedModelReferenceProjector,
                 )
                 .map(Arc::from);
+                refreshed_preview_models = true;
             }
             state.revisions.insert(key.clone(), Arc::new(updated));
         }
-        state.revision_meta.insert(key.clone(), updated_meta);
-        state.time_amendments.insert(key);
         if let Some(current) = state
             .current
             .get_mut(&(evidence.workspace_id, evidence.agent_id))
@@ -937,7 +1041,19 @@ impl ExecutableAgentCatalog {
             registered.published_at_unix_ms = Some(evidence.published_at_unix_ms);
             registered.publication_sequence = Some(evidence.publication_sequence);
             registered.publication_order_verified = evidence.publication_order_verified;
+            if was_unpublished_preview
+                && !refreshed_preview_models
+                && let Ok(decoded) = registered.decode()
+            {
+                updated_meta.model_references = registration_model_references(
+                    &decoded,
+                    &CanonicalPublishedModelReferenceProjector,
+                )
+                .map(Arc::from);
+            }
         }
+        state.revision_meta.insert(key.clone(), updated_meta);
+        state.time_amendments.insert(key);
         Ok(())
     }
 
@@ -945,8 +1061,11 @@ impl ExecutableAgentCatalog {
         &self,
         evidence: PublicationTimeEvidence,
     ) -> Result<(), ExecutableAgentRegistrationError> {
-        let mut state = self.write_state()?;
-        Self::record_publication_time_locked(&mut state, evidence)
+        {
+            let mut state = self.write_state()?;
+            Self::record_publication_time_locked(&mut state, evidence)?;
+        }
+        self.clear_hot_decoded()
     }
 
     fn has_time_amendment(
@@ -1036,16 +1155,22 @@ impl ExecutableAgentInventorySource for ExecutableAgentCatalog {
         &self,
         workspace_id: &str,
     ) -> Result<Vec<ExecutableAgentRegistration>, ExecutableAgentRegistrationError> {
-        let state = self.read_state()?;
-        let mut registrations = state
-            .current
+        let compact_entries = {
+            let state = self.read_state()?;
+            state
+                .current
+                .iter()
+                .filter_map(|((workspace, _), entry)| {
+                    (workspace == workspace_id)
+                        .then(|| entry.registration.clone())
+                        .flatten()
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut registrations = compact_entries
             .iter()
-            .filter_map(|((workspace, _), entry)| {
-                (workspace == workspace_id)
-                    .then(|| entry.registration.as_deref().cloned())
-                    .flatten()
-            })
-            .collect::<Vec<_>>();
+            .map(|entry| entry.decode())
+            .collect::<Result<Vec<_>, _>>()?;
         registrations.sort_by(|left, right| left.agent_id.cmp(&right.agent_id));
         Ok(registrations)
     }
@@ -1059,9 +1184,9 @@ impl ExecutableAgentInventorySource for ExecutableAgentCatalog {
             .model_reference_projector
             .get_or_init(|| Arc::new(CanonicalPublishedModelReferenceProjector));
         if !self.custom_projector_installed.load(Ordering::Acquire) {
-            // Fast path: compute earliest publication times directly from the
-            // lightweight per-revision metadata without decoding any historical
-            // snapshots or querying PostgreSQL.
+            // Fast path: compute earliest publication times and reachable
+            // models directly from lightweight per-revision metadata without
+            // decoding any active or historical snapshots.
             let mut history_by_model: BTreeMap<String, ModelHistoryAccumulator> = BTreeMap::new();
             for ((workspace, _, _), meta) in &state.revision_meta {
                 if workspace != workspace_id || meta.is_unpublished_preview {
@@ -1079,23 +1204,36 @@ impl ExecutableAgentInventorySource for ExecutableAgentCatalog {
                 }
             }
             let mut reachable = BTreeSet::new();
-            for ((workspace, _), entry) in &state.current {
+            for ((workspace, agent_id), entry) in &state.current {
                 if workspace != workspace_id {
                     continue;
                 }
-                let Some(registration) = entry.registration.as_deref() else {
+                let Some(compact) = entry.registration.as_deref() else {
                     continue;
                 };
-                if registration.agent_id.starts_with(PREVIEW_AGENT_PREFIX)
-                    && registration.published_at_unix_ms.is_none()
-                    && registration.publication_sequence.is_none()
-                {
-                    continue;
+                let key = (workspace.clone(), agent_id.clone(), compact.source_revision);
+                if let Some(meta) = state.revision_meta.get(&key) {
+                    if meta.is_unpublished_preview {
+                        continue;
+                    }
+                    let refs = match &meta.model_references {
+                        Ok(refs) => refs,
+                        Err(error) => return Err(error.clone()),
+                    };
+                    reachable.extend(refs.iter().cloned());
+                } else {
+                    let registration = compact.decode()?;
+                    if registration.agent_id.starts_with(PREVIEW_AGENT_PREFIX)
+                        && registration.published_at_unix_ms.is_none()
+                        && registration.publication_sequence.is_none()
+                    {
+                        continue;
+                    }
+                    reachable.extend(registration_model_references(
+                        &registration,
+                        projector.as_ref(),
+                    )?);
                 }
-                reachable.extend(registration_model_references(
-                    registration,
-                    projector.as_ref(),
-                )?);
             }
             return Ok(reachable
                 .into_iter()
@@ -1107,6 +1245,16 @@ impl ExecutableAgentInventorySource for ExecutableAgentCatalog {
                 })
                 .collect());
         }
+        let decoded_current = state
+            .current
+            .iter()
+            .filter_map(|((workspace, _), entry)| {
+                (workspace == workspace_id)
+                    .then_some(entry.registration.as_deref())
+                    .flatten()
+            })
+            .map(CompactRegistration::decode)
+            .collect::<Result<Vec<_>, _>>()?;
         let decoded_revisions = state
             .revisions
             .iter()
@@ -1114,11 +1262,7 @@ impl ExecutableAgentInventorySource for ExecutableAgentCatalog {
             .map(|(_, registration)| registration.decode())
             .collect::<Result<Vec<_>, _>>()?;
         project_current_model_publications(
-            state.current.iter().filter_map(|((workspace, _), entry)| {
-                (workspace == workspace_id)
-                    .then_some(entry.registration.as_deref())
-                    .flatten()
-            }),
+            decoded_current.iter(),
             decoded_revisions.iter(),
             projector.as_ref(),
         )
@@ -1179,13 +1323,18 @@ impl ReferenceIndexedExecutableAgentRegistrar {
                 .collect::<Vec<_>>()
         };
         for (workspace_id, agent_id, registration) in current {
+            let records = match registration.as_deref() {
+                Some(compact) => {
+                    let profile = compact.decode_session_profile()?;
+                    agent_reference_records_for_profile(&workspace_id, &agent_id, &profile)
+                }
+                None => Vec::new(),
+            };
             self.references
                 .replace_references(
                     ResourceReferenceKind::AgentBinding,
                     &agent_holder(&workspace_id, &agent_id),
-                    registration
-                        .as_deref()
-                        .map_or_else(Vec::new, agent_reference_records),
+                    records,
                 )
                 .await
                 .map_err(registration_storage)?;
@@ -1201,13 +1350,24 @@ fn agent_holder(workspace_id: &str, agent_id: &str) -> String {
 fn agent_reference_records(
     registration: &ExecutableAgentRegistration,
 ) -> Vec<ResourceReferenceRecord> {
-    let reference_id = agent_holder(&registration.workspace_id, &registration.agent_id);
+    agent_reference_records_for_profile(
+        &registration.workspace_id,
+        &registration.agent_id,
+        &registration.session_profile,
+    )
+}
+
+fn agent_reference_records_for_profile(
+    workspace_id: &str,
+    agent_id: &str,
+    session_profile: &ExecutableAgentSessionProfile,
+) -> Vec<ResourceReferenceRecord> {
+    let reference_id = agent_holder(workspace_id, agent_id);
     let reference = || ResourceReference {
         kind: ResourceReferenceKind::AgentBinding,
         reference_id: reference_id.clone(),
     };
-    let mut records = registration
-        .session_profile
+    let mut records = session_profile
         .resources
         .iter()
         .map(|binding| {
@@ -1217,23 +1377,18 @@ fn agent_reference_records(
                 InputResourceId::Repository(id) => (ResourceKind::Repository, id.as_str()),
             };
             ResourceReferenceRecord {
-                target: ResourceTarget::new(&registration.workspace_id, kind, id),
+                target: ResourceTarget::new(workspace_id, kind, id),
                 reference: reference(),
             }
         })
         .collect::<Vec<_>>();
     records.extend(
-        registration
-            .session_profile
+        session_profile
             .skills
             .iter()
             .filter(|skill| skill.kind == awaken_agent_contract::AgentSkillKind::Custom)
             .map(|skill| ResourceReferenceRecord {
-                target: ResourceTarget::new(
-                    &registration.workspace_id,
-                    ResourceKind::Skill,
-                    &skill.skill_id,
-                ),
+                target: ResourceTarget::new(workspace_id, ResourceKind::Skill, &skill.skill_id),
                 reference: reference(),
             }),
     );
@@ -1425,7 +1580,15 @@ mod test_support {
     };
 
     pub(crate) fn registration(revision: u64, fingerprint: &str) -> ExecutableAgentRegistration {
-        let mut snapshot = ExecutableAgentSnapshot::builder("agent-a")
+        registration_for_agent("agent-a", revision, fingerprint)
+    }
+
+    pub(crate) fn registration_for_agent(
+        agent_id: &str,
+        revision: u64,
+        fingerprint: &str,
+    ) -> ExecutableAgentRegistration {
+        let mut snapshot = ExecutableAgentSnapshot::builder(agent_id)
             .model(awaken_runtime_contract::resolved::ModelBinding::new(
                 "test", "model", "native",
             ))
@@ -1433,7 +1596,7 @@ mod test_support {
             .build();
         snapshot.metadata = AgentSnapshotMetadata {
             source: AgentConfigRevisionRef {
-                agent_id: AgentId("agent-a".into()),
+                agent_id: AgentId(agent_id.into()),
                 revision,
             },
             publication_version: AgentPublicationVersion(format!("v{revision}")),
@@ -1442,7 +1605,7 @@ mod test_support {
         };
         ExecutableAgentRegistration {
             workspace_id: "workspace-a".into(),
-            agent_id: "agent-a".into(),
+            agent_id: agent_id.into(),
             source_revision: revision,
             published_at_unix_ms: None,
             publication_sequence: None,
@@ -2106,12 +2269,29 @@ mod tests {
             .expect("cloned current arc");
         assert!(
             Arc::ptr_eq(cur_arc, cloned_cur_arc),
-            "projection transaction clone must share Arc<ExecutableAgentRegistration> for current"
+            "projection transaction clone must share Arc<CompactRegistration> for current"
+        );
+        assert!(
+            Arc::ptr_eq(cur_arc, rev2),
+            "current and revisions must share one Arc<CompactRegistration> allocation"
         );
         drop(state);
 
         // Lossless round-trip across hot current, historical decode, and exact fingerprint lookup.
         assert_eq!(catalog.current("workspace-a", "agent-a"), Some(r2.clone()));
+        // Second read hits the bounded hot-decoded cache cleanly.
+        assert_eq!(catalog.current("workspace-a", "agent-a"), Some(r2.clone()));
+        assert_eq!(
+            catalog
+                .hot_decoded
+                .read()
+                .map_err(catalog_poisoned)
+                .unwrap()
+                .entries
+                .len(),
+            1,
+            "hot-decoded cache holds recently accessed current registration"
+        );
         assert_eq!(
             catalog.at_revision("workspace-a", "agent-a", 2),
             Some(r2.clone())

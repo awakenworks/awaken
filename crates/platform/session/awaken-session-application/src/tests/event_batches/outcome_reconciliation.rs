@@ -600,3 +600,58 @@ async fn cold_supervisor_continues_only_the_thread_owned_outcome_truth() {
     );
     assert_eq!(runtime.outcome_continue_calls.load(Ordering::SeqCst), 3);
 }
+
+#[tokio::test]
+async fn define_outcome_processing_requests_immediate_reconciliation_wakeup() {
+    // Regression guard: within a recovery cycle, `diagnostics.scan` captures
+    // `interests.outcomes == false` before `event_batches` processes
+    // `DefineOutcome`. Marking `DefineOutcome` processed flips
+    // `needs_outcome_reconciliation()` to true and must immediately request a
+    // supervisor wakeup so Outcome grading does not stall for the 30s sweep.
+    let repository: Arc<dyn crate::SessionStore> = Arc::new(
+        awaken_session_store::SqliteManagedSessionRepository::open_in_memory()
+            .await
+            .expect("test repository"),
+    );
+    let runtime = Arc::new(EventBatchRuntime::default());
+    create(
+        repository.as_ref(),
+        planned_session(
+            "outcome-wakeup",
+            vec![SessionEventInput::DefineOutcome {
+                description: "finish it".into(),
+                rubric: SessionOutcomeRubric::Text {
+                    content: "FINAL".into(),
+                },
+                max_iterations: Some(3),
+            }],
+        ),
+    )
+    .await;
+    let app = application_with_runtime(
+        runtime.clone(),
+        repository.clone(),
+        Arc::new(RecordingEnvironmentSource::default()),
+    );
+    let wakeups = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let wakeups_seen = Arc::clone(&wakeups);
+    app.lifecycle.add_reconciliation_wakeup(Arc::new(move || {
+        wakeups_seen.fetch_add(1, Ordering::SeqCst);
+    }));
+
+    let settled = app.event_batches.reconcile_event_batches().await;
+    assert!(settled.failures.is_empty(), "DefineOutcome batch settles");
+    assert_eq!(settled.settled, 1, "DefineOutcome batch counts as settled");
+    assert!(
+        wakeups.load(Ordering::SeqCst) >= 1,
+        "DefineOutcome processing must request an immediate reconciliation wakeup"
+    );
+    let durable = repository
+        .get(&SessionId::from("outcome-wakeup"))
+        .await
+        .unwrap();
+    assert!(
+        durable.needs_outcome_reconciliation(),
+        "processed DefineOutcome exposes outcome reconciliation interest"
+    );
+}

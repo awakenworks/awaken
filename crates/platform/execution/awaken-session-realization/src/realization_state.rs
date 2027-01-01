@@ -17,6 +17,24 @@ use awaken_session_configuration_contract::resource as session_resource;
 use awaken_session_run_delivery::MemoryBinding;
 use std::sync::Arc;
 
+/// Per-Session outcome for one Worker realization-lease renewal sweep.
+pub enum ProjectionRenewalSweepAction {
+    /// Not due, owned by a different incarnation, or a terminal projection
+    /// whose renewal budget is exhausted while still waiting to expire.
+    Skip,
+    /// Due for Control lease renewal with `remaining` proof duration.
+    Renew {
+        lease: session_resource::SessionRealizationLease,
+        remaining: std::time::Duration,
+    },
+    /// Terminal projection whose renewal budget is exhausted and whose local
+    /// proof has expired; revoke this exact generation without another RPC.
+    Revoke {
+        lease: session_resource::SessionRealizationLease,
+        phase: Arc<tokio::sync::Mutex<()>>,
+    },
+}
+
 /// One process-local projection of aggregate authority, not another lease.
 /// Closing retains the exact lease for cleanup CAS, but never for admission.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -347,12 +365,26 @@ impl SessionRealization {
         {
             return false;
         }
-        if self.execution.authority.lease().is_some_and(|current| {
-            awaken_session_configuration_contract::resource::realization_lease_generation_authorizes(
+        if let Some(current) = self.execution.authority.lease()
+            && awaken_session_configuration_contract::resource::realization_lease_generation_authorizes(
                 current, lease,
             )
-        }) {
-            // A slow preparation must not overwrite an intervening renewal.
+        {
+            // A slow preparation must not overwrite an intervening higher-expiry
+            // renewal. However, if a fresh Control directive carries the exact
+            // same expiry with a strictly longer local proof observation,
+            // piggyback that fresher proof to avoid redundant renewal RPCs.
+            if current.expires_at_unix_ms == lease.expires_at_unix_ms
+                && proof.remaining_at(now)
+                    > self
+                        .execution
+                        .authority
+                        .proof()
+                        .and_then(|existing| existing.remaining_at(now))
+            {
+                self.execution.authority = SessionRealizationAuthority::Live(proof);
+                self.execution.changed.notify_waiters();
+            }
             return true;
         }
         if self.execution.authority.lease().is_some_and(|current| {
@@ -390,6 +422,7 @@ impl SessionRealization {
             return false;
         }
         self.execution.authority = SessionRealizationAuthority::Live(renewed);
+        self.note_terminal_renewal();
         self.execution.changed.notify_waiters();
         true
     }
@@ -472,11 +505,76 @@ impl SessionRealization {
     }
 
     /// Install one Control-issued terminal cleanup assignment.
+    /// A new revision or lease epoch resets the consecutive terminal-renewal
+    /// budget for this projection.
     pub fn assign_terminal_cleanup(
         &mut self,
         assignment: awaken_session_execution_contract::SessionTerminalCleanupAssignment,
     ) {
+        let progressed = self.effects.assignment.as_ref().is_none_or(|previous| {
+            previous.projection.revision != assignment.projection.revision
+                || previous.authority.lease.epoch != assignment.authority.lease.epoch
+        });
+        if progressed {
+            self.effects.consecutive_terminal_renewals = 0;
+        }
         self.effects.assignment = Some(assignment);
+    }
+
+    /// Record one completed background renewal of a terminal projection.
+    pub fn note_terminal_renewal(&mut self) {
+        if self.effects.assignment.is_some() {
+            self.effects.consecutive_terminal_renewals =
+                self.effects.consecutive_terminal_renewals.saturating_add(1);
+        }
+    }
+
+    /// Whether this installed terminal projection has exhausted its local
+    /// consecutive renewal budget without advancing cleanup progress.
+    #[must_use]
+    pub fn terminal_renewal_budget_exhausted(&self, max_renewals: u32) -> bool {
+        self.effects.assignment.is_some()
+            && self.effects.consecutive_terminal_renewals >= max_renewals
+    }
+
+    /// Classify one installed Session during the Worker's periodic lease sweep.
+    /// Keeps due-filtering and bounded zombie-terminal revocation owned by
+    /// `SessionRealization` in a single lock pass.
+    #[must_use]
+    pub fn renewal_sweep_action(
+        &self,
+        now: awaken_lease_contract::authority::AuthorityProofStarted,
+        owner: Option<(&str, &str)>,
+        renew_interval: std::time::Duration,
+    ) -> ProjectionRenewalSweepAction {
+        let Some(proof) = self.execution.authority.proof() else {
+            return ProjectionRenewalSweepAction::Skip;
+        };
+        if !owner.is_none_or(|(owner, incarnation)| {
+            proof.lease.owner == owner && proof.lease.runtime_incarnation == incarnation
+        }) {
+            return ProjectionRenewalSweepAction::Skip;
+        }
+        let remaining = proof.remaining_at(now).unwrap_or_default();
+        if remaining > renew_interval {
+            return ProjectionRenewalSweepAction::Skip;
+        }
+        if self.terminal_renewal_budget_exhausted(
+            awaken_session_contract::MAX_TERMINAL_CLEANUP_RENEWALS_PER_GENERATION,
+        ) {
+            return if remaining.is_zero() {
+                ProjectionRenewalSweepAction::Revoke {
+                    lease: proof.lease.clone(),
+                    phase: self.execution.phase.clone(),
+                }
+            } else {
+                ProjectionRenewalSweepAction::Skip
+            };
+        }
+        ProjectionRenewalSweepAction::Renew {
+            lease: proof.lease.clone(),
+            remaining,
+        }
     }
 
     /// The Session's MCP generation state, changed only through its own
@@ -704,6 +802,9 @@ pub struct TerminalEffectsState {
     /// aggregate Completed read after response loss) retire child projections
     /// without maintaining a second cleanup registry.
     pub root: Option<String>,
+    /// Number of consecutive background renewals performed for the currently
+    /// installed terminal cleanup assignment without a revision/epoch advance.
+    pub consecutive_terminal_renewals: u32,
 }
 
 /// Per-Session state held under the installed Session lock.

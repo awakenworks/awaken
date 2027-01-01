@@ -1,6 +1,6 @@
 // @formal surface requirement=runtime.executable_snapshots.immutable_snapshot
 // @formal reason: Published tests execute an exact publication, never a latest Draft projection.
-import { Button } from "@awaken/ui";
+import { Button } from "@awaken/ui/core";
 import { useRef, useState } from "react";
 import { Link } from "react-router";
 import { text as uiText, useTranslationUpdates } from "../../i18n";
@@ -11,12 +11,13 @@ import { applicationProtocolAccessRequest, createApplicationProtocolAccess, type
 import { safeAgentVersion } from "../../lib/agent-versions";
 import { useApp } from "../../lib/app-state";
 import type { PreviewAccess } from "./ProtocolDebugger";
+import { detectAgentIntegrationCapabilities } from "../../lib/agent-integration-code";
 import AgentTestConversation, { AgentTestEffectsNotice } from "./AgentTestConversation";
 
 /** Executes an exact publication, never a saved/latest Draft projection. The
  * existing Session create and narrow application-token authorities are reused. */
 export default function PublishedAgentTest({ selected, environmentId, enabled, initialProtocol }: {
-  selected?: Pick<Agent, "id" | "version">;
+  selected?: Pick<Agent, "id" | "version"> & Partial<Pick<Agent, "tools" | "mcp_servers">>;
   environmentId: string;
   enabled: boolean;
   initialProtocol?: ApplicationProtocol;
@@ -70,6 +71,7 @@ export default function PublishedAgentTest({ selected, environmentId, enabled, i
       {error ? <ApiProblemNotice error={error} /> : null}
     </> : <AgentTestConversation key={access.threadId} access={access} agentName={session?.agent.name}
       initialProtocol={initialProtocol} integrationContext={{ agentId: session?.agent.id, agentVersion: session?.agent.version, environmentId: session?.environment_id }}
+      capabilities={detectAgentIntegrationCapabilities(selected)}
       stale={testedSignature !== signature} restarting={starting} canRestart={canStart} startError={error} onNew={() => void start()}
       labels={{ scope: uiText("Published v{value0}", { values: { value0: session?.agent.version } }),
         restart: uiText("New published test"), conversation: uiText("Published test conversation"),

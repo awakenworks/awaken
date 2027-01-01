@@ -28,6 +28,7 @@ pub fn known_acp_publication_capabilities() -> Vec<awaken_acp_contract::AcpPubli
                     .map(|name| (*name).to_string())
                     .collect()
             }),
+            tool_restriction: cli.tool_restriction,
         })
         .collect()
 }

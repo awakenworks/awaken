@@ -141,6 +141,34 @@ impl ApplicationAccessRepository for PostgresApplicationAccessRepository {
         })
     }
 
+    async fn find_by_id(
+        &self,
+        workspace_id: &str,
+        id: &ApplicationAccessTokenId,
+    ) -> Result<ApplicationAccessRecord, ApplicationAccessRepositoryError> {
+        let row = sqlx::query(
+            "SELECT token_id, token_hash, workspace_id, created_at_unix_ms,
+                    expires_at_unix_ms, revoked_at_unix_ms, grant_json
+             FROM application_access_credential
+             WHERE workspace_id = $1 AND token_id = $2",
+        )
+        .bind(workspace_id)
+        .bind(id.to_string())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(unavailable)?
+        .ok_or(ApplicationAccessRepositoryError::NotFound)?;
+        ApplicationAccessRecord::from_storage(StoredApplicationAccessRow {
+            token_id: row.try_get("token_id").map_err(corrupt_decode)?,
+            token_hash: row.try_get("token_hash").map_err(corrupt_decode)?,
+            workspace_id: row.try_get("workspace_id").map_err(corrupt_decode)?,
+            created_at_unix_ms: row.try_get("created_at_unix_ms").map_err(corrupt_decode)?,
+            expires_at_unix_ms: row.try_get("expires_at_unix_ms").map_err(corrupt_decode)?,
+            revoked_at_unix_ms: row.try_get("revoked_at_unix_ms").map_err(corrupt_decode)?,
+            grant_json: row.try_get("grant_json").map_err(corrupt_decode)?,
+        })
+    }
+
     async fn revoke(
         &self,
         workspace_id: &str,

@@ -7,29 +7,22 @@ use awaken_sync::InvariantLock;
 
 use super::State;
 
-/// In-memory durable-ingress store. Cloneable handles share one state.
-#[cfg_attr(
-    not(any(test, feature = "test-support")),
-    expect(
-        unreachable_pub,
-        reason = "the public reference adapter is exported only with test-support; production reuses its private transition kernel"
-    )
-)]
-pub struct MemoryDispatchStore {
+/// Pure, zero-IO Dispatch state machine. Cloneable handles share one state.
+pub struct SessionDispatchState {
     pub(super) state: Arc<InvariantLock<State>>,
     pub(super) authority: Arc<tokio::sync::Mutex<()>>,
     pub(super) clock: Arc<dyn awaken_time::WallClock>,
 }
 
-impl std::fmt::Debug for MemoryDispatchStore {
+impl std::fmt::Debug for SessionDispatchState {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
-            .debug_struct("MemoryDispatchStore")
+            .debug_struct("SessionDispatchState")
             .finish_non_exhaustive()
     }
 }
 
-impl MemoryDispatchStore {
+impl SessionDispatchState {
     /// The clock is required, and there is deliberately no default.
     ///
     /// This store judges its own rows: whether a lease has expired, whether a
@@ -41,13 +34,6 @@ impl MemoryDispatchStore {
     /// but it does make it impossible to make *silently*: a caller that wants
     /// wall time now says so.
     #[must_use]
-    #[cfg_attr(
-        not(any(test, feature = "test-support")),
-        expect(
-            unreachable_pub,
-            reason = "the public reference adapter is exported only with test-support; production reuses its private transition kernel"
-        )
-    )]
     pub fn new(clock: Arc<dyn awaken_time::WallClock>) -> Self {
         Self {
             state: Arc::new(InvariantLock::new(State::new(clock.clone()))),

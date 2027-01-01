@@ -189,7 +189,9 @@ impl ChildRunCoordination for WorkerPlacedSessions {
     ) -> Result<(), RunError> {
         self.threads
             .archive_session_thread(session_id.as_str(), &ThreadId(thread_id.to_owned()))
-            .await
+            .await?;
+        let _ = self.ports.projections.forget_thread_workspace(thread_id);
+        Ok(())
     }
 
     async fn quiesce_terminal_delegations(

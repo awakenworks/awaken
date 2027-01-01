@@ -31,13 +31,15 @@ awaken_append_repo_tools
 # the packages a change since <base> can alter (formal_plan.py). `full` (the
 # nightly run, and the only receipt a release accepts) runs every harness and
 # is never narrowed; a release must ask for it by name.
-formal_usage="usage: scripts/ci/check_formal.sh [--require-tools] [--tier pr|full] [--affected <base>] [--scope all|kani|tla|tla-1|tla-2]"
+formal_usage="usage: scripts/ci/check_formal.sh [--require-tools] [--tier pr|full] [--affected <base>] [--scope all|kani|kani-1|kani-2|tla|tla-1|tla-2]"
 require_tools=0
 formal_tier=pr
 formal_tier_seen=0
 formal_affected=""
 formal_scope=all
 formal_scope_seen=0
+kani_shard_index=1
+kani_shard_total=1
 tla_shard_index=1
 tla_shard_total=1
 while [ "$#" -gt 0 ]; do
@@ -71,14 +73,32 @@ while [ "$#" -gt 0 ]; do
       fi
       case "$2" in
         all|kani|tla)
+          kani_shard_index=1
+          kani_shard_total=1
+          tla_shard_index=1
+          tla_shard_total=1
+          ;;
+        kani-1)
+          kani_shard_index=1
+          kani_shard_total=2
+          tla_shard_index=1
+          tla_shard_total=1
+          ;;
+        kani-2)
+          kani_shard_index=2
+          kani_shard_total=2
           tla_shard_index=1
           tla_shard_total=1
           ;;
         tla-1)
+          kani_shard_index=1
+          kani_shard_total=1
           tla_shard_index=1
           tla_shard_total=2
           ;;
         tla-2)
+          kani_shard_index=1
+          kani_shard_total=1
           tla_shard_index=2
           tla_shard_total=2
           ;;
@@ -236,7 +256,7 @@ if [ -z "$tla_jar" ]; then
     tla_jar="$installed_tla_jar"
   fi
 fi
-if [ "$formal_scope" != kani ]; then
+if [ "$formal_scope" != kani ] && [ "$formal_scope" != kani-1 ] && [ "$formal_scope" != kani-2 ]; then
 if command -v java >/dev/null 2>&1 && [ -n "$tla_jar" ] && [ -f "$tla_jar" ]; then
   tlc_version_output="$(java -cp "$tla_jar" tlc2.TLC -version 2>&1 || true)"
   actual_tlc_version="${tlc_version_output%%$'\n'*}"
@@ -311,7 +331,7 @@ if [ "${AWAKEN_ADMISSION_PHASE_MODE:-}" = 1 ]; then
   fi
 fi
 
-if [ "$formal_scope" != kani ] && [ "$formal_scope" != tla-2 ]; then
+if [ "$formal_scope" != kani ] && [ "$formal_scope" != kani-1 ] && [ "$formal_scope" != kani-2 ] && [ "$formal_scope" != tla-2 ]; then
 # Every Rust witness below uses the existing required executor: the SAME
 # authored Cargo argv is listed and run, an empty whole-call selection fails,
 # and all named outcomes must pass without a skipped/ignored selected case.
@@ -447,7 +467,7 @@ run_required_rust_tests -p awaken-session-executor --lib \
   committed_claim_launches_once_and_records_completion_without_a_second_store
 # Async return/cleanup is not covered by the scalar physical-slot proof.
 run_required_rust_tests -p awaken-dispatch --features test-support --test pool_memory
-run_required_rust_tests -p awaken-dispatch --features test-support --test lease_semantics
+run_required_rust_tests -p awaken-dispatch-store --features test-support --test lease_semantics
 # SQLite transaction transfer is justified by the opened database identity,
 # not matching path text. The journal-alias test is Unix-only in its Rust owner.
 sqlite_identity_cases=(--require-case=identity::tests::identity_comes_from_opened_database_without_acquiring_its_transaction)
@@ -459,7 +479,7 @@ esac
 run_required_rust_tests -p awaken-sqlite-pool --lib identity::tests "${sqlite_identity_cases[@]}"
 # Cross the single physical-slot law through the original Registry transaction:
 # Busy/error rollback, real SDK SQL lock order, identity, handoff and cancel.
-run_required_rust_tests -p awaken-dispatch --lib sqlite::guarded_admission_tests::tests \
+run_required_rust_tests -p awaken-dispatch-store --lib sqlite::guarded_admission_tests::tests \
   --require-case=sqlite::guarded_admission_tests::tests::shared_database_busy_dispatch_exclusion_rolls_back_without_waiting_or_effects \
   --require-case=sqlite::guarded_admission_tests::tests::shared_database_slot_failure_rolls_back_operation_and_releases_original_registry \
   --require-case=sqlite::guarded_admission_tests::tests::shared_database_commit_guard_and_registry_writer_allow_sdk_sql_after_busy_rollback \
@@ -468,7 +488,7 @@ run_required_rust_tests -p awaken-dispatch --lib sqlite::guarded_admission_tests
   --require-case=sqlite::guarded_admission_tests::tests::shared_database_unpolled_admission_cancellation_releases_original_registry
 # One shared standing/binding table covers the three actual SQLite topologies;
 # PostgreSQL's required service row owns its live original-transaction binding.
-run_required_rust_tests -p awaken-dispatch --features test-support --test guarded_admission_conformance sqlite_ \
+run_required_rust_tests -p awaken-dispatch-store --features test-support --test guarded_admission_conformance -E 'test(/^sqlite_/)' \
   --require-case=sqlite_guarded_admission_follows_incarnation_standing \
   --require-case=sqlite_shared_file_guarded_admission_follows_incarnation_standing \
   --require-case=sqlite_independent_files_guarded_admission_follows_incarnation_standing
@@ -477,13 +497,13 @@ run_required_rust_tests -p awaken-dispatch --features test-support --test guarde
 # and wake eligibility, while current settlements publish every exact effect.
 # Run the Memory and SQLite bindings here; the live PostgreSQL gate owns the
 # same third binding, while check-reliability retains its normalized history.
-run_required_rust_tests -p awaken-dispatch --features test-support --test dispatch_conformance \
+run_required_rust_tests -p awaken-dispatch-store --features test-support --test dispatch_conformance \
   memory_dispatch_conforms -- --exact
-run_required_rust_tests -p awaken-dispatch --features test-support --test dispatch_conformance \
+run_required_rust_tests -p awaken-dispatch-store --features test-support --test dispatch_conformance \
   sqlite_dispatch_conforms -- --exact
 # Cross the abstract crash action with a real child-process kill and two fresh
 # opens of the production file-backed SQLite adapter.
-run_required_rust_tests -p awaken-dispatch --features test-support --test crash_before_settle \
+run_required_rust_tests -p awaken-dispatch-store --features test-support --test crash_before_settle \
   sqlite_process_crash_before_settle_replays_and_consumes_exact_input_once -- --exact
 run_required_rust_tests -p awaken-session-executor --lib durable_interrupt_returns_after_intent
 # The epoch kernel assumes the failure CAS actually expires every recoverable
@@ -713,6 +733,14 @@ elif command -v cargo-kani >/dev/null 2>&1; then
       [ -n "$kani_batch" ] || continue
       kani_batch_list+=("$kani_batch")
     done;
+  if [ "${kani_shard_total:-1}" -gt 1 ] && [ "${#kani_batch_list[@]}" -gt 0 ]; then
+    kani_total_batches="${#kani_batch_list[@]}"
+    mapfile -t kani_batch_list < <(
+      printf '%s\n' "${kani_batch_list[@]}" | python3 scripts/ci/formal_plan.py select-shard \
+        --shard "${kani_shard_index:-1}" --total "${kani_shard_total:-1}"
+    )
+    echo "Kani shard ${kani_shard_index:-1}/${kani_shard_total:-1}: selected ${#kani_batch_list[@]}/$kani_total_batches batch(es)"
+  fi
   # Kani 0.67 can race when linking cached per-harness GOTO artifacts from the
   # same package, so per-batch `-j` stays 1 and concurrent workers only execute
   # package-disjoint batches. Concurrency is bounded by CPU and MemAvailable
@@ -723,6 +751,7 @@ elif command -v cargo-kani >/dev/null 2>&1; then
   kani_headroom_mib=6144
   kani_lane_mib=3584
   kani_min_avail_mib=8192
+  kani_detected_cpus=16
   if [ "${AWAKEN_ADMISSION_PROFILE:-}" = qualification ]; then
     kani_max_batch_jobs=3
     kani_headroom_mib=17408
@@ -731,31 +760,41 @@ elif command -v cargo-kani >/dev/null 2>&1; then
   fi
   if command -v nproc >/dev/null 2>&1; then
     kani_detected_cpus="$(nproc 2>/dev/null || echo 16)"
-    if [[ "$kani_detected_cpus" =~ ^[0-9]+$ ]] && [ "$kani_detected_cpus" -gt 0 ]; then
-      kani_default_batch_jobs=$(( kani_detected_cpus / 4 ))
-      [ "$kani_default_batch_jobs" -ge 1 ] || kani_default_batch_jobs=1
-      [ "$kani_default_batch_jobs" -le "$kani_max_batch_jobs" ] || kani_default_batch_jobs="$kani_max_batch_jobs"
-    fi
   fi
-  [ "$kani_default_batch_jobs" -le "$kani_max_batch_jobs" ] || kani_default_batch_jobs="$kani_max_batch_jobs"
   kani_meminfo_path="${AWAKEN_KANI_MEMINFO_PATH:-/proc/meminfo}"
+  kani_avail_mib=""
   if [ -r "$kani_meminfo_path" ]; then
     kani_avail_kib="$(awk '/^MemAvailable:/ { print $2; exit }' "$kani_meminfo_path" 2>/dev/null || true)"
     if [[ "$kani_avail_kib" =~ ^[0-9]+$ ]]; then
       kani_avail_mib=$(( kani_avail_kib / 1024 ))
-      # Reserve host headroom (17 GiB under qualification, 6 GiB otherwise)
-      # plus per-lane CBMC working set so parallel workers stay above the floor.
-      if [ "$kani_avail_mib" -le $(( kani_headroom_mib + kani_lane_mib )) ]; then
-        kani_mem_jobs=1
-      elif [ "${AWAKEN_ADMISSION_PROFILE:-}" = qualification ]; then
-        kani_mem_jobs=$(( 1 + (kani_avail_mib - kani_headroom_mib) / kani_lane_mib ))
-      else
-        kani_mem_jobs=$(( (kani_avail_mib - kani_headroom_mib) / kani_lane_mib ))
-        [ "$kani_mem_jobs" -ge 1 ] || kani_mem_jobs=1
-      fi
-      if [ "$kani_mem_jobs" -lt "$kani_default_batch_jobs" ]; then
-        kani_default_batch_jobs="$kani_mem_jobs"
-      fi
+    fi
+  fi
+  # On high-headroom bare-metal servers (>=24 CPUs and >=32 GiB available RAM),
+  # allow a 4th package-disjoint Kani worker while preserving the live 18 GiB floor.
+  if [ "${AWAKEN_ADMISSION_PROFILE:-}" = qualification ] \
+      && [[ "$kani_detected_cpus" =~ ^[0-9]+$ ]] && [ "$kani_detected_cpus" -ge 24 ] \
+      && [ -n "$kani_avail_mib" ] && [ "$kani_avail_mib" -ge 32768 ]; then
+    kani_max_batch_jobs=4
+  fi
+  if [[ "$kani_detected_cpus" =~ ^[0-9]+$ ]] && [ "$kani_detected_cpus" -gt 0 ]; then
+    kani_default_batch_jobs=$(( kani_detected_cpus / 4 ))
+    [ "$kani_default_batch_jobs" -ge 1 ] || kani_default_batch_jobs=1
+    [ "$kani_default_batch_jobs" -le "$kani_max_batch_jobs" ] || kani_default_batch_jobs="$kani_max_batch_jobs"
+  fi
+  [ "$kani_default_batch_jobs" -le "$kani_max_batch_jobs" ] || kani_default_batch_jobs="$kani_max_batch_jobs"
+  if [ -n "$kani_avail_mib" ]; then
+    # Reserve host headroom (17 GiB under qualification, 6 GiB otherwise)
+    # plus per-lane CBMC working set so parallel workers stay above the floor.
+    if [ "$kani_avail_mib" -le $(( kani_headroom_mib + kani_lane_mib )) ]; then
+      kani_mem_jobs=1
+    elif [ "${AWAKEN_ADMISSION_PROFILE:-}" = qualification ]; then
+      kani_mem_jobs=$(( 1 + (kani_avail_mib - kani_headroom_mib) / kani_lane_mib ))
+    else
+      kani_mem_jobs=$(( (kani_avail_mib - kani_headroom_mib) / kani_lane_mib ))
+      [ "$kani_mem_jobs" -ge 1 ] || kani_mem_jobs=1
+    fi
+    if [ "$kani_mem_jobs" -lt "$kani_default_batch_jobs" ]; then
+      kani_default_batch_jobs="$kani_mem_jobs"
     fi
   fi
   [ "$kani_default_batch_jobs" -ge 1 ] || kani_default_batch_jobs=1
@@ -911,7 +950,7 @@ tlapm_bin="${TLAPM_BIN:-}"
 if [ -z "$tlapm_bin" ] && command -v tlapm >/dev/null 2>&1; then
   tlapm_bin="$(command -v tlapm)"
 fi
-if [ "$formal_scope" = kani ] || [ "$formal_scope" = tla-2 ]; then
+if [ "$formal_scope" = kani ] || [ "$formal_scope" = kani-1 ] || [ "$formal_scope" = kani-2 ] || [ "$formal_scope" = tla-2 ]; then
   :
 elif [ -n "$tlapm_bin" ] && [ -x "$tlapm_bin" ]; then
   actual_tlapm_version="$("$tlapm_bin" --version)"
@@ -1010,17 +1049,43 @@ fi
 # The full tier and AWAKEN_TLC_VERDICTS=0 never read the store, and a plan that
 # cannot be made runs every model.
 tlc_queue=()
+tlc_is_wsl2() {
+  local version_path="${AWAKEN_TLC_PROC_VERSION_PATH:-/proc/version}"
+  [ -r "$version_path" ] && grep -qiE 'microsoft|wsl' "$version_path"
+}
 tlc_auto_workers() {
-  local detected_cpus workers=1
+  local detected_cpus workers=1 max_workers=8
   if command -v nproc >/dev/null 2>&1; then
     detected_cpus="$(nproc 2>/dev/null || echo 4)"
     if [[ "$detected_cpus" =~ ^[0-9]+$ ]] && [ "$detected_cpus" -gt 0 ]; then
       workers=$(( detected_cpus / 4 ))
       [ "$workers" -ge 1 ] || workers=1
-      [ "$workers" -le 8 ] || workers=8
+      if tlc_is_wsl2; then
+        max_workers=$(( detected_cpus - 2 ))
+        [ "$max_workers" -ge 2 ] || max_workers=2
+        [ "$max_workers" -le 8 ] || max_workers=8
+      fi
+      [ "$workers" -le "$max_workers" ] || workers="$max_workers"
     fi
   fi
   printf '%s\n' "$workers"
+}
+tlc_clamp_explicit_workers() {
+  local requested="$1" detected_cpus cap
+  if ! [[ "$requested" =~ ^[1-9][0-9]*$ ]] || ! tlc_is_wsl2; then
+    printf '%s\n' "$requested"
+    return 0
+  fi
+  detected_cpus="$(nproc 2>/dev/null || echo 8)"
+  if [[ "$detected_cpus" =~ ^[0-9]+$ ]] && [ "$detected_cpus" -gt 0 ]; then
+    cap=$(( detected_cpus - 2 ))
+    [ "$cap" -ge 2 ] || cap=2
+    if [ "$requested" -gt "$cap" ]; then
+      printf '%s\n' "$cap"
+      return 0
+    fi
+  fi
+  printf '%s\n' "$requested"
 }
 tlc_model() {
   local command arg model_tmp="${tlc_state_root:-$formal_tmp_root/tlc-states}/java-tmp/${#tlc_queue[@]}"
@@ -1040,6 +1105,8 @@ tlc_model() {
         args+=("$auto_workers")
         continue
       fi
+      args+=("$(tlc_clamp_explicit_workers "$arg")")
+      continue
     elif [ "$arg" = -workers ]; then
       prev_is_workers=1
     elif [ "$arg" = -jar ]; then
@@ -1066,8 +1133,8 @@ tlc_model() {
   tlc_queue+=("$command")
 }
 tlc_run_queue() {
-  local default_tlc_jobs=4 detected_cpus meminfo_path="${AWAKEN_TLC_MEMINFO_PATH:-/proc/meminfo}"
-  local avail_kib avail_mib budget_mib mem_jobs
+  local default_tlc_jobs=4 detected_cpus=16 meminfo_path="${AWAKEN_TLC_MEMINFO_PATH:-/proc/meminfo}"
+  local avail_kib avail_mib budget_mib mem_jobs isolate_heavy=0
   if command -v nproc >/dev/null 2>&1; then
     detected_cpus="$(nproc 2>/dev/null || echo 16)"
     if [[ "$detected_cpus" =~ ^[0-9]+$ ]] && [ "$detected_cpus" -gt 0 ]; then
@@ -1094,6 +1161,9 @@ tlc_run_queue() {
     fi
   fi
   [ "$default_tlc_jobs" -ge 1 ] || default_tlc_jobs=1
+  if tlc_is_wsl2 || { [[ "$detected_cpus" =~ ^[0-9]+$ ]] && [ "$detected_cpus" -le 12 ]; }; then
+    isolate_heavy=1
+  fi
   local jobs="${AWAKEN_TLC_JOBS:-$default_tlc_jobs}" directory="$formal_tmp_root/tlc-models" index status first=0 failed="" key config
   local -a heavy=() order=() running=() alive=() verdict=() passed=()
   local -A reused=()
@@ -1146,8 +1216,20 @@ tlc_run_queue() {
       || "${tlc_queue[$index]}" == *" -workers "* ]] || order+=("$index")
   done
   # One lane for the large-heap models; with one job they simply run first.
+  # On WSL2 or smaller hosts (<=12 vCPU), finish heavy multi-worker JVMs before
+  # starting ordinary JVMs to avoid CPU/swap resonance between -workers and GC.
   if [ "$jobs" -eq 1 ]; then
     order=("${heavy[@]}" "${order[@]}")
+  elif [ "${#heavy[@]}" -gt 0 ] && [ "$isolate_heavy" -eq 1 ]; then
+    for index in "${heavy[@]}"; do
+      (
+        set +e
+        model_started=$SECONDS
+        eval "${tlc_queue[$index]}" > "$directory/$index.log" 2>&1
+        printf '%s\n' "$?" > "$directory/$index.status"
+        printf '%s\n' "$((SECONDS - model_started))" > "$directory/$index.secs"
+      )
+    done
   elif [ "${#heavy[@]}" -gt 0 ]; then
     (
       set +e
@@ -1217,7 +1299,7 @@ tlc_run_queue() {
     exit "$first"
   fi
 }
-if [ "$formal_scope" = kani ]; then
+if [ "$formal_scope" = kani ] || [ "$formal_scope" = kani-1 ] || [ "$formal_scope" = kani-2 ]; then
   :
 elif [ "$tlc_available" -eq 1 ]; then
   tlc_model java -XX:+UseParallelGC -jar "$tla_jar" \

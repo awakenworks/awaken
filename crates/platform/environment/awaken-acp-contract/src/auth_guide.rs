@@ -30,8 +30,13 @@ pub enum McpWireToolNameStyle {
 pub enum UnattendedPermissionPolicy {
     /// Select a negotiated ACP session mode during `session/new`.
     SessionMode { mode_id: String },
-    /// Enabled via static CLI launch arguments (e.g. `--dangerously-skip-permissions`).
-    LaunchArgs,
+    /// Append CLI launch arguments when entering unattended mode (e.g.
+    /// `["--dangerously-skip-permissions"]`), keeping default/interactive
+    /// launches on the normal ACP permission-approval path.
+    LaunchArgs {
+        #[serde(default)]
+        args: Vec<String>,
+    },
     /// No special unattended flag/mode declared.
     None,
 }
@@ -40,7 +45,7 @@ pub enum UnattendedPermissionPolicy {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StaticUnattendedPermissionPolicy {
     SessionMode(&'static str),
-    LaunchArgs,
+    LaunchArgs(&'static [&'static str]),
     None,
 }
 
@@ -51,8 +56,57 @@ impl StaticUnattendedPermissionPolicy {
             Self::SessionMode(mode_id) => UnattendedPermissionPolicy::SessionMode {
                 mode_id: mode_id.to_owned(),
             },
-            Self::LaunchArgs => UnattendedPermissionPolicy::LaunchArgs,
+            Self::LaunchArgs(args) => UnattendedPermissionPolicy::LaunchArgs {
+                args: args.iter().map(|arg| (*arg).to_owned()).collect(),
+            },
             Self::None => UnattendedPermissionPolicy::None,
+        }
+    }
+}
+
+/// Declared tool-restriction capability of an ACP adapter row.
+///
+/// Strictly separates a certified native `NoTools` execution profile (eligible
+/// for hard `ToolCapabilityNarrowing::DenyAll`) from best-effort dynamic
+/// approval denial (requires launching without unattended bypass flags and
+/// never satisfies hard `DenyAll`), and fully opaque CLIs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AcpToolRestrictionCapability {
+    /// Certified native no-tools execution profile (eligible for hard `DenyAll`).
+    NativeNoTools,
+    /// No native no-tools profile; when launched without unattended bypass
+    /// flags, tool requests sent over ACP `session/request_permission` can be
+    /// denied dynamically (best-effort only; never satisfies hard `DenyAll`).
+    ApprovalDenyOnly,
+    /// Opaque adapter with no certified tool restriction or approval-denial path.
+    #[default]
+    Opaque,
+}
+
+impl AcpToolRestrictionCapability {
+    /// Whether this adapter row has a certified native `NoTools` profile that
+    /// can satisfy hard `ToolCapabilityNarrowing::DenyAll`.
+    #[must_use]
+    pub const fn supports_deny_all(self) -> bool {
+        matches!(self, Self::NativeNoTools)
+    }
+
+    /// Whether this adapter row can deny tool calls dynamically via ACP
+    /// `session/request_permission` when launched without unattended bypass
+    /// flags (or natively disables tools).
+    #[must_use]
+    pub const fn supports_approval_denial(self) -> bool {
+        matches!(self, Self::NativeNoTools | Self::ApprovalDenyOnly)
+    }
+
+    /// Stable wire label matching serde serialization.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NativeNoTools => "native_no_tools",
+            Self::ApprovalDenyOnly => "approval_deny_only",
+            Self::Opaque => "opaque",
         }
     }
 }
@@ -226,6 +280,8 @@ pub struct AcpBackendDescriptor {
     pub mcp_client_credential_injection: bool,
     pub mcp_wire_tool_name_style: McpWireToolNameStyle,
     pub unattended_permission_policy: UnattendedPermissionPolicy,
+    #[serde(default)]
+    pub tool_restriction: AcpToolRestrictionCapability,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort_option_id: Option<String>,
     pub supports_context_window: bool,
@@ -251,6 +307,7 @@ impl PartialEq for AcpBackendDescriptor {
             && self.mcp_client_credential_injection == other.mcp_client_credential_injection
             && self.mcp_wire_tool_name_style == other.mcp_wire_tool_name_style
             && self.unattended_permission_policy == other.unattended_permission_policy
+            && self.tool_restriction == other.tool_restriction
             && self.reasoning_effort_option_id == other.reasoning_effort_option_id
             && self.supports_context_window == other.supports_context_window
             && self.image_baked == other.image_baked
@@ -293,5 +350,111 @@ mod tests {
             decoded.artifact_hint.unwrap().codec,
             CredentialArtifactCodec::AgyOAuthJson
         );
+    }
+
+    #[test]
+    fn unattended_policy_and_tool_restriction_round_trip_and_preserve_legacy_wire() {
+        // Cause/effect table:
+        // U1 LaunchArgs with explicit flags -> round-trips exact args
+        // U2 legacy wire `{"kind":"launch_args"}` without `args` -> decodes with empty args
+        // U3 SessionMode / None -> exact round-trip
+        // R1 NativeNoTools -> supports_deny_all=true, supports_approval_denial=true
+        // R2 ApprovalDenyOnly -> supports_deny_all=false, supports_approval_denial=true
+        // R3 Opaque -> both false
+        let launch_args =
+            StaticUnattendedPermissionPolicy::LaunchArgs(&["--dangerously-skip-permissions"])
+                .to_owned_policy();
+        let encoded = serde_json::to_string(&launch_args).unwrap();
+        let decoded: UnattendedPermissionPolicy = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, launch_args, "U1");
+
+        let legacy: UnattendedPermissionPolicy =
+            serde_json::from_str(r#"{"kind":"launch_args"}"#).unwrap();
+        assert_eq!(
+            legacy,
+            UnattendedPermissionPolicy::LaunchArgs { args: Vec::new() },
+            "U2"
+        );
+
+        for policy in [
+            StaticUnattendedPermissionPolicy::SessionMode("bypassPermissions").to_owned_policy(),
+            StaticUnattendedPermissionPolicy::None.to_owned_policy(),
+        ] {
+            let wire = serde_json::to_string(&policy).unwrap();
+            assert_eq!(
+                serde_json::from_str::<UnattendedPermissionPolicy>(&wire).unwrap(),
+                policy,
+                "U3"
+            );
+        }
+
+        for (cap, wire, deny_all, approval_denial) in [
+            (
+                AcpToolRestrictionCapability::NativeNoTools,
+                "\"native_no_tools\"",
+                true,
+                true,
+            ),
+            (
+                AcpToolRestrictionCapability::ApprovalDenyOnly,
+                "\"approval_deny_only\"",
+                false,
+                true,
+            ),
+            (
+                AcpToolRestrictionCapability::Opaque,
+                "\"opaque\"",
+                false,
+                false,
+            ),
+        ] {
+            assert_eq!(serde_json::to_string(&cap).unwrap(), wire);
+            assert_eq!(
+                serde_json::from_str::<AcpToolRestrictionCapability>(wire).unwrap(),
+                cap
+            );
+            assert_eq!(cap.supports_deny_all(), deny_all);
+            assert_eq!(cap.supports_approval_denial(), approval_denial);
+        }
+
+        // Legacy descriptor/publication payloads without `tool_restriction`
+        // must deserialize fail-closed to `Opaque`, and `PartialEq` must
+        // remain sensitive to `tool_restriction` changes alone.
+        let legacy_descriptor: AcpBackendDescriptor = serde_json::from_value(serde_json::json!({
+            "backend_ref": "acp:legacy",
+            "cli_id": "legacy",
+            "display_name": "Legacy",
+            "description": "Legacy row",
+            "model_api_dialects": [],
+            "supports_api_key_delivery": false,
+            "mcp_client_credential_injection": false,
+            "mcp_wire_tool_name_style": "dotted",
+            "unattended_permission_policy": {"kind": "launch_args"},
+            "supports_context_window": false,
+            "image_baked": false,
+            "auth_setup_guides": []
+        }))
+        .unwrap();
+        assert_eq!(
+            legacy_descriptor.tool_restriction,
+            AcpToolRestrictionCapability::Opaque
+        );
+        let mut altered = legacy_descriptor.clone();
+        altered.tool_restriction = AcpToolRestrictionCapability::ApprovalDenyOnly;
+        assert_ne!(legacy_descriptor, altered);
+
+        let legacy_pub: crate::AcpPublicationCapability =
+            serde_json::from_value(serde_json::json!({
+                "backend_ref": "acp:legacy",
+                "model_api_dialects": [],
+                "model_selection": "default_only",
+                "model_delivery_credential_environments": null
+            }))
+            .unwrap();
+        assert_eq!(
+            legacy_pub.tool_restriction,
+            AcpToolRestrictionCapability::Opaque
+        );
+        assert!(!legacy_pub.tool_restriction.supports_deny_all());
     }
 }

@@ -374,6 +374,7 @@ test("Arabic notification dismissal means close the notification, not employment
   // imply a different domain action. The shared Toast dismiss owner is unchanged.
   expect(ar["Dismiss notification"]).toBe("إغلاق الإشعار");
   expect(ar["Correlation ID: {value0}"]).toBe("معرّف الارتباط: {value0}");
+  expect(ar["Command palette"]).toBe("لوحة الأوامر");
 });
 
 test("Japanese authoring labels describe draft intent rather than unrelated business terms", () => {

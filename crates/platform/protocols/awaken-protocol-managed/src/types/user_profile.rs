@@ -270,6 +270,7 @@ pub struct UserProfileCreateParams {
 #[derive(Debug, Clone, Serialize)]
 pub struct DeletedUserProfile {
     pub id: String,
+    pub user_profile_id: String,
     #[serde(rename = "type")]
     pub object_type: &'static str,
 }

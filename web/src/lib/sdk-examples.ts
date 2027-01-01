@@ -85,10 +85,11 @@ ${managedSource.replace("// npm install @anthropic-ai/sdk", `// ${sdkInstallComm
   return source;
 }
 
-/** Complete trusted-backend protocol smoke example. It issues one native
- * Awaken client token (creating one test Session atomically on the first call,
- * and renewing the SAME Session on 401). A production app persists its own
- * customer conversation -> Managed Session relation. Service keys never enter a browser. */
+/** Complete trusted-backend protocol smoke example. It creates one standard
+ * Anthropic-compatible Managed Session via POST /v1/sessions (user-blind, with
+ * Idempotency-Key) and mints/renews short-lived browser capability tokens via
+ * POST /v1/awaken/sessions/:id/tokens on the SAME Session. Service keys never
+ * enter a browser. */
 export function applicationSdkExample(protocol: "ai-sdk" | "ag-ui", context: ManagedSdkContext = {}): string {
   const transport = protocol === "ai-sdk" ? `const transport = new DefaultChatTransport({
   api: new URL(grant.endpoints?.ai_sdk ?? \`/v1/ai-sdk/threads/\${encodeURIComponent(threadId)}/runs\`, baseURL).href,
@@ -102,8 +103,8 @@ const stream = await transport.sendMessages({
 for await (const message of readUIMessageStream({ stream, terminateOnError: true })) {
   console.log(message.parts.filter(part => part.type === "text").map(part => part.text).join(""));
 }` : `const agent = new HttpAgent({
-  url: new URL(grant.endpoints?.ag_ui ?? \`/v1/ag-ui/agents/\${encodeURIComponent(grant.agent_id)}\`, baseURL).href,
-  agentId: grant.agent_id, threadId, fetch: applicationFetch,
+  url: new URL(grant.endpoints?.ag_ui ?? \`/v1/ag-ui/agents/\${encodeURIComponent(agentId)}\`, baseURL).href,
+  agentId, threadId, fetch: applicationFetch,
 });
 agent.addMessage({ id: randomUUID(), role: "user", content: task });
 await agent.runAgent({ runId: randomUUID() }, {
@@ -115,7 +116,8 @@ await agent.runAgent({ runId: randomUUID() }, {
 // ${sdkInstallCommand(protocol)}
 // node --env-file=.env integration.mjs
 // ${protocol === "ai-sdk" ? "Vercel AI SDK DefaultChatTransport" : "AG-UI HttpAgent"} owns the actual run below.
-// POST /v1/awaken/client-tokens creates the Managed Session and mints a short-lived token in one step.
+// POST /v1/sessions creates a standard Managed Session (user/tenant-blind).
+// POST /v1/awaken/sessions/:id/tokens mints and renews short-lived aat_* tokens for the SAME Session.
 // Set AWAKEN_BASE_URL and AWAKEN_API_KEY on this trusted machine.
 import { randomUUID } from "node:crypto";
 ${imports}
@@ -129,41 +131,53 @@ const workspaceId = ${sdkCoordinate(context.workspaceId, "AWAKEN_WORKSPACE_ID")}
 const threadId = randomUUID();
 const createIdempotencyKey = randomUUID();
 const task = ${sdkTaskExpression};
-let grant, issuing;
+let sessionId, agentId, grant, issuing;
+async function ensureSession() {
+  if (sessionId) return;
+  const response = await fetch(new URL("/v1/sessions", baseURL), {
+    method: "POST",
+    headers: {
+      Authorization: \`Bearer \${serviceKey}\`,
+      "anthropic-beta": "managed-agents-2026-04-01",
+      "content-type": "application/json",
+      "Idempotency-Key": createIdempotencyKey,
+    },
+    body: JSON.stringify({
+      agent: ${sdkAgentReference(context)},
+      environment_id: environmentId || "env_default",
+      ...(process.env.AWAKEN_SESSION_TITLE ? { title: process.env.AWAKEN_SESSION_TITLE } : {}),
+    }),
+  });
+  if (!response.ok) throw new Error(\`Managed Session creation failed (HTTP \${response.status})\`);
+  const session = await response.json();
+  if (!session?.id) throw new Error("Managed Session creation returned no id");
+  sessionId = session.id;
+  agentId = typeof session.agent === "string" ? session.agent : session.agent?.id;
+}
 async function authorize() {
   if (issuing) return issuing;
   issuing = (async () => {
-    const isInitial = !grant;
-    const payload = isInitial ? {
-      external_thread_id: threadId,
-      create_session: {
-        agent: ${sdkAgentReference(context)},
-        ...(environmentId ? { environment_id: environmentId } : {}),
-        ...(process.env.AWAKEN_SESSION_TITLE ? { title: process.env.AWAKEN_SESSION_TITLE } : {}),
+    await ensureSession();
+    const response = await fetch(
+      new URL(\`/v1/awaken/sessions/\${encodeURIComponent(sessionId)}/tokens\`, baseURL),
+      {
+        method: "POST",
+        headers: {
+          Authorization: \`Bearer \${serviceKey}\`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          external_thread_id: threadId,
+          protocols: [${JSON.stringify(protocol)}],
+          operations: ["thread.run", "thread.messages.read"],
+          expires_in_seconds: 300,
+        }),
       },
-      protocols: [${JSON.stringify(protocol)}],
-      operations: ["thread.run", "thread.messages.read"],
-      expires_in_seconds: 900,
-    } : {
-      external_thread_id: threadId,
-      session_id: grant.session_id,
-      protocols: [${JSON.stringify(protocol)}],
-      operations: ["thread.run", "thread.messages.read"],
-      expires_in_seconds: 900,
-    };
-    const response = await fetch(new URL("/v1/awaken/client-tokens", baseURL), {
-      method: "POST",
-      headers: {
-        Authorization: \`Bearer \${serviceKey}\`,
-        "content-type": "application/json",
-        ...(isInitial ? { "Idempotency-Key": createIdempotencyKey } : {}),
-      },
-      body: JSON.stringify(payload),
-    });
-    if (!response.ok) throw new Error(\`Client token issuance failed (HTTP \${response.status})\`);
+    );
+    if (!response.ok) throw new Error(\`Session token issuance failed (HTTP \${response.status})\`);
     const next = await response.json();
-    if (!next.access_token || !next.session_id || !Number.isFinite(Date.parse(next.expires_at)) || Date.parse(next.expires_at) <= Date.now()) {
-      throw new Error("Client token issuance returned an invalid or expired token");
+    if (!next?.access_token || !Number.isFinite(Date.parse(next.expires_at)) || Date.parse(next.expires_at) <= Date.now()) {
+      throw new Error("Session token issuance returned an invalid or expired token");
     }
     grant = next;
   })();
@@ -186,7 +200,7 @@ async function applicationFetch(input, init = {}) {
   return send();
 }
 await authorize();
-const consolePath = \`/w/\${encodeURIComponent(workspaceId || "default")}/sessions/\${encodeURIComponent(grant.session_id)}\`;
+const consolePath = \`/w/\${encodeURIComponent(workspaceId || "default")}/sessions/\${encodeURIComponent(sessionId)}\`;
 console.log("Open this test Session:", new URL(consolePath, baseURL).href);
 ${protocol === "ai-sdk" ? "const abort = new AbortController();" : ""}
 process.on("SIGINT", () => { void stopOriginalRun().catch(error => console.error(error.message)); });
@@ -199,7 +213,7 @@ async function stopOriginalRun() {
   const response = await applicationFetch(new URL(stopPath, baseURL), { method: "DELETE" });
   if (response.status !== 202) throw new Error(\`Stop was not confirmed (HTTP \${response.status})\`);
   const receipt = await response.json();
-  if (typeof receipt?.id !== "string" || !receipt.id.trim() || receipt.thread_id !== grant.session_id) {
+  if (typeof receipt?.id !== "string" || !receipt.id.trim() || receipt.thread_id !== sessionId) {
     throw new Error("Stop returned no receipt for this Session");
   }
   ${close}
@@ -265,5 +279,34 @@ console.log("A2A context:", contextId);
 console.log(JSON.stringify(result, null, 2));
 // Keep the returned Task id and contextId. A transport error is not permission
 // to submit a second task. Inspect client.getTask({ id }) before a retry.
+`;
+}
+
+/** Stateless Claude Platform (POST /v1/messages) & OpenAI gateway example using
+ * the official Anthropic SDK routed through Awaken BYOK / local ACP models. */
+export function llmGatewayExample(context: ManagedSdkContext = {}): string {
+  return `// Node.js 22+; save as integration.mjs
+// ${sdkInstallCommand("llm-gateway")}
+// node --env-file=.env integration.mjs
+// Stateless Claude Platform (POST /v1/messages) gateway — no anthropic-beta header.
+// OpenAI-compatible POST /v1/chat/completions and POST /v1/responses share the same
+// connected BYOK / ACP model catalog (GET /v1/config/catalog or GET /v1/openai/models).
+import Anthropic from "@anthropic-ai/sdk";
+
+const baseURL = process.env.AWAKEN_BASE_URL;
+if (!baseURL) throw new Error("Set AWAKEN_BASE_URL");
+const apiKey = ${context.noLogin === true ? '"local-no-login"' : "process.env.AWAKEN_API_KEY"};
+if (!apiKey) throw new Error("Set AWAKEN_API_KEY on the backend only");
+const model = process.env.AWAKEN_MODEL_ID;
+if (!model) throw new Error("Set AWAKEN_MODEL_ID from GET /v1/config/catalog");
+const task = ${sdkTaskExpression};
+
+const client = new Anthropic({ baseURL, apiKey, maxRetries: 0 });
+const message = await client.messages.create({
+  model,
+  max_tokens: 256,
+  messages: [{ role: "user", content: task }],
+});
+console.log(message.content.filter(block => block.type === "text").map(block => block.text).join(""));
 `;
 }

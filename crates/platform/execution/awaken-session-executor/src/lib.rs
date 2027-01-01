@@ -40,11 +40,13 @@ mod application;
 pub use application::SessionRealizationRevocation;
 
 mod authority;
+pub mod auto_permission;
 mod auxiliary_sandbox;
 mod background_task;
 #[cfg(test)]
 mod commit_ingest_tests;
 mod compact;
+pub use auto_permission::CommittedThreadAutoContextProvider;
 mod config;
 mod coordination;
 mod delegate;

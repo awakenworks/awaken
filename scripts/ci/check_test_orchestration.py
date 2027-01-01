@@ -102,6 +102,7 @@ REQUIRED_RELEASE_COMMANDS = (
     "scripts/contract/generate-contracts.sh --check",
     "pnpm --filter @awaken/managed-sdk-oracle check",
     "cargo deny --log-level error check advisories",
+    "cargo deny --log-level error check licenses",
     "cargo deny --exclude-dev --log-level error check -D unused-wrapper bans sources",
     "check_formal.sh --require-tools",
     "check-reliability.sh --require-tools",
@@ -138,7 +139,7 @@ STORE_BACKEND_TESTS = (
     "crates/platform/committed-truth/awaken-store-sqlite/tests/checkpoint_reader.rs",
     "crates/platform/committed-truth/awaken-store-postgres/tests/postgres_live.rs",
 )
-INGRESS_CONFORMANCE = "crates/platform/dispatch/awaken-dispatch/tests/dispatch_conformance.rs"
+INGRESS_CONFORMANCE = "crates/platform/dispatch/awaken-dispatch-store/tests/dispatch_conformance.rs"
 # A test may wait, but it must say how long. The runner's deadline stops a
 # stuck test from taking the suite with it; it cannot tell you what the test
 # was waiting for, and it spends five minutes not telling you. The debt is
@@ -456,13 +457,18 @@ def workflow_gate_errors(workflows: dict[str, str]) -> list[str]:
     full_job = re.search(r"^  quality_gate_aggregate:\n(?:(?!^  \S).|\n)*", quality, re.MULTILINE)
     portability = re.search(r"^  trusted_host_portability:\n(?:(?!^  \S).|\n)*", quality, re.MULTILINE)
     stage_defs = (
-        ("quality_core", "static,docs,rust,api,contracts,reliability", None, "target/test-timings/stage-core.receipt.json", "runs-on: [self-hosted, linux, x64, awaken-full-gate]"),
-        ("quality_formal_kani", "formal", "kani", "target/test-timings/stage-formal-kani.receipt.json", "runs-on: [self-hosted, linux, x64, awaken-full-gate, awaken-heavy]"),
-        ("quality_formal_tla_1", "formal", "tla-1", "target/test-timings/stage-formal-tla-1.receipt.json", "runs-on: [self-hosted, linux, x64, awaken-full-gate, awaken-heavy]"),
-        ("quality_formal_tla_2", "formal", "tla-2", "target/test-timings/stage-formal-tla-2.receipt.json", "runs-on: [self-hosted, linux, x64, awaken-full-gate, awaken-heavy]"),
-        ("quality_cluster", "postgres,kubernetes,k3d", None, "target/test-timings/stage-cluster.receipt.json", "runs-on: [self-hosted, linux, x64, awaken-full-gate, awaken-heavy]"),
-        ("quality_frontend", "frontend,sandbox", None, "target/test-timings/stage-frontend.receipt.json", "runs-on: [self-hosted, linux, x64, awaken-full-gate]"),
-        ("quality_e2e", "e2e", None, "target/test-timings/stage-e2e.receipt.json", "runs-on: [self-hosted, linux, x64, awaken-full-gate]"),
+        ("quality_core_static", "static,docs,api,contracts", None, "target/test-timings/stage-core-static.receipt.json", "runs-on: [self-hosted, linux, x64, awaken-full-gate, cap-base]"),
+        ("quality_core_rust", "rust", None, "target/test-timings/stage-core-rust.receipt.json", "runs-on: [self-hosted, linux, x64, awaken-full-gate, cap-base]"),
+        ("quality_core_reliability", "reliability", None, "target/test-timings/stage-core-reliability.receipt.json", "runs-on: [self-hosted, linux, x64, awaken-full-gate, cap-base]"),
+        ("quality_formal_kani_1", "formal", "kani-1", "target/test-timings/stage-formal-kani-1.receipt.json", "runs-on: [self-hosted, linux, x64, awaken-full-gate, cap-formal]"),
+        ("quality_formal_kani_2", "formal", "kani-2", "target/test-timings/stage-formal-kani-2.receipt.json", "runs-on: [self-hosted, linux, x64, awaken-full-gate, cap-formal]"),
+        ("quality_formal_tla_1", "formal", "tla-1", "target/test-timings/stage-formal-tla-1.receipt.json", "runs-on: [self-hosted, linux, x64, awaken-full-gate, cap-formal]"),
+        ("quality_formal_tla_2", "formal", "tla-2", "target/test-timings/stage-formal-tla-2.receipt.json", "runs-on: [self-hosted, linux, x64, awaken-full-gate, cap-formal]"),
+        ("quality_cluster_pg", "postgres,kubernetes", None, "target/test-timings/stage-cluster-pg.receipt.json", "runs-on: [self-hosted, linux, x64, awaken-full-gate, cap-podman]"),
+        ("quality_cluster_k3d", "k3d", None, "target/test-timings/stage-cluster-k3d.receipt.json", "runs-on: [self-hosted, linux, x64, awaken-full-gate, cap-cluster]"),
+        ("quality_frontend", "frontend", None, "target/test-timings/stage-frontend.receipt.json", "runs-on: [self-hosted, linux, x64, awaken-full-gate, cap-base]"),
+        ("quality_e2e", "e2e", None, "target/test-timings/stage-e2e.receipt.json", "runs-on: [self-hosted, linux, x64, awaken-full-gate, cap-podman]"),
+        ("quality_sandbox", "sandbox", None, "target/test-timings/stage-sandbox.receipt.json", "runs-on: [self-hosted, linux, x64, awaken-full-gate, cap-podman]"),
     )
     stage_jobs: dict[str, str] = {}
     for stage_name, _, _, _, _ in stage_defs:
@@ -497,9 +503,29 @@ def workflow_gate_errors(workflows: dict[str, str]) -> list[str]:
             or re.search(r"^        if:", step.group(0), re.MULTILINE)
             or re.search(r"^    if:", portability.group(0), re.MULTILINE)):
             errors.append("portability matrix may not conditionally skip its canonical gate")
-    core_job = stage_jobs.get("quality_core", "")
+        # Early preflight failure (e.g. low runner disk headroom) skips the
+        # observation-producing steps; `if: always()` uploads with
+        # `if-no-files-found: error` must guard on those producers having run.
+        for step_name, required_guard in (
+            ("Retain native Session validation evidence", "steps.session_observations.outcome != 'skipped'"),
+            ("Retain native build and cache observations", "env.AWAKEN_BUILD_RUN_ID != ''"),
+        ):
+            upload_step = re.search(
+                rf"^      - name: {re.escape(step_name)}\n(?:(?!^      - ).|\n)*",
+                portable_job,
+                re.MULTILINE,
+            )
+            if (
+                not upload_step
+                or "if-no-files-found: error" not in upload_step.group(0)
+                or required_guard not in upload_step.group(0)
+            ):
+                errors.append(
+                    f"portability upload step '{step_name}' must guard against skipped producers with: {required_guard}"
+                )
+    core_job = stage_jobs.get("quality_core_static", "")
     if "scripts/ci/check-trusted-host-portability.sh --linux-supervision" not in core_job:
-        errors.append("quality_core must own the Linux TrustedHost supervision gate once")
+        errors.append("quality_core_static must own the Linux TrustedHost supervision gate once")
     for trigger in ("workflow_call:", "pull_request:", "push:", "workflow_dispatch:"):
         if trigger not in quality:
             errors.append(f"quality workflow does not declare {trigger}")
@@ -538,10 +564,10 @@ def workflow_gate_errors(workflows: dict[str, str]) -> list[str]:
                 errors.append(f"{stage_name} must bind scoped formal evidence: {expected_evidence}")
         else:
             covered_groups.extend(expected_groups_csv.split(","))
-    if sorted(covered_formal_scopes) == ["kani", "tla-1", "tla-2"]:
+    if sorted(covered_formal_scopes) == ["kani-1", "kani-2", "tla-1", "tla-2"]:
         covered_groups.append("formal")
     else:
-        errors.append("quality workflow must cover kani, tla-1, and tla-2 formal scopes once")
+        errors.append("quality workflow must cover kani-1, kani-2, tla-1, and tla-2 formal scopes once")
     expected_canonical = [
         "static", "docs", "rust", "api", "contracts", "formal",
         "reliability", "postgres", "kubernetes", "k3d", "frontend", "e2e", "sandbox",
@@ -561,7 +587,8 @@ def workflow_gate_errors(workflows: dict[str, str]) -> list[str]:
             "python3 scripts/ci/aggregate_quality_stages.py",
             "--merged-timings target/test-timings/check-all.tsv",
             "--formal-evidence target/test-timings/formal-run.json",
-            "--formal-scope-evidence target/test-timings/formal-run-kani.json",
+            "--formal-scope-evidence target/test-timings/formal-run-kani-1.json",
+            "--formal-scope-evidence target/test-timings/formal-run-kani-2.json",
             "--formal-scope-evidence target/test-timings/formal-run-tla-1.json",
             "--formal-scope-evidence target/test-timings/formal-run-tla-2.json",
             "--record-freshness",
@@ -593,7 +620,7 @@ def workflow_gate_errors(workflows: dict[str, str]) -> list[str]:
                 or quality.count("run: " + command + "\n") != 1):
             errors.append("SDK qualification must invoke its exact opted-in source-bound command once: " + option)
         elif (step.start() < core_job.find("- name: Bind evidence to the exact workflow SHA")
-              or step.end() > core_job.find("- name: Run core repository gate groups")):
+              or step.end() > core_job.find("- name: Run static and contract repository gate groups")):
             errors.append("SDK qualification must follow Source binding and precede the core gate")
     evidence_step = re.search(
         r"^      - name: Retain exact-SHA quality evidence\n"
@@ -697,6 +724,151 @@ def workflow_gate_errors(workflows: dict[str, str]) -> list[str]:
                     errors.append(f"{path}: Rust cache must run only on GitHub-hosted runners")
     errors += workflow_only_registry_errors(workflows)
     errors += workflow_action_pin_errors(workflows)
+    return errors
+
+
+def rust_async_reliability_errors(rust_sources: dict[str, str]) -> list[str]:
+    """Refuse silent `MissedTickBehavior::Burst` timers and `Lagged`-swallowing loops.
+
+    1. Every production `tokio::time::interval` / `interval_at` must explicitly
+       set `set_missed_tick_behavior(...)` so host pauses never trigger bursts.
+    2. In files using `tokio::sync::broadcast`, `while let Ok(...) = rx.recv().await`
+       silently treats `RecvError::Lagged(_)` as a clean stream end instead of
+       resyncing or reporting lag.
+    """
+    errors: list[str] = []
+    interval_re = re.compile(r"\btokio::time::interval(?:_at)?\s*\(")
+    lag_swallow_re = re.compile(r"\bwhile\s+let\s+Ok\s*\([^)]*\)\s*=\s*[\w.]+\.recv\s*\(\s*\)\s*\.await\b")
+    for path, text in sorted(rust_sources.items()):
+        # Exclude inline #[cfg(test)] tails so production rules only govern runtime code.
+        prod_text = text.split("#[cfg(test)]", 1)[0]
+        lines = prod_text.splitlines()
+        uses_broadcast = "broadcast::" in prod_text or "sync::broadcast" in prod_text
+        for idx, line in enumerate(lines):
+            stripped = line.strip()
+            if stripped.startswith("//"):
+                continue
+            if interval_re.search(line):
+                window = "\n".join(lines[idx : idx + 8])
+                if "set_missed_tick_behavior" not in window:
+                    errors.append(
+                        f"{path}:{idx + 1}: tokio::time::interval must set explicit set_missed_tick_behavior(...)"
+                    )
+            if uses_broadcast and lag_swallow_re.search(line):
+                errors.append(
+                    f"{path}:{idx + 1}: broadcast recv loop must match RecvError::Lagged explicitly instead of `while let Ok(...)`"
+                )
+    return errors
+
+
+def postgres_repeatable_read_errors(rust_sources: dict[str, str]) -> list[str]:
+    """Forbid unannotated writable `REPEATABLE READ` transactions.
+
+    Read-only `REPEATABLE READ` (`READ ONLY`) snapshots never raise SQLSTATE 40001.
+    Writable `REPEATABLE READ` transactions that acquire `FOR UPDATE` or mutate
+    rows MUST be wrapped in `awaken_sql_storage::retry_pg_transaction` (or an
+    equivalent fresh-transaction 40001/40P01 retry loop) and document that owner
+    immediately above the SQL statement with `awaken-allow(writable-repeatable-read):`.
+    """
+    errors: list[str] = []
+    rr_re = re.compile(
+        r"SET\s+TRANSACTION\s+ISOLATION\s+LEVEL\s+REPEATABLE\s+READ\b",
+        re.IGNORECASE,
+    )
+    read_only_re = re.compile(r"REPEATABLE\s+READ\s*,?\s+READ\s+ONLY\b", re.IGNORECASE)
+    for path, text in sorted(rust_sources.items()):
+        prod_text = text.split("#[cfg(test)]", 1)[0]
+        lines = prod_text.splitlines()
+        for idx, line in enumerate(lines):
+            stripped = line.strip()
+            if stripped.startswith("//"):
+                continue
+            if rr_re.search(line) and not read_only_re.search(line):
+                context = "\n".join(lines[max(0, idx - 3) : idx + 1])
+                if "awaken-allow(writable-repeatable-read):" not in context:
+                    errors.append(
+                        f"{path}:{idx + 1}: writable REPEATABLE READ transaction must declare READ ONLY "
+                        "or run inside a 40001/40P01 retry owner annotated with `awaken-allow(writable-repeatable-read):`"
+                    )
+    return errors
+
+
+def container_daemon_isolation_errors(
+    scripts: dict[str, str],
+    deterministic_suites: list[str],
+    stage_text: str,
+    runner_text: str,
+    e2e_file_texts: dict[str, str],
+) -> list[str]:
+    """Every deterministic container-daemon E2E must serialize before stage coverage.
+
+    ``stage_change_coverage_e2e.ts`` enforces exact host-wide ``awaken.sandbox=1``
+    container counts inside ``container_docker``/``container_podman`` behind its
+    ``containerWaiters`` mutex. Any other deterministic leaf command that launches
+    Docker/Podman sandboxes or inspects ``awaken.sandbox=1`` on the host daemon
+    must match ``SERIAL_PREPASS_PATTERN`` in ``e2e/deterministic_runner.mjs`` so
+    it cannot run concurrently with stage coverage.
+    """
+
+    errors: list[str] = []
+    match = re.search(
+        r"const\s+SERIAL_PREPASS_PATTERN\s*=\s*/(.+?)/[a-z]*;",
+        runner_text,
+    )
+    if not match:
+        return [
+            "e2e/deterministic_runner.mjs is missing SERIAL_PREPASS_PATTERN for container-daemon isolation"
+        ]
+    try:
+        serial_pattern = re.compile(match.group(1))
+    except re.error as exc:
+        return [f"e2e/deterministic_runner.mjs SERIAL_PREPASS_PATTERN is invalid: {exc}"]
+
+    if "containerWaiters" not in stage_text:
+        errors.append(
+            "e2e/stage_change_coverage_e2e.ts lost its containerWaiters serialization mutex"
+        )
+
+    expanded: list[tuple[str, str]] = []
+
+    def visit(name: str, stack: tuple[str, ...] = ()) -> None:
+        if name in stack or name not in scripts:
+            return
+        if name == "test" and scripts.get("pretest"):
+            visit("pretest", (*stack, name))
+        for command in re.split(r"\s*&&\s*", scripts[name]):
+            nested = re.fullmatch(r"npm run ([^ ]+)", command)
+            if nested and nested.group(1) in scripts:
+                visit(nested.group(1), (*stack, name))
+            else:
+                expanded.append((command, " > ".join((*stack, name))))
+
+    for suite in deterministic_suites:
+        visit(suite)
+
+    container_env_re = re.compile(
+        r"(?:^|\s)(?:SESSION_ENVIRONMENT_TIER|AWAKEN_E2E_CONTAINER_ENGINE)=[^\s]*(?:docker|podman)"
+    )
+    non_container_tier_default_re = re.compile(
+        r"process\.env\.SESSION_ENVIRONMENT_TIER\s*\?\?\s*['\"](?:local|namespace)['\"]"
+    )
+    leaf_file_re = re.compile(r"([A-Za-z0-9_./-]+_e2e\.(?:m?js|ts))")
+    for command, owner in expanded:
+        if "stage_change_coverage_e2e.ts" in command:
+            continue
+        touches_sandbox_daemon = bool(container_env_re.search(command))
+        if not touches_sandbox_daemon:
+            for file_match in leaf_file_re.finditer(command):
+                text = e2e_file_texts.get(file_match.group(1), "")
+                if "awaken.sandbox=1" in text and not non_container_tier_default_re.search(text):
+                    touches_sandbox_daemon = True
+                    break
+        if touches_sandbox_daemon and not serial_pattern.search(command):
+            errors.append(
+                f"container-daemon deterministic command `{command}` ({owner}) is not "
+                "matched by SERIAL_PREPASS_PATTERN in e2e/deterministic_runner.mjs "
+                "and could collide with stage_change_coverage_e2e.ts"
+            )
     return errors
 
 
@@ -1040,6 +1212,27 @@ def validate(root: Path) -> list[str]:
             }
         )
     )
+    rust_prod_sources = {
+        path.relative_to(root).as_posix(): path.read_text(encoding="utf-8")
+        for path in sorted((root / "crates").rglob("*.rs"))
+        if "tests" not in path.parts
+        and path.name != "tests.rs"
+        and not path.name.endswith("_tests.rs")
+    }
+    errors.extend(rust_async_reliability_errors(rust_prod_sources))
+    errors.extend(postgres_repeatable_read_errors(rust_prod_sources))
+    errors.extend(
+        container_daemon_isolation_errors(
+            scripts,
+            deterministic_suites,
+            stage_text,
+            (root / "e2e/deterministic_runner.mjs").read_text(encoding="utf-8"),
+            {
+                path.relative_to(root / "e2e").as_posix(): path.read_text(encoding="utf-8")
+                for path in e2e_sources(root, {".js", ".mjs", ".ts"})
+            },
+        )
+    )
     errors.extend(
         release_gate_errors(
             (root / "scripts/ci/check-all.sh").read_text(encoding="utf-8"),
@@ -1301,6 +1494,62 @@ def self_test() -> None:
         for path in e2e_sources(ROOT, {".js", ".mjs", ".ts"})
     }
     assert not scenario_port_errors(scenario_sources), "P1 harness port authority"
+    runner_text = (ROOT / "e2e/deterministic_runner.mjs").read_text(encoding="utf-8")
+    e2e_file_texts = {
+        path.relative_to(ROOT / "e2e").as_posix(): path.read_text(encoding="utf-8")
+        for path in e2e_sources(ROOT, {".js", ".mjs", ".ts"})
+    }
+    rust_prod_sources = {
+        path.relative_to(ROOT).as_posix(): path.read_text(encoding="utf-8")
+        for path in sorted((ROOT / "crates").rglob("*.rs"))
+        if "tests" not in path.parts
+        and path.name != "tests.rs"
+        and not path.name.endswith("_tests.rs")
+    }
+    assert not rust_async_reliability_errors(rust_prod_sources), (
+        "C13 live Rust sources satisfy interval MissedTickBehavior and broadcast Lagged gates"
+    )
+    assert not postgres_repeatable_read_errors(rust_prod_sources), (
+        "C14 live Rust sources confine writable REPEATABLE READ to vetted 40001/40P01 retry owners"
+    )
+    assert postgres_repeatable_read_errors(
+        {
+            "crates/foo/src/lib.rs": 'sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ").execute(&mut *tx).await;\n'
+        }
+    ), "C14 raw writable REPEATABLE READ outside vetted retry owners is rejected"
+    assert not postgres_repeatable_read_errors(
+        {
+            "crates/foo/src/lib.rs": 'sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY").execute(&mut *tx).await;\n'
+        }
+    ), "C14 read-only REPEATABLE READ snapshot is allowed"
+    assert not postgres_repeatable_read_errors(
+        {
+            "crates/foo/src/lib.rs": '// awaken-allow(writable-repeatable-read): runs inside retry_pg_transaction\nsqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ").execute(&mut *tx).await;\n'
+        }
+    ), "C14 annotated retry-guarded writable REPEATABLE READ is allowed"
+    assert rust_async_reliability_errors(
+        {"crates/foo/src/lib.rs": "let mut t = tokio::time::interval(Duration::from_secs(1));\nloop { t.tick().await; }\n"}
+    ), "C13 missing set_missed_tick_behavior is rejected"
+    assert rust_async_reliability_errors(
+        {"crates/foo/src/lib.rs": "use tokio::sync::broadcast;\nwhile let Ok(msg) = rx.recv().await { handle(msg); }\n"}
+    ), "C13 broadcast while-let-Ok Lagged swallowing is rejected"
+    assert not container_daemon_isolation_errors(
+        scripts, deterministic_suites, stage_text, runner_text, e2e_file_texts
+    ), "C12 live deterministic container commands are serialized"
+    assert container_daemon_isolation_errors(
+        {**scripts, "test:rogue-docker": "node rogue_container_e2e.mjs"},
+        [*deterministic_suites, "test:rogue-docker"],
+        stage_text,
+        runner_text,
+        {**e2e_file_texts, "rogue_container_e2e.mjs": "docker ps -q --filter label=awaken.sandbox=1"},
+    ), "C12 unserialized awaken.sandbox=1 leaf is rejected"
+    assert container_daemon_isolation_errors(
+        scripts,
+        deterministic_suites,
+        stage_text,
+        runner_text.replace("docker|podman", "nevermatch"),
+        e2e_file_texts,
+    ), "C12 removing docker|podman from SERIAL_PREPASS_PATTERN is rejected"
     assert scenario_port_errors(
         {
             "e2e/fixed_e2e.mjs": "withScenarioServer('management', 'mcp', 38146, run)",
@@ -1590,6 +1839,11 @@ def self_test() -> None:
         check_rust,
     ), "R7 RustSec advisories cannot disappear behind the bans-only gate"
     assert release_gate_errors(
+        check_all.replace("cargo deny --log-level error check licenses\n", "\n"),
+        public_api,
+        check_rust,
+    ), "R7 license compliance cannot disappear behind the advisories/bans gate"
+    assert release_gate_errors(
         check_all.replace("--exclude-dev --log-level error check -D unused-wrapper bans sources", "--log-level error check bans sources"),
         public_api,
         check_rust,
@@ -1838,16 +2092,26 @@ def self_test() -> None:
         changed = dict(workflows)
         changed[QUALITY_WORKFLOW] = broken
         assert any("install one pinned pnpm" in error for error in workflow_gate_errors(changed)), "W11b"
+    for broken in (
+        quality.replace(" && steps.session_observations.outcome != 'skipped'", "", 1),
+        quality.replace("if: always() && env.AWAKEN_BUILD_RUN_ID != ''\n        uses: actions/upload-artifact@", "if: always()\n        uses: actions/upload-artifact@", 1),
+    ):
+        changed = dict(workflows)
+        changed[QUALITY_WORKFLOW] = broken
+        assert any("portability upload step" in error for error in workflow_gate_errors(changed)), "W11c upload guard"
     prefix, gate_aggregate = quality.split("  quality_gate_aggregate:\n", 1)
     workflow_mutations = (
         quality.replace('test "$(git rev-parse HEAD)" = "$source_revision"', "true", 1),
-        quality.replace("run: scripts/ci/check-all.sh --groups formal --formal-scope kani", "run: scripts/ci/check-all.sh --group rust", 1),
+        quality.replace("run: scripts/ci/check-all.sh --groups formal --formal-scope kani-1", "run: scripts/ci/check-all.sh --group rust", 1),
         quality.replace("pull_request:", "pull_request_removed:", 1),
         quality.replace("      - name: Retain exact-SHA quality evidence\n        if: always()", "      - name: Retain exact-SHA quality evidence\n        if: success()", 1),
         quality.replace("awaken-full-gate", "generic-runner", 1),
-        quality.replace("awaken-heavy", "awaken-wsl2", 1),
-        quality.replace("run: scripts/ci/check-all.sh --groups formal --formal-scope kani", "run: scripts/ci/check-all.sh --groups formal --formal-scope kani || true", 1),
-        quality.replace("  quality_formal_kani:", "  quality_formal_kani:\n    if: false", 1),
+        quality.replace("cap-formal", "cap-base", 1),
+        quality.replace("cap-cluster", "cap-base", 1),
+        quality.replace("cap-podman", "cap-base", 1),
+        quality.replace("run: scripts/ci/check-all.sh --groups formal --formal-scope kani-1", "run: scripts/ci/check-all.sh --groups formal --formal-scope kani-1 || true", 1),
+        quality.replace("  quality_formal_kani_1:", "  quality_formal_kani_1:\n    if: false", 1),
+        quality.replace("  quality_formal_kani_2:", "  quality_formal_kani_2:\n    if: false", 1),
         quality.replace("  quality_formal_tla_1:", "  quality_formal_tla_1:\n    if: false", 1),
         quality.replace("  quality_formal_tla_2:", "  quality_formal_tla_2:\n    if: false", 1),
         quality.replace("  quality_gate_aggregate:", "  quality_gate_aggregate:\n    if: false", 1),
@@ -1862,10 +2126,12 @@ def self_test() -> None:
     for broken in (
         quality.replace("            --record-freshness\n", "", 1),
         quality.replace("            scripts/ci/gate_record.json\n", "", 1),
-        quality.replace("            --receipt target/test-timings/stage-formal-kani.receipt.json \\\n", "", 1),
+        quality.replace("            --receipt target/test-timings/stage-formal-kani-1.receipt.json \\\n", "", 1),
+        quality.replace("            --receipt target/test-timings/stage-formal-kani-2.receipt.json \\\n", "", 1),
         quality.replace("            --receipt target/test-timings/stage-formal-tla-1.receipt.json \\\n", "", 1),
         quality.replace("            --receipt target/test-timings/stage-formal-tla-2.receipt.json \\\n", "", 1),
-        quality.replace("            --formal-scope-evidence target/test-timings/formal-run-kani.json \\\n", "", 1),
+        quality.replace("            --formal-scope-evidence target/test-timings/formal-run-kani-1.json \\\n", "", 1),
+        quality.replace("            --formal-scope-evidence target/test-timings/formal-run-kani-2.json \\\n", "", 1),
         quality.replace("            --formal-scope-evidence target/test-timings/formal-run-tla-1.json \\\n", "", 1),
         quality.replace("            --formal-scope-evidence target/test-timings/formal-run-tla-2.json \\\n", "", 1),
     ):

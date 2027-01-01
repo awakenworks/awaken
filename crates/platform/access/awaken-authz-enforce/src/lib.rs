@@ -91,6 +91,116 @@ pub struct ApplicationGrant {
     pub protocols: HashSet<String>,
     pub operations: HashSet<String>,
     pub thread_bindings: HashMap<String, ApplicationThreadBinding>,
+    /// Optional exact canonical browser `Origin` (e.g. `https://app.example.com`
+    /// or `http://localhost:3000`). When present, `application_guard` rejects
+    /// any request whose `Origin` header is missing or differs byte-for-byte.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_origin: Option<String>,
+}
+
+/// Validate one canonical browser `Origin` value (scheme + lowercase host +
+/// optional non-default port).
+///
+/// Accepts `https://...` or loopback `http://` (`localhost`, `127.0.0.0/8`,
+/// `[::1]`) only. Rejects wildcards, paths, trailing slashes, credentials,
+/// queries, fragments, uppercase hostnames, default ports (`:443` / `:80`),
+/// leading-zero ports, whitespace, and values over 255 bytes.
+pub fn validate_canonical_browser_origin(origin: &str) -> Result<(), &'static str> {
+    if origin.is_empty() || origin.len() > 255 || origin.trim() != origin {
+        return Err("allowed_origin must be a non-empty canonical origin up to 255 bytes");
+    }
+    let (is_https, rest) = if let Some(rest) = origin.strip_prefix("https://") {
+        (true, rest)
+    } else if let Some(rest) = origin.strip_prefix("http://") {
+        (false, rest)
+    } else {
+        return Err("allowed_origin must use HTTPS or loopback HTTP");
+    };
+    if rest.is_empty()
+        || rest
+            .bytes()
+            .any(|b| !b.is_ascii_graphic() || matches!(b, b'/' | b'?' | b'#' | b'@' | b'\\' | b'*'))
+    {
+        return Err(
+            "allowed_origin must not contain path, credentials, query, fragment, or wildcard",
+        );
+    }
+    let (host, port_str) = if let Some(bracketed) = rest.strip_prefix('[') {
+        let Some(end) = bracketed.find(']') else {
+            return Err("allowed_origin has malformed IPv6 host");
+        };
+        let ipv6_str = &bracketed[..end];
+        let after = &bracketed[end + 1..];
+        let port = if after.is_empty() {
+            None
+        } else if let Some(p) = after.strip_prefix(':') {
+            Some(p)
+        } else {
+            return Err("allowed_origin has unexpected characters after IPv6 host");
+        };
+        let addr: std::net::Ipv6Addr = ipv6_str
+            .parse()
+            .map_err(|_| "allowed_origin has invalid IPv6 host")?;
+        if addr.to_string() != ipv6_str {
+            return Err("allowed_origin IPv6 host must be in canonical form");
+        }
+        if !is_https && !addr.is_loopback() {
+            return Err("allowed_origin must use HTTPS or loopback HTTP");
+        }
+        (ipv6_str, port)
+    } else {
+        let (h, p) = match rest.split_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (rest, None),
+        };
+        if h.is_empty() || h.contains(':') {
+            return Err("allowed_origin has invalid host");
+        }
+        if let Ok(ipv4) = h.parse::<std::net::Ipv4Addr>() {
+            if ipv4.to_string() != h {
+                return Err("allowed_origin IPv4 host must be in canonical form");
+            }
+            if !is_https && !ipv4.is_loopback() {
+                return Err("allowed_origin must use HTTPS or loopback HTTP");
+            }
+        } else {
+            // Canonical ASCII lowercase DNS hostname (no empty labels, no leading/trailing hyphen).
+            if h.ends_with('.') || h.starts_with('.') {
+                return Err("allowed_origin host must be a canonical hostname");
+            }
+            for label in h.split('.') {
+                if label.is_empty()
+                    || label.starts_with('-')
+                    || label.ends_with('-')
+                    || !label
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                {
+                    return Err("allowed_origin host must be a canonical lowercase hostname");
+                }
+            }
+            if !is_https && h != "localhost" {
+                return Err("allowed_origin must use HTTPS or loopback HTTP");
+            }
+        }
+        (h, p)
+    };
+    let _ = host;
+    if let Some(port_s) = port_str {
+        if port_s.is_empty()
+            || port_s.starts_with('0')
+            || !port_s.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Err("allowed_origin port must be canonical decimal digits");
+        }
+        let port: u16 = port_s
+            .parse()
+            .map_err(|_| "allowed_origin port out of range")?;
+        if port == 0 || (is_https && port == 443) || (!is_https && port == 80) {
+            return Err("allowed_origin must omit default port");
+        }
+    }
+    Ok(())
 }
 
 /// One application-visible thread alias resolved to an existing Managed Session.
@@ -122,10 +232,15 @@ impl ApplicationGrant {
         }
         if self.operations.is_empty()
             || self.operations.iter().any(|operation| {
-                !matches!(operation.as_str(), "thread.run" | "thread.messages.read")
+                !matches!(
+                    operation.as_str(),
+                    "thread.run" | "thread.messages.read" | "thread.attachments.upload"
+                )
             })
         {
-            return Err("operations may contain only thread.run and thread.messages.read");
+            return Err(
+                "operations may contain only thread.run, thread.messages.read, and thread.attachments.upload",
+            );
         }
         if self.thread_bindings.is_empty() || self.thread_bindings.len() > 32 {
             return Err("thread_bindings must contain between 1 and 32 bindings");
@@ -146,6 +261,9 @@ impl ApplicationGrant {
             if !managed_session_ids.insert(binding.managed_session_id.as_str()) {
                 return Err("thread_bindings must be one-to-one and unique");
             }
+        }
+        if let Some(origin) = self.allowed_origin.as_deref() {
+            validate_canonical_browser_origin(origin)?;
         }
         Ok(())
     }
@@ -188,6 +306,19 @@ pub trait ApplicationAccessAuthenticator: Send + Sync {
         &self,
         presented: &str,
     ) -> Result<ApplicationIdentity, ApplicationAuthenticationError>;
+}
+
+/// Optional narrow read-only port consumed by `application_guard` to verify
+/// whether a flat child Thread id (`sthr_...`) belongs to the exact Managed
+/// Session authorized by the presented `aat_*` grant.
+#[async_trait]
+pub trait SessionChildThreadResolver: Send + Sync {
+    async fn owns_child_thread(
+        &self,
+        workspace_id: &str,
+        managed_session_id: &str,
+        child_thread_id: &str,
+    ) -> Result<bool, ApplicationAuthenticationError>;
 }
 
 const MAX_APPLICATION_BODY: usize = 2 * 1024 * 1024;
@@ -263,7 +394,9 @@ pub async fn application_guard(
             "application token does not allow this route",
         );
     };
-    if !identity.grant.protocols.contains(route.protocol) {
+    if let Some(protocol) = route.protocol
+        && !identity.grant.protocols.contains(protocol)
+    {
         return reject(
             StatusCode::FORBIDDEN,
             "application token does not allow this protocol",
@@ -274,6 +407,18 @@ pub async fn application_guard(
             StatusCode::FORBIDDEN,
             "application token does not allow this operation",
         );
+    }
+    if let Some(expected_origin) = identity.grant.allowed_origin.as_deref() {
+        let presented_origin = request
+            .headers()
+            .get(axum::http::header::ORIGIN)
+            .and_then(|value| value.to_str().ok());
+        if presented_origin != Some(expected_origin) {
+            return reject(
+                StatusCode::FORBIDDEN,
+                "application token does not allow this origin",
+            );
+        }
     }
     if let Some(authority) = request
         .extensions()
@@ -307,10 +452,12 @@ pub async fn application_guard(
 
 #[derive(Debug, Clone, Copy)]
 struct ApplicationRoute<'a> {
-    protocol: &'static str,
+    protocol: Option<&'static str>,
     operation: &'static str,
     path_thread: Option<&'a str>,
     path_agent: Option<&'a str>,
+    allows_child_thread: bool,
+    json_body: bool,
 }
 
 /// The single default-deny route-to-authority table for application protocols.
@@ -327,29 +474,54 @@ fn classify_application_route<'a>(method: &Method, path: &'a str) -> Option<Appl
             ApplicationRoute::run("ai-sdk", Some(thread), None)
         }
         (&Method::DELETE, ["v1", "ai-sdk", "threads", thread, "runs"]) => {
-            ApplicationRoute::run("ai-sdk", Some(thread), None)
+            ApplicationRoute::child_run("ai-sdk", thread)
         }
         // Reattaching to the bound Thread's in-flight Run is part of running it
-        // (AI SDK `resumeStream`), not a history read.
-        (&Method::GET | &Method::HEAD, ["v1", "ai-sdk", "threads", thread, "stream"]) => {
-            ApplicationRoute::run("ai-sdk", Some(thread), None)
+        // (AI SDK `resumeStream`), not a history read. Both the REST path and
+        // AI SDK's native `${api}/${chatId}/stream` path (`/v1/ai-sdk/chat/{thread}/stream`)
+        // enforce the exact same `thread.run` + bound-thread gate.
+        (&Method::GET | &Method::HEAD, ["v1", "ai-sdk", "threads", thread, "stream"])
+        | (&Method::GET | &Method::HEAD, ["v1", "ai-sdk", "chat", thread, "stream"]) => {
+            ApplicationRoute::child_run("ai-sdk", thread)
         }
         (&Method::POST, ["v1", "ai-sdk", "agents", agent, "runs"]) => {
             ApplicationRoute::run("ai-sdk", None, Some(agent))
         }
         (&Method::GET | &Method::HEAD, ["v1", "ai-sdk", "threads", thread, "messages"]) => {
-            ApplicationRoute::messages("ai-sdk", thread)
+            ApplicationRoute::messages("ai-sdk", thread, true)
+        }
+        (&Method::GET | &Method::HEAD, ["v1", "ai-sdk", "threads", thread, "children"]) => {
+            ApplicationRoute::messages("ai-sdk", thread, false)
         }
         (&Method::POST, ["v1", "ag-ui"]) => ApplicationRoute::run("ag-ui", None, None),
         (&Method::DELETE, ["v1", "ag-ui", "threads", thread, "runs"]) => {
-            ApplicationRoute::run("ag-ui", Some(thread), None)
+            ApplicationRoute::child_run("ag-ui", thread)
         }
         (&Method::POST, ["v1", "ag-ui", "agents", agent]) => {
             ApplicationRoute::run("ag-ui", None, Some(agent))
         }
         (&Method::GET | &Method::HEAD, ["v1", "ag-ui", "threads", thread, "messages"]) => {
-            ApplicationRoute::messages("ag-ui", thread)
+            ApplicationRoute::messages("ag-ui", thread, true)
         }
+        (&Method::GET | &Method::HEAD, ["v1", "ag-ui", "threads", thread, "children"]) => {
+            ApplicationRoute::messages("ag-ui", thread, false)
+        }
+        // Protocol-neutral frontend thread attachments (ADR-0034): authorized by
+        // the opt-in `thread.attachments.upload` operation and exact thread binding.
+        (&Method::POST, ["v1", "client", "threads", thread, "attachments"]) => {
+            ApplicationRoute::attachments(thread)
+        }
+        (
+            &Method::DELETE,
+            [
+                "v1",
+                "client",
+                "threads",
+                thread,
+                "attachments",
+                _resource_id,
+            ],
+        ) => ApplicationRoute::attachments(thread),
         _ => return None,
     };
     Some(route)
@@ -362,19 +534,49 @@ impl<'a> ApplicationRoute<'a> {
         path_agent: Option<&'a str>,
     ) -> Self {
         Self {
-            protocol,
+            protocol: Some(protocol),
             operation: "thread.run",
             path_thread,
             path_agent,
+            allows_child_thread: false,
+            json_body: true,
         }
     }
 
-    const fn messages(protocol: &'static str, path_thread: &'a str) -> Self {
+    const fn child_run(protocol: &'static str, path_thread: &'a str) -> Self {
         Self {
-            protocol,
+            protocol: Some(protocol),
+            operation: "thread.run",
+            path_thread: Some(path_thread),
+            path_agent: None,
+            allows_child_thread: true,
+            json_body: false,
+        }
+    }
+
+    const fn messages(
+        protocol: &'static str,
+        path_thread: &'a str,
+        allows_child_thread: bool,
+    ) -> Self {
+        Self {
+            protocol: Some(protocol),
             operation: "thread.messages.read",
             path_thread: Some(path_thread),
             path_agent: None,
+            allows_child_thread,
+            json_body: false,
+        }
+    }
+
+    const fn attachments(path_thread: &'a str) -> Self {
+        Self {
+            protocol: None,
+            operation: "thread.attachments.upload",
+            path_thread: Some(path_thread),
+            path_agent: None,
+            allows_child_thread: false,
+            json_body: false,
         }
     }
 }
@@ -384,7 +586,7 @@ async fn scope_application_request<'a>(
     identity: &ApplicationIdentity,
     route: ApplicationRoute<'a>,
 ) -> Result<Request, ApplicationRejection> {
-    if request.method() == Method::POST {
+    if route.json_body {
         let (mut parts, body) = request.into_parts();
         let bytes = to_bytes(body, MAX_APPLICATION_BODY).await.map_err(|_| {
             ApplicationRejection::new(StatusCode::BAD_REQUEST, "invalid application request body")
@@ -402,6 +604,14 @@ async fn scope_application_request<'a>(
             Some("threadId")
         } else if object.contains_key("thread_id") {
             Some("thread_id")
+        } else if route.protocol == Some("ai-sdk")
+            && route.path_thread.is_none()
+            && object.contains_key("id")
+        {
+            // Native Vercel AI SDK `DefaultChatTransport` posts `{ id: chatId, messages }`
+            // to `/v1/ai-sdk/chat`. Only treat `id` as the thread selector when no path
+            // thread or explicit `threadId`/`thread_id` was supplied.
+            Some("id")
         } else {
             None
         };
@@ -436,15 +646,23 @@ async fn scope_application_request<'a>(
         })?;
         let binding = resolve_binding(identity, external)?;
         authorize_bound_agent(route.path_agent, object, binding)?;
-        let presented_thread = (route.protocol == "ag-ui").then(|| external.to_string());
+        let presented_thread = (route.protocol == Some("ag-ui")).then(|| external.to_string());
 
         if let Some(key) = thread_key {
-            object.insert(
-                key.to_string(),
-                serde_json::Value::String(binding.managed_session_id.clone()),
-            );
+            if key == "id" {
+                object.remove("id");
+                object.insert(
+                    "threadId".to_string(),
+                    serde_json::Value::String(binding.managed_session_id.clone()),
+                );
+            } else {
+                object.insert(
+                    key.to_string(),
+                    serde_json::Value::String(binding.managed_session_id.clone()),
+                );
+            }
         }
-        if route.protocol == "ai-sdk" {
+        if route.protocol == Some("ai-sdk") {
             object.insert(
                 "agentId".to_string(),
                 serde_json::Value::String(binding.agent_id.clone()),
@@ -481,32 +699,112 @@ async fn scope_application_request<'a>(
             "application protocol requests require a thread id",
         )
     })?;
-    let binding = resolve_binding(identity, external)?;
-    let (mut parts, body) = request.into_parts();
-    parts
-        .extensions
-        .insert(awaken_runtime_contract::runs::scope::ResolvedResourceId(
-            binding.managed_session_id.clone(),
-        ));
-    parts
-        .extensions
-        .insert(awaken_runtime_contract::runs::scope::ResolvedAgentId(
-            binding.agent_id.clone(),
-        ));
-    let request = Request::from_parts(parts, body);
-    Ok(request)
+    if let Some(binding) = identity.grant.binding(external) {
+        let (mut parts, body) = request.into_parts();
+        parts
+            .extensions
+            .insert(awaken_runtime_contract::runs::scope::ResolvedResourceId(
+                binding.managed_session_id.clone(),
+            ));
+        parts
+            .extensions
+            .insert(awaken_runtime_contract::runs::scope::ResolvedAgentId(
+                binding.agent_id.clone(),
+            ));
+        return Ok(Request::from_parts(parts, body));
+    }
+    if route.allows_child_thread
+        && let Some(resolver) = request
+            .extensions()
+            .get::<Arc<dyn SessionChildThreadResolver>>()
+            .cloned()
+    {
+        for binding in identity.grant.thread_bindings.values() {
+            match resolver
+                .owns_child_thread(
+                    &identity.workspace_id,
+                    &binding.managed_session_id,
+                    external,
+                )
+                .await
+            {
+                Ok(true) => {
+                    let (mut parts, body) = request.into_parts();
+                    parts.extensions.insert(
+                        awaken_runtime_contract::runs::scope::ResolvedResourceId(
+                            external.to_owned(),
+                        ),
+                    );
+                    parts.extensions.insert(
+                        awaken_runtime_contract::runs::scope::ResolvedParentSessionId(
+                            binding.managed_session_id.clone(),
+                        ),
+                    );
+                    parts
+                        .extensions
+                        .insert(awaken_runtime_contract::runs::scope::ResolvedAgentId(
+                            binding.agent_id.clone(),
+                        ));
+                    return Ok(Request::from_parts(parts, body));
+                }
+                Ok(false) => {}
+                Err(
+                    ApplicationAuthenticationError::Unavailable
+                    | ApplicationAuthenticationError::Corrupt,
+                ) => {
+                    return Err(ApplicationRejection::new(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "application access authority unavailable",
+                    ));
+                }
+                Err(ApplicationAuthenticationError::Invalid) => {}
+            }
+        }
+    }
+    Err(ApplicationRejection::new(
+        StatusCode::FORBIDDEN,
+        "application token does not allow this thread",
+    ))
+}
+
+fn percent_decode_segment(segment: &str) -> Option<String> {
+    let bytes = segment.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
 }
 
 fn resolve_binding<'a>(
     identity: &'a ApplicationIdentity,
     external_thread_id: &str,
 ) -> Result<&'a ApplicationThreadBinding, ApplicationRejection> {
-    identity.grant.binding(external_thread_id).ok_or_else(|| {
-        ApplicationRejection::new(
-            StatusCode::FORBIDDEN,
-            "application token does not allow this thread",
-        )
-    })
+    if let Some(binding) = identity.grant.binding(external_thread_id) {
+        return Ok(binding);
+    }
+    if external_thread_id.contains('%')
+        && let Some(decoded) = percent_decode_segment(external_thread_id)
+        && let Some(binding) = identity.grant.binding(&decoded)
+    {
+        return Ok(binding);
+    }
+    Err(ApplicationRejection::new(
+        StatusCode::FORBIDDEN,
+        "application token does not allow this thread",
+    ))
 }
 
 fn authorize_bound_agent(

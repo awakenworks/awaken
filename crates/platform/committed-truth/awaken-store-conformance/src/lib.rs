@@ -906,7 +906,7 @@ pub async fn commit_operation_is_idempotent_and_cas<
         .await
         .unwrap()
         .commit_timestamps;
-    std::thread::sleep(std::time::Duration::from_millis(5));
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     let duplicate = store
         .commit_operation(first.clone())
         .await

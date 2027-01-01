@@ -74,10 +74,10 @@ PUBLISHED_LEGACY_SQL_AUTHORITIES = {
         "crates/platform/environment/awaken-work-store/src/schema.rs",
     "crates/platform/environment/awaken-work-store/src/migrations/expanded/V0005__session_token.sql":
         "crates/platform/environment/awaken-work-store/src/schema.rs",
-    "crates/platform/dispatch/awaken-dispatch/src/migrations/expanded/V0015__delegation_group.sql":
-        "crates/platform/dispatch/awaken-dispatch/src/dispatch_schema.rs",
-    "crates/platform/dispatch/awaken-dispatch/src/migrations/expanded/V0016__drop_legacy_delegation_group.sql":
-        "crates/platform/dispatch/awaken-dispatch/src/dispatch_schema.rs",
+    "crates/platform/dispatch/awaken-dispatch-store/src/migrations/expanded/V0015__delegation_group.sql":
+        "crates/platform/dispatch/awaken-dispatch-store/src/dispatch_schema.rs",
+    "crates/platform/dispatch/awaken-dispatch-store/src/migrations/expanded/V0016__drop_legacy_delegation_group.sql":
+        "crates/platform/dispatch/awaken-dispatch-store/src/dispatch_schema.rs",
 }
 PUBLISHED_LEGACY_CONSTRUCTOR_COUNTS = {
     "crates/platform/config/awaken-admin-config-api/src/schema.rs": (1, 1, 0, 0),
@@ -86,7 +86,7 @@ PUBLISHED_LEGACY_CONSTRUCTOR_COUNTS = {
     "crates/platform/resources/awaken-skill-store/src/schema/expanded.rs": (2, 0, 0, 0),
     "crates/platform/session/awaken-session-store/src/schema/expanded.rs": (1, 0, 0, 0),
     "crates/platform/environment/awaken-work-store/src/schema.rs": (1, 0, 0, 0),
-    "crates/platform/dispatch/awaken-dispatch/src/dispatch_schema.rs": (2, 0, 0, 0),
+    "crates/platform/dispatch/awaken-dispatch-store/src/dispatch_schema.rs": (2, 0, 0, 0),
     "crates/platform/config/awaken-sandbox-policy-store/src/expanded_schema.rs": (3, 0, 0, 0),
 }
 PUBLISHED_LEGACY_RUST_AUTHORITIES = set(PUBLISHED_LEGACY_CONSTRUCTOR_COUNTS)

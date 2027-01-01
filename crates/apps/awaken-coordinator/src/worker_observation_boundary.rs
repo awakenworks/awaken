@@ -721,36 +721,44 @@ impl HttpWorkerObservationSource {
                 )
                 .await
             {
-                Ok(response) if response.is_success() => {
-                    return Ok(Some(response));
-                }
-                Ok(response) if missing_incarnation_is_none && response.status() == 409 => {
-                    return Ok(None);
-                }
-                Ok(response) if response.is_unauthorized() => {
-                    let rotated = awaken_service_auth_contract::service_bearer_token_rotated(
-                        self.token_source.as_ref(),
-                        bearer_token.as_ref(),
-                    )
-                    .map_err(RegistryError::Persistence)?;
-                    if attempt + 1 < ATTEMPTS && rotated {
-                        continue;
-                    }
-                    return Err(RegistryError::Persistence(
-                        "Coordinator Worker-observation credentials were rejected".into(),
-                    ));
-                }
-                Ok(response) if response.is_client_error() => {
-                    return Err(RegistryError::Persistence(format!(
-                        "Coordinator Worker-observation request rejected: {}",
-                        response.status()
-                    )));
-                }
                 Ok(response) => {
-                    last_error = format!(
-                        "Coordinator Worker-observation service returned {}",
-                        response.status()
-                    );
+                    match crate::internal_http_retry::classify_internal_http_status(
+                        response.status(),
+                        missing_incarnation_is_none,
+                    ) {
+                        crate::internal_http_retry::InternalHttpStatusDecision::Success => {
+                            return Ok(Some(response));
+                        }
+                        crate::internal_http_retry::InternalHttpStatusDecision::AbsentConflict => {
+                            return Ok(None);
+                        }
+                        crate::internal_http_retry::InternalHttpStatusDecision::Unauthorized => {
+                            let rotated =
+                                awaken_service_auth_contract::service_bearer_token_rotated(
+                                    self.token_source.as_ref(),
+                                    bearer_token.as_ref(),
+                                )
+                                .map_err(RegistryError::Persistence)?;
+                            if attempt + 1 < ATTEMPTS && rotated {
+                                continue;
+                            }
+                            return Err(RegistryError::Persistence(
+                                "Coordinator Worker-observation credentials were rejected".into(),
+                            ));
+                        }
+                        crate::internal_http_retry::InternalHttpStatusDecision::TerminalClientError => {
+                            return Err(RegistryError::Persistence(format!(
+                                "Coordinator Worker-observation request rejected: {}",
+                                response.status()
+                            )));
+                        }
+                        crate::internal_http_retry::InternalHttpStatusDecision::RetryServerError => {
+                            last_error = format!(
+                                "Coordinator Worker-observation service returned {}",
+                                response.status()
+                            );
+                        }
+                    }
                 }
                 Err(error) => {
                     last_error = format!("call Coordinator Worker-observation service: {error}");

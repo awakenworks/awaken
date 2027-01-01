@@ -86,6 +86,8 @@ pub struct ControlDependencies {
     pub mcp_config: Arc<dyn awaken_agent_config::mcp_config::McpConfigurationRepository>,
     /// Authored Workspace narrowing of the content-capture ceiling.
     pub telemetry_config: Arc<dyn awaken_config_resolver::WorkspaceTelemetryRepository>,
+    /// Authored Workspace permission evaluation configuration (`/v1/config/permission`).
+    pub permission_config: Arc<dyn awaken_config_resolver::WorkspacePermissionRepository>,
     pub profiles: Arc<dyn InferenceProfileStore>,
     pub webhook_store: Arc<dyn WebhookStore>,
     pub resource_store: Arc<dyn AgentInputBindingRepository>,
@@ -195,6 +197,7 @@ pub async fn build_control_component(dependencies: ControlDependencies) -> Contr
         profiles,
         mcp_config,
         telemetry_config,
+        permission_config,
         webhook_store,
         resource_store,
         config_store,
@@ -279,8 +282,15 @@ pub async fn build_control_component(dependencies: ControlDependencies) -> Contr
 
     let tool_catalog = scoped_tool_catalog(global_tools.clone());
     let credential_validator = publication_credential_validator(credentials.clone(), clock.clone());
+    let state_machine_validator = platform_plugins.iter().find_map(|source| match source {
+        PluginConfigurationSource::Exact {
+            capability,
+            validate,
+        } if capability.id == "state_machine" => *validate,
+        _ => None,
+    });
     let mut config_service = ConfigService::new(
-        model_publication_resolver,
+        model_publication_resolver.clone(),
         executable_agent_registrar,
         tool_configuration_compiler.clone(),
         platform_plugins.clone(),
@@ -369,7 +379,7 @@ pub async fn build_control_component(dependencies: ControlDependencies) -> Contr
         },
     );
     let admin_tools = awaken_admin_assistant::admin_tools(
-        capability_reader,
+        capability_reader.clone(),
         Arc::new(if request_scoped_execution_workspace {
             ConfigServiceDraftValidator::request_scoped(config_plane.clone())
         } else {
@@ -379,6 +389,7 @@ pub async fn build_control_component(dependencies: ControlDependencies) -> Contr
         environment_author,
         Arc::new(awaken_admin_assistant::TracingAuditSink),
         skill_bundle_preparer,
+        Arc::new(crate::admin_assistant::CanonicalDeploymentSchedulePreviewer::new(clock.clone())),
     );
     let agent_repository: Arc<dyn ManagedAgentRepository> =
         Arc::new(if request_scoped_execution_workspace {
@@ -400,6 +411,13 @@ pub async fn build_control_component(dependencies: ControlDependencies) -> Contr
     );
     let telemetry_policy =
         crate::TelemetryPolicyService::new(telemetry_config, content_capture_ceiling);
+    let permission_config = crate::PermissionConfigService::new(
+        permission_config,
+        catalog.clone(),
+        credentials.clone(),
+        secrets.clone(),
+    )
+    .with_metrics(crate::shared_permission_metrics());
     let (capture_policy, data_subject_resolver, organization_privacy) = privacy_ports(
         data_subjects,
         erasure_jobs,
@@ -416,6 +434,7 @@ pub async fn build_control_component(dependencies: ControlDependencies) -> Contr
         profiles,
         mcp_catalog,
         telemetry_policy,
+        permission_config,
         webhook_store,
         resource_store,
         probe: credential_probe,
@@ -429,6 +448,9 @@ pub async fn build_control_component(dependencies: ControlDependencies) -> Contr
         plane: config_plane.clone(),
         agent_governance,
         assistant_model_selection,
+        model_publication_resolver,
+        capability_reader,
+        state_machine_validator,
         global_tools,
         plugins: PluginConfigurationSource::capabilities(&platform_plugins),
         runtimes,

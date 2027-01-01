@@ -32,6 +32,10 @@ pub mod release_admission;
 /// smaller stack than that composition needs. Every service launcher therefore
 /// polls its root future on one explicitly sized thread and gives Tokio Workers
 /// the same process-level budget rather than using launcher-specific link flags.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "canonical top-level process runtime launcher"
+)]
 pub fn block_on_service<F, Fut, T>(start: F) -> T
 where
     F: FnOnce() -> Fut + Send,

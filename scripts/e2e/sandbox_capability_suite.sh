@@ -103,7 +103,9 @@ fi
 # ── Layer 4: real Docker daemon (G1 adapter, G5 cgroup, G2 adopt, G3) ─────────
 step "G1/G5/G2/G3 container tier against a real Docker daemon"
 if docker info >/dev/null 2>&1; then
-  docker image inspect busybox:latest >/dev/null 2>&1 || docker pull busybox:latest >/dev/null
+  PINNED_BUSYBOX="docker.io/library/busybox:1.36@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662"
+  docker image inspect "$PINNED_BUSYBOX" >/dev/null 2>&1 || docker pull "$PINNED_BUSYBOX" >/dev/null
+  docker image inspect busybox:latest >/dev/null 2>&1 || docker tag "$PINNED_BUSYBOX" busybox:latest
   for t in docker_it docker_e2e pairwise_docker hand_docker; do
     run "docker:$t" cargo test -q -p awaken-sandbox-container --features docker --test "$t"
   done

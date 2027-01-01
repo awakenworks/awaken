@@ -159,6 +159,11 @@ async fn late_operator_root_cas_is_resolved_on_settlement_retry_from_the_same_te
             await_target: None,
         }
         .into();
+    // Replace any pre-synthesized terminal RunStateChanged event for `run` so
+    // the snapshot carries exactly one terminal lifecycle coordinate at `source`.
+    snapshot
+        .events
+        .retain(|event| !(event.run_id == run && event.kind == draft.kind));
     snapshot
         .events
         .push(awaken_agent_contract::audit::record::Record {

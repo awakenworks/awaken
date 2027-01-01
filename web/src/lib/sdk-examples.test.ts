@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { DefaultChatTransport, readUIMessageStream } from "ai";
 import { HttpAgent } from "@ag-ui/client";
-import { applicationSdkExample, managedSdkExample, mcpClientExample, type ManagedSdkContext } from "./sdk-examples";
+import { applicationSdkExample, llmGatewayExample, managedSdkExample, mcpClientExample, type ManagedSdkContext } from "./sdk-examples";
 import { agentVersionFromQuery } from "./agent-versions";
 
 // Shared test-only invocation receives this owner's ACTUAL rendered source;
@@ -145,11 +145,12 @@ describe("executable first-call examples", () => {
   });
 
   // Causes: exact publication/env; protocol; first request accepted/401/503.
-  // Effects: POST /v1/awaken/client-tokens atomically creates one Session with
-  // Idempotency-Key and mints a narrow token bound to that Session/Thread
-  // without importing @anthropic-ai/sdk; official transport consumes the answer.
-  // 401 alone renews by session_id (never create_session) and replays the
-  // original payload; 503 never retries a model operation. No live proof.
+  // Effects: POST /v1/sessions creates one standard user-blind Managed Session
+  // with Idempotency-Key and POST /v1/awaken/sessions/:id/tokens mints a narrow
+  // token bound to that Session/Thread without importing @anthropic-ai/sdk;
+  // official transport consumes the answer. 401 alone renews via
+  // POST /v1/awaken/sessions/:id/tokens (never re-creating the Session) and
+  // replays the original payload; 503 never retries.
   for (const protocol of ["ai-sdk", "ag-ui"] as const) {
     it.each([200, 401, 503])(`${protocol} executes with the installed clients after HTTP %s`, async status => {
       const calls: { path: string; headers: Headers; body: Record<string, unknown> }[] = [];
@@ -159,21 +160,28 @@ describe("executable first-call examples", () => {
         const body = request.body ? await request.json() : {};
         const path = new URL(request.url).pathname;
         calls.push({ path, headers: request.headers, body });
-        if (path === "/v1/awaken/client-tokens") {
+        if (path === "/v1/sessions") {
+          return Response.json({
+            id: "session-exact",
+            type: "session",
+            agent: { id: "reviewer", type: "agent", version: 7 },
+            environment_id: "env/test",
+            status: "idle",
+          });
+        }
+        if (path === "/v1/awaken/sessions/session-exact/tokens") {
           grants++;
           const tid = String(body.external_thread_id);
           return Response.json({
-            token_id: `tok_${grants}`,
+            id: `tok_${grants}`,
             access_token: `inert-grant-${grants}`, // awaken-allow(secret): inert controlled transport grant
             expires_at: "2099-01-01T00:00:00Z",
             session_id: "session-exact",
-            thread_id: tid,
-            agent_id: "reviewer",
+            external_thread_id: tid,
             endpoints: {
               ai_sdk: `/v1/ai-sdk/threads/${encodeURIComponent(tid)}/runs`,
               ag_ui: "/v1/ag-ui",
-              messages: `/v1/${protocol}/threads/${encodeURIComponent(tid)}/messages`,
-              stop: `/v1/${protocol}/threads/${encodeURIComponent(tid)}/runs`,
+              ai_sdk_messages: `/v1/ai-sdk/threads/${encodeURIComponent(tid)}/messages`,
             },
           });
         }
@@ -194,37 +202,46 @@ describe("executable first-call examples", () => {
       };
       const logs: unknown[][] = [];
       const source = applicationSdkExample(protocol, { agentId: "reviewer", agentVersion: 7, environmentId: "env/test", workspaceId: "team space" });
+      expect(source).not.toContain("/v1/awaken/client-tokens");
+      expect(source).not.toContain("/v1/awaken/client-sessions");
       const run = new AsyncFunction("randomUUID", "DefaultChatTransport", "readUIMessageStream", "HttpAgent", "fetch", "process", "console",
         source.replace(/^import .*;\n/gm, ""));
       const execution = run(randomUUID, DefaultChatTransport, readUIMessageStream, HttpAgent, fakeFetch,
         { env: { AWAKEN_BASE_URL: "https://agents.example.test", AWAKEN_API_KEY: "inert-backend-key" }, on() {} }, // awaken-allow(secret): inert SDK fixture credential
         { log: (...values: unknown[]) => logs.push(values), error() {} });
       if (status === 503) await expect(execution).rejects.toThrow(); else await execution;
-      expect(calls.filter(call => call.path === "/v1/sessions")).toHaveLength(0);
-      const authorizations = calls.filter(call => call.path === "/v1/awaken/client-tokens");
-      expect(authorizations).toHaveLength(status === 401 ? 2 : 1);
-      expect(authorizations[0].headers.get("authorization")).toBe("Bearer inert-backend-key");
-      expect(authorizations[0].headers.get("idempotency-key")).toBeTruthy();
-      expect(authorizations[0].body).toMatchObject({
-        create_session: { agent: { id: "reviewer", type: "agent", version: 7 }, environment_id: "env/test" },
+      expect(calls.filter(call => call.path === "/v1/awaken/client-sessions")).toHaveLength(0);
+      expect(calls.filter(call => call.path === "/v1/awaken/client-tokens")).toHaveLength(0);
+      const creates = calls.filter(call => call.path === "/v1/sessions");
+      const mints = calls.filter(call => call.path === "/v1/awaken/sessions/session-exact/tokens");
+      expect(creates).toHaveLength(1);
+      expect(mints).toHaveLength(status === 401 ? 2 : 1);
+      expect(creates[0].headers.get("authorization")).toBe("Bearer inert-backend-key");
+      expect(creates[0].headers.get("anthropic-beta")).toBe("managed-agents-2026-04-01");
+      expect(creates[0].headers.get("idempotency-key")).toBeTruthy();
+      expect(creates[0].body).toMatchObject({
+        agent: { id: "reviewer", type: "agent", version: 7 },
+        environment_id: "env/test",
+      });
+      for (const field of ["owner", "authority_id", "application_scope", "actor_key", "thread_namespace"]) {
+        expect(creates[0].body).not.toHaveProperty(field);
+      }
+      expect(mints[0].body).toMatchObject({
         protocols: [protocol],
         operations: ["thread.run", "thread.messages.read"],
+        expires_in_seconds: 300,
       });
-      for (const field of ["authority_id", "application_scope", "actor_key", "thread_namespace"]) {
-        expect(authorizations[0].body).not.toHaveProperty(field);
-      }
       if (status === 401) {
-        // Renewal MUST reuse session_id and NEVER send create_session again.
-        expect(authorizations[1].body).toMatchObject({
-          external_thread_id: authorizations[0].body.external_thread_id,
-          session_id: "session-exact",
+        // Renewal MUST call /v1/awaken/sessions/:id/tokens and NEVER create a second Session.
+        expect(mints[1].body).toMatchObject({
+          external_thread_id: mints[0].body.external_thread_id,
           protocols: [protocol],
           operations: ["thread.run", "thread.messages.read"],
+          expires_in_seconds: 300,
         });
-        expect(authorizations[1].body).not.toHaveProperty("create_session");
-        expect(authorizations[1].headers.get("idempotency-key")).toBeNull();
+        expect(mints[1].headers.get("idempotency-key")).toBeNull();
       }
-      const operations = calls.filter(call => call.path !== "/v1/awaken/client-tokens");
+      const operations = calls.filter(call => call.path !== "/v1/sessions" && !call.path.startsWith("/v1/awaken/sessions/"));
       expect(operations).toHaveLength(status === 401 ? 2 : 1);
       expect(operations.every(call => !call.headers.get("authorization")?.includes("backend-key"))).toBe(true);
       if (status === 401) expect(operations[1].body).toEqual(operations[0].body);
@@ -232,6 +249,35 @@ describe("executable first-call examples", () => {
       expect(JSON.stringify(logs)).toContain("/w/team%20space/sessions/session-exact");
     });
   }
+
+  it("llm-gateway example calls stateless POST /v1/messages without beta header", async () => {
+    const source = llmGatewayExample();
+    expect(source).toContain("new Anthropic");
+    expect(source).toContain("client.messages.create");
+    expect(source).not.toContain("client.beta");
+    expect(source).not.toContain("betas:");
+    expect(source).not.toContain("/v1/awaken/client-tokens");
+    const calls: { path: string; body: Record<string, unknown>; beta: string | null }[] = [];
+    const logs: unknown[][] = [];
+    class FakeAnthropic {
+      constructor(public opts: Record<string, unknown>) {}
+      messages = {
+        create: async (body: Record<string, unknown>) => {
+          calls.push({ path: "/v1/messages", body, beta: null });
+          return { content: [{ type: "text", text: "Gateway reply OK" }] };
+        },
+      };
+    }
+    const run = new AsyncFunction("Anthropic", "process", "console", source.replace(/^import .*;\n/gm, ""));
+    await run(
+      FakeAnthropic,
+      { env: { AWAKEN_BASE_URL: "https://agents.example.test", AWAKEN_API_KEY: "inert-key", AWAKEN_MODEL_ID: "deepseek-chat" } }, // awaken-allow(secret): inert SDK fixture credential
+      { log: (...v: unknown[]) => logs.push(v) },
+    );
+    expect(calls).toHaveLength(1);
+    expect(calls[0].body).toMatchObject({ model: "deepseek-chat", max_tokens: 256 });
+    expect(JSON.stringify(logs)).toContain("Gateway reply OK");
+  });
 
   it.each(["0", "-1", "1.2", "01", "NaN", "9007199254740993", "", null])("refuses unsafe URL version %s", raw => {
     // DT-VERSION: malformed/unsafe coordinate -> absent, never rounding or

@@ -188,6 +188,7 @@ impl SessionWorkerResolver {
             && let Some(binding) = installation
                 .durable_environment_binding(&thread_id.0)
                 .map_err(map_admission_error)?
+            && should_sync_claimed_sandbox_binding(claimed.sandbox.as_deref(), &binding)
         {
             let outcome = self.queue.bind_sandbox(&claim, &binding).await?;
             if !outcome.applied() {
@@ -507,6 +508,16 @@ impl WorkerResolver<AnyDispatchStore> for SessionWorkerResolver {
 
 use awaken_dispatch_contract::DispatchExecution as _;
 
+/// Skip the redundant `bind_sandbox` RPC when the claimed dispatch row already
+/// carries the exact durable environment binding.
+#[must_use]
+pub fn should_sync_claimed_sandbox_binding(
+    claimed_sandbox: Option<&str>,
+    durable_binding: &str,
+) -> bool {
+    claimed_sandbox != Some(durable_binding)
+}
+
 #[cfg(test)]
 mod canonical_projection_tests {
     use super::canonical_session_projection_is_installed;
@@ -537,5 +548,18 @@ mod canonical_projection_tests {
                 "{rule}"
             );
         }
+    }
+
+    #[test]
+    fn sandbox_binding_sync_skips_only_exact_match() {
+        assert!(super::should_sync_claimed_sandbox_binding(None, "sbx-1"));
+        assert!(super::should_sync_claimed_sandbox_binding(
+            Some("sbx-0"),
+            "sbx-1"
+        ));
+        assert!(!super::should_sync_claimed_sandbox_binding(
+            Some("sbx-1"),
+            "sbx-1"
+        ));
     }
 }

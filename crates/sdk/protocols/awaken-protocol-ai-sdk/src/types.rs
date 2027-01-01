@@ -160,23 +160,65 @@ pub fn attach_usage(events: &mut [UIStreamEvent], usage: (u64, u64)) {
     }
 }
 
-/// `DefaultChatTransport` request body (`prepareSendMessagesRequest` sends
-/// `{ threadId, messages }`; `agentId` arrives via the route path; the default
-/// transport body also carries `trigger` and `messageId`).
+/// `DefaultChatTransport` request body (native `DefaultChatTransport` sends
+/// `{ id, messages, trigger, messageId }`; custom callers may send `threadId`
+/// or `thread_id`; `agentId` arrives via the route path or guard).
 #[derive(Debug, Clone, Deserialize)]
+#[serde(try_from = "RawAiSdkChatRequest")]
 pub struct AiSdkChatRequest {
-    #[serde(default)]
     pub messages: Vec<UIMessage>,
-    #[serde(rename = "threadId", alias = "thread_id", default)]
     pub thread_id: Option<String>,
-    #[serde(rename = "agentId", alias = "agent_id", default)]
     pub agent_id: Option<String>,
     /// `submit-message` or `regenerate-message`; absent means submit.
-    #[serde(default)]
     pub(crate) trigger: Option<String>,
     /// The assistant message a `regenerate-message` request replaces.
-    #[serde(rename = "messageId", alias = "message_id", default)]
     pub(crate) message_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RawAiSdkChatRequest {
+    #[serde(default)]
+    messages: Vec<UIMessage>,
+    #[serde(rename = "threadId", alias = "thread_id", default)]
+    thread_id: Option<String>,
+    #[serde(rename = "id", default)]
+    chat_id: Option<String>,
+    #[serde(rename = "agentId", alias = "agent_id", default)]
+    agent_id: Option<String>,
+    #[serde(default)]
+    trigger: Option<String>,
+    #[serde(rename = "messageId", alias = "message_id", default)]
+    message_id: Option<String>,
+}
+
+impl TryFrom<RawAiSdkChatRequest> for AiSdkChatRequest {
+    type Error = &'static str;
+
+    fn try_from(raw: RawAiSdkChatRequest) -> Result<Self, Self::Error> {
+        let explicit = raw
+            .thread_id
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty());
+        let native_id = raw
+            .chat_id
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty());
+        let thread_id = match (explicit, native_id) {
+            (Some(t), Some(c)) if t != c => {
+                return Err("conflicting threadId and id in AI SDK chat request");
+            }
+            (Some(t), _) => Some(t),
+            (None, Some(c)) => Some(c),
+            (None, None) => None,
+        };
+        Ok(Self {
+            messages: raw.messages,
+            thread_id,
+            agent_id: raw.agent_id,
+            trigger: raw.trigger,
+            message_id: raw.message_id,
+        })
+    }
 }
 
 /// An AI SDK v6 `UIMessage`. Dynamic `tool-<name>` discriminators are classified
@@ -217,10 +259,87 @@ pub enum UIMessagePart {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AwakenFileKind {
     Image,
     Document,
+    Mounted {
+        mount_path: String,
+        filename: Option<String>,
+    },
+}
+
+const MOUNTED_FILE_CONTEXT_PREFIX: &str = "awaken.file_reference.mounted:";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MountedFileContext {
+    object: String,
+    file_ref: String,
+    kind: String,
+    mount_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    filename: Option<String>,
+}
+
+fn is_canonical_file_id(file_id: &str) -> bool {
+    file_id.strip_prefix("file_").is_some_and(|suffix| {
+        suffix.len() == 32
+            && suffix
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    })
+}
+
+fn valid_mount_path(path: &str) -> bool {
+    let trimmed = path.trim();
+    !trimmed.is_empty()
+        && trimmed == path
+        && trimmed.len() <= 512
+        && !trimmed.chars().any(char::is_control)
+        && !trimmed.split('/').any(|segment| segment == "..")
+}
+
+/// Build the neutral model-visible context block for a mounted session file.
+///
+/// The block uses `DocumentSource::Text` so the model immediately sees the
+/// exact workspace `mount_path`, `filename`, and `file_id` without attempting
+/// to inline arbitrary binary bytes (e.g. `.csv`, `.xlsx`, `.zip`) into the
+/// provider request, while preserving canonical metadata in `context` for
+/// lossless history replay in `GET /v1/ai-sdk/threads/{thread}/messages`.
+pub(crate) fn mounted_file_block(
+    file_id: &str,
+    mount_path: &str,
+    filename: Option<&str>,
+) -> ContentBlock {
+    let display_name = filename.map(str::trim).filter(|name| !name.is_empty());
+    let description = match display_name {
+        Some(name) => format!(
+            "Attached workspace file `{name}` (file_id: `{file_id}`) is mounted at `{mount_path}`. Read or process it from `{mount_path}`."
+        ),
+        None => format!(
+            "Attached workspace file (file_id: `{file_id}`) is mounted at `{mount_path}`. Read or process it from `{mount_path}`."
+        ),
+    };
+    let meta = MountedFileContext {
+        object: "awaken.file_reference".into(),
+        file_ref: file_id.to_owned(),
+        kind: "mounted".into(),
+        mount_path: mount_path.to_owned(),
+        filename: display_name.map(str::to_owned),
+    };
+    let context = format!(
+        "{MOUNTED_FILE_CONTEXT_PREFIX}{}",
+        serde_json::to_string(&meta).expect("mounted file metadata serializes")
+    );
+    ContentBlock::Document {
+        source: awaken_agent_contract::agent::content::DocumentSource::Text {
+            media_type: "text/plain".into(),
+            data: description,
+        },
+        title: display_name.map(str::to_owned),
+        context: Some(context),
+    }
 }
 
 fn awaken_file_part(value: &Value) -> Result<UIMessagePart, String> {
@@ -234,13 +353,6 @@ fn awaken_file_part(value: &Value) -> Result<UIMessagePart, String> {
         .get("data")
         .and_then(Value::as_object)
         .ok_or_else(|| "data-awaken-file requires object `data`".to_string())?;
-    if data.len() != 3
-        || !data.contains_key("object")
-        || !data.contains_key("fileRef")
-        || !data.contains_key("kind")
-    {
-        return Err("data-awaken-file data accepts only `object`, `fileRef`, and `kind`".into());
-    }
     if data.get("object").and_then(Value::as_str) != Some("awaken.file_reference") {
         return Err("data-awaken-file object must be `awaken.file_reference`".into());
     }
@@ -248,20 +360,70 @@ fn awaken_file_part(value: &Value) -> Result<UIMessagePart, String> {
         .get("fileRef")
         .and_then(Value::as_str)
         .ok_or_else(|| "data-awaken-file requires string `fileRef`".to_string())?;
-    let suffix = file_id
-        .strip_prefix("file_")
-        .filter(|suffix| {
-            suffix.len() == 32
-                && suffix
-                    .bytes()
-                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-        })
-        .ok_or_else(|| "data-awaken-file fileRef is not a canonical File id".to_string())?;
-    debug_assert_eq!(suffix.len(), 32);
+    if !is_canonical_file_id(file_id) {
+        return Err("data-awaken-file fileRef is not a canonical File id".to_string());
+    }
     let kind = match data.get("kind").and_then(Value::as_str) {
-        Some("image") => AwakenFileKind::Image,
-        Some("document") => AwakenFileKind::Document,
-        _ => return Err("data-awaken-file kind must be `image` or `document`".into()),
+        Some("image") => {
+            if data.len() != 3 {
+                return Err(
+                    "data-awaken-file data accepts only `object`, `fileRef`, and `kind`".into(),
+                );
+            }
+            AwakenFileKind::Image
+        }
+        Some("document") => {
+            if data.len() != 3 {
+                return Err(
+                    "data-awaken-file data accepts only `object`, `fileRef`, and `kind`".into(),
+                );
+            }
+            AwakenFileKind::Document
+        }
+        Some("mounted") => {
+            if data.keys().any(|key| {
+                !matches!(
+                    key.as_str(),
+                    "object" | "fileRef" | "kind" | "mountPath" | "filename"
+                )
+            }) {
+                return Err(
+                    "data-awaken-file mounted data accepts only `object`, `fileRef`, `kind`, `mountPath`, and optional `filename`"
+                        .into(),
+                );
+            }
+            let mount_path = data
+                .get("mountPath")
+                .and_then(Value::as_str)
+                .filter(|path| valid_mount_path(path))
+                .ok_or_else(|| {
+                    "data-awaken-file mounted kind requires valid string `mountPath`".to_string()
+                })?;
+            let filename = match data.get("filename") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(name)) => {
+                    let trimmed = name.trim();
+                    if trimmed.is_empty()
+                        || trimmed.chars().count() > 255
+                        || trimmed.chars().any(char::is_control)
+                    {
+                        return Err(
+                            "data-awaken-file mounted `filename` must be a non-empty string without control characters"
+                                .into(),
+                        );
+                    }
+                    Some(trimmed.to_string())
+                }
+                Some(_) => {
+                    return Err("data-awaken-file mounted `filename` must be a string".into());
+                }
+            };
+            AwakenFileKind::Mounted {
+                mount_path: mount_path.to_string(),
+                filename,
+            }
+        }
+        _ => return Err("data-awaken-file kind must be `image`, `document`, or `mounted`".into()),
     };
     Ok(UIMessagePart::AwakenFile {
         file_id: file_id.to_string(),
@@ -378,6 +540,36 @@ fn replayable_history_part(block: &ContentBlock) -> Option<Value> {
                 "kind": "document"
             }
         })),
+        ContentBlock::Document {
+            source: awaken_agent_contract::agent::content::DocumentSource::Text { .. },
+            context: Some(context),
+            ..
+        } => {
+            let raw = context.strip_prefix(MOUNTED_FILE_CONTEXT_PREFIX)?;
+            let meta: MountedFileContext = serde_json::from_str(raw).ok()?;
+            if meta.object != "awaken.file_reference"
+                || meta.kind != "mounted"
+                || !is_canonical_file_id(&meta.file_ref)
+                || !valid_mount_path(&meta.mount_path)
+            {
+                return None;
+            }
+            let mut data = serde_json::Map::new();
+            data.insert(
+                "object".into(),
+                Value::String("awaken.file_reference".into()),
+            );
+            data.insert("fileRef".into(), Value::String(meta.file_ref));
+            data.insert("kind".into(), Value::String("mounted".into()));
+            data.insert("mountPath".into(), Value::String(meta.mount_path));
+            if let Some(filename) = meta.filename {
+                data.insert("filename".into(), Value::String(filename));
+            }
+            Some(serde_json::json!({
+                "type": "data-awaken-file",
+                "data": Value::Object(data),
+            }))
+        }
         _ => None,
     }
 }
@@ -723,5 +915,162 @@ mod wire_tests {
             "file_fedcba9876543210fedcba9876543210"
         );
         assert!(parts.iter().all(|part| part.get("url").is_none()));
+    }
+
+    #[test]
+    fn ai_sdk_chat_request_id_and_thread_id_decision_table() {
+        // C1: native DefaultChatTransport `{ id, messages }` -> uses `id`
+        let native: AiSdkChatRequest =
+            serde_json::from_value(json!({ "id": "chat_1", "messages": [] })).unwrap();
+        assert_eq!(native.thread_id.as_deref(), Some("chat_1"));
+
+        // C2: legacy `{ threadId }` / `{ thread_id }` -> uses explicit thread id
+        let legacy: AiSdkChatRequest =
+            serde_json::from_value(json!({ "threadId": "thr_1", "messages": [] })).unwrap();
+        assert_eq!(legacy.thread_id.as_deref(), Some("thr_1"));
+
+        // C3: both present and equal -> accepted
+        let matching: AiSdkChatRequest = serde_json::from_value(json!({
+            "id": "thr_same",
+            "threadId": "thr_same",
+            "messages": []
+        }))
+        .unwrap();
+        assert_eq!(matching.thread_id.as_deref(), Some("thr_same"));
+
+        // C4: both present and conflicting -> rejected fail-closed
+        let conflict = serde_json::from_value::<AiSdkChatRequest>(json!({
+            "id": "chat_a",
+            "threadId": "thr_b",
+            "messages": []
+        }));
+        assert!(conflict.is_err(), "conflicting id and threadId must fail");
+
+        // C5: blank/whitespace `id` treated as absent (not empty thread id)
+        let blank: AiSdkChatRequest =
+            serde_json::from_value(json!({ "id": "   ", "messages": [] })).unwrap();
+        assert_eq!(blank.thread_id, None);
+    }
+
+    #[test]
+    fn mounted_file_data_part_validates_and_round_trips_through_history() {
+        let with_name: UIMessagePart = serde_json::from_value(json!({
+            "type": "data-awaken-file",
+            "data": {
+                "object": "awaken.file_reference",
+                "fileRef": "file_0123456789abcdef0123456789abcdef",
+                "kind": "mounted",
+                "mountPath": "/mnt/session/uploads/sales.csv",
+                "filename": "sales.csv"
+            }
+        }))
+        .unwrap();
+        assert!(matches!(
+            &with_name,
+            UIMessagePart::AwakenFile {
+                file_id,
+                kind: AwakenFileKind::Mounted { mount_path, filename }
+            } if file_id == "file_0123456789abcdef0123456789abcdef"
+                && mount_path == "/mnt/session/uploads/sales.csv"
+                && filename.as_deref() == Some("sales.csv")
+        ));
+
+        let without_name: UIMessagePart = serde_json::from_value(json!({
+            "type": "data-awaken-file",
+            "data": {
+                "object": "awaken.file_reference",
+                "fileRef": "file_fedcba9876543210fedcba9876543210",
+                "kind": "mounted",
+                "mountPath": "/mnt/session/uploads/archive.zip"
+            }
+        }))
+        .unwrap();
+        assert!(matches!(
+            &without_name,
+            UIMessagePart::AwakenFile {
+                file_id,
+                kind: AwakenFileKind::Mounted { mount_path, filename }
+            } if file_id == "file_fedcba9876543210fedcba9876543210"
+                && mount_path == "/mnt/session/uploads/archive.zip"
+                && filename.is_none()
+        ));
+
+        let blocks = vec![
+            ContentBlock::text("analyze both"),
+            mounted_file_block(
+                "file_0123456789abcdef0123456789abcdef",
+                "/mnt/session/uploads/sales.csv",
+                Some("sales.csv"),
+            ),
+            mounted_file_block(
+                "file_fedcba9876543210fedcba9876543210",
+                "/mnt/session/uploads/archive.zip",
+                None,
+            ),
+        ];
+        let projected = history_parts(&blocks);
+        assert_eq!(projected.len(), 3);
+        assert_eq!(
+            projected[1],
+            json!({
+                "type": "data-awaken-file",
+                "data": {
+                    "object": "awaken.file_reference",
+                    "fileRef": "file_0123456789abcdef0123456789abcdef",
+                    "kind": "mounted",
+                    "mountPath": "/mnt/session/uploads/sales.csv",
+                    "filename": "sales.csv"
+                }
+            })
+        );
+        assert_eq!(
+            projected[2],
+            json!({
+                "type": "data-awaken-file",
+                "data": {
+                    "object": "awaken.file_reference",
+                    "fileRef": "file_fedcba9876543210fedcba9876543210",
+                    "kind": "mounted",
+                    "mountPath": "/mnt/session/uploads/archive.zip"
+                }
+            })
+        );
+        // Round-tripped history parts are accepted back by the inbound decoder.
+        for part in &projected[1..] {
+            assert!(serde_json::from_value::<UIMessagePart>(part.clone()).is_ok());
+        }
+
+        // Reject invalid mounted payloads: missing mountPath, traversal, unknown keys.
+        for invalid in [
+            json!({
+                "type": "data-awaken-file",
+                "data": {
+                    "object": "awaken.file_reference",
+                    "fileRef": "file_0123456789abcdef0123456789abcdef",
+                    "kind": "mounted"
+                }
+            }),
+            json!({
+                "type": "data-awaken-file",
+                "data": {
+                    "object": "awaken.file_reference",
+                    "fileRef": "file_0123456789abcdef0123456789abcdef",
+                    "kind": "mounted",
+                    "mountPath": "/mnt/session/../../etc/passwd"
+                }
+            }),
+            json!({
+                "type": "data-awaken-file",
+                "data": {
+                    "object": "awaken.file_reference",
+                    "fileRef": "file_0123456789abcdef0123456789abcdef",
+                    "kind": "mounted",
+                    "mountPath": "/mnt/session/uploads/sales.csv",
+                    "downloadUrl": "https://example.test/private"
+                }
+            }),
+        ] {
+            assert!(serde_json::from_value::<UIMessagePart>(invalid).is_err());
+        }
     }
 }

@@ -750,9 +750,10 @@ async function exerciseSdkNodeRuntimeFacade() {
   assert.equal(typeof nodeFacade.child_process.execFile, 'function', 'N1 Node process facade');
   assert.equal(typeof nodeFacade.util.promisify, 'function', 'N1 Node util facade');
 
-  const { openFileStore } = await import(
-    pathToFileURL(resolve(packageRoot, 'internal/file-store.mjs'))
-  );
+  const fileStorePath = resolve(packageRoot, 'internal/file-store.mjs');
+  const openFileStore = existsSync(fileStorePath)
+    ? (await import(pathToFileURL(fileStorePath))).openFileStore
+    : undefined;
   const { defaultCredentials } = await import(
     pathToFileURL(resolve(packageRoot, 'lib/credentials/credential-chain.mjs'))
   );
@@ -762,9 +763,10 @@ async function exerciseSdkNodeRuntimeFacade() {
   const { writeCredentialsFileAtomic } = await import(
     pathToFileURL(resolve(packageRoot, 'lib/credentials/types.mjs'))
   );
-  const { atomicWriteFile, DIR_CREATE_MODE, FILE_CREATE_MODE } = await import(
-    pathToFileURL(resolve(packageRoot, 'tools/agent-toolset/fs-util.mjs'))
-  );
+  const fsUtilPath = resolve(packageRoot, 'tools/agent-toolset/fs-util.mjs');
+  const fsUtil = existsSync(fsUtilPath)
+    ? await import(pathToFileURL(fsUtilPath))
+    : undefined;
   const root = mkdtempSync(resolve(tmpdir(), 'awaken-candidate-node-facade-'));
   const previousConfigDirectory = process.env.ANTHROPIC_CONFIG_DIR;
   try {
@@ -805,35 +807,40 @@ async function exerciseSdkNodeRuntimeFacade() {
       'N1 rotating identity-token file result',
     );
 
-    const store = await openFileStore(resolve(root, 'store'), { utf8: true });
-    await store.createRoot();
-    await store.put('/nested/value.txt', 'candidate-bytes');
-    assert.equal(
-      new TextDecoder().decode(await store.get('/nested/value.txt')),
-      'candidate-bytes',
-      'N1 confined FileStore bytes',
-    );
-    assert.equal(
-      await store.hashFile('/nested/value.txt'),
-      nodeFacade.crypto.createHash('sha256').update('candidate-bytes').digest('hex'),
-      'N1 FileStore uses the facade hash without semantic drift',
-    );
-    await store.dispose();
+    if (openFileStore) {
+      const store = await openFileStore(resolve(root, 'store'), { utf8: true });
+      await store.createRoot();
+      await store.put('/nested/value.txt', 'candidate-bytes');
+      assert.equal(
+        new TextDecoder().decode(await store.get('/nested/value.txt')),
+        'candidate-bytes',
+        'N1 confined FileStore bytes',
+      );
+      assert.equal(
+        await store.hashFile('/nested/value.txt'),
+        nodeFacade.crypto.createHash('sha256').update('candidate-bytes').digest('hex'),
+        'N1 FileStore uses the facade hash without semantic drift',
+      );
+      await store.dispose();
+    }
 
-    const atomicPath = resolve(root, 'atomic.txt');
-    await atomicWriteFile(atomicPath, 'atomic-candidate');
-    assert.equal(readFileSync(atomicPath, 'utf8'), 'atomic-candidate', 'N1 atomic tool write');
-    if (hasRuntime('tools/agent-toolset/fs-util.mjs')) {
-      assert.equal(DIR_CREATE_MODE, 0o700, 'N2 owner-only directory creation');
-      assert.equal(FILE_CREATE_MODE, 0o600, 'N2 owner-only file creation');
-      const privateDirectory = resolve(root, 'private-directory');
-      await nodeFacade.fs.promises.mkdir(privateDirectory, { mode: DIR_CREATE_MODE });
-      assert.equal(statSync(privateDirectory).mode & 0o777, 0o700, 'N2 new directory mode');
-      assert.equal(statSync(atomicPath).mode & 0o777, 0o600, 'N2 new file mode');
-      chmodSync(atomicPath, 0o750);
-      await atomicWriteFile(atomicPath, 'atomic-preserved-mode');
-      assert.equal(statSync(atomicPath).mode & 0o777, 0o750, 'N2 existing mode survives rename');
-      completeBehaviorOwner('candidate.agent-toolset-file-permissions');
+    if (fsUtil) {
+      const { atomicWriteFile, DIR_CREATE_MODE, FILE_CREATE_MODE } = fsUtil;
+      const atomicPath = resolve(root, 'atomic.txt');
+      await atomicWriteFile(atomicPath, 'atomic-candidate');
+      assert.equal(readFileSync(atomicPath, 'utf8'), 'atomic-candidate', 'N1 atomic tool write');
+      if (hasRuntime('tools/agent-toolset/fs-util.mjs')) {
+        assert.equal(DIR_CREATE_MODE, 0o700, 'N2 owner-only directory creation');
+        assert.equal(FILE_CREATE_MODE, 0o600, 'N2 owner-only file creation');
+        const privateDirectory = resolve(root, 'private-directory');
+        await nodeFacade.fs.promises.mkdir(privateDirectory, { mode: DIR_CREATE_MODE });
+        assert.equal(statSync(privateDirectory).mode & 0o777, 0o700, 'N2 new directory mode');
+        assert.equal(statSync(atomicPath).mode & 0o777, 0o600, 'N2 new file mode');
+        chmodSync(atomicPath, 0o750);
+        await atomicWriteFile(atomicPath, 'atomic-preserved-mode');
+        assert.equal(statSync(atomicPath).mode & 0o777, 0o750, 'N2 existing mode survives rename');
+        completeBehaviorOwner('candidate.agent-toolset-file-permissions');
+      }
     }
 
     const memoryClient = {

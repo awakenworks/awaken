@@ -99,6 +99,47 @@ impl StateKey for ContextMessages {
     type Value = BTreeMap<String, Vec<Message>>;
 }
 
+/// Run-scoped request-only pruning map produced by micro-compaction.
+///
+/// Maps `tool_use_id -> compact replacement text` so bulky stale tool results
+/// are elided in the model request view without mutating the committed thread
+/// transcript or triggering expensive full LLM summarization.
+pub struct ToolResultPruneMap;
+
+impl StateKey for ToolResultPruneMap {
+    const KEY: &'static str = "micro_compact_tool_results";
+    const SCOPE: Scope = Scope::Run;
+    const MERGE: MergePolicy = MergePolicy::Exclusive;
+    type Value = BTreeMap<String, String>;
+}
+
+/// Last provider-reported prompt token count paired with the transcript length
+/// included in that inference request. Enables compaction triggers to calibrate
+/// against real tokenizer billing (including system prompt and tool schema
+/// overhead invisible to transcript-only heuristics).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LastPromptUsageSnapshot {
+    /// Provider-reported input/prompt tokens on the most recent uncompacted step.
+    pub prompt_tokens: u64,
+    /// Number of committed transcript messages covered by that step.
+    pub transcript_len: usize,
+    /// Number of `ToolResultPruneMap` entries active when this snapshot was
+    /// captured, so calibration adjusts accurately if micro-compaction prunes
+    /// earlier messages before the next provider usage report arrives.
+    #[serde(default)]
+    pub pruned_tool_results: usize,
+}
+
+/// Thread-scoped state key holding [`LastPromptUsageSnapshot`].
+pub struct LastPromptUsage;
+
+impl StateKey for LastPromptUsage {
+    const KEY: &'static str = "__last_prompt_usage";
+    const SCOPE: Scope = Scope::Thread;
+    const MERGE: MergePolicy = MergePolicy::Disjoint;
+    type Value = LastPromptUsageSnapshot;
+}
+
 /// Run-scoped request-window plan. A compaction producer writes this only after
 /// it has supplied complete coverage (summary plus any bridge) for the
 /// conversational prefix the kernel will hide.

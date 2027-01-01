@@ -47,6 +47,7 @@ mod lifecycle;
 mod manifest;
 #[cfg(test)]
 mod relay_hand;
+mod remote_permission;
 mod startup_retry;
 
 use credential_liveness::WorkerObservationCache;
@@ -88,11 +89,22 @@ use awaken_session_executor::ExecutorComponents;
 use awaken_worker_contract::{RegistryMutation, WorkerManifest};
 use awaken_worker_transport_security::WorkerUpstream;
 
-/// Completion of the one Worker preparation lane. A timeout or task failure
-/// never asserts quiescence; the caller must abort admission and run the
-/// existing exact-owner revocation before closing the Worker transport.
-const fn prompt_shutdown_requires_revocation(prep_drained: bool, in_flight: u32) -> bool {
-    !prep_drained || in_flight > 0
+/// Bounded window given to prompt shutdown (`SIGINT`, Windows stop, or
+/// co-located test-host stop) so an already-finished Run can finish its final
+/// `settle(Done)` receipt before the transport closes, preventing a stranded
+/// 30s dispatch lease on restart while keeping prompt stop fast.
+const PROMPT_SETTLEMENT_DRAIN: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Completion of the Worker's preparation lane and dispatch settlement drain.
+/// A timeout or task failure never asserts quiescence; the caller must abort
+/// admission and run the existing exact-owner revocation before closing the
+/// Worker transport.
+const fn prompt_shutdown_requires_revocation(
+    prep_drained: bool,
+    runs_drained: bool,
+    in_flight: u32,
+) -> bool {
+    !prep_drained || !runs_drained || in_flight > 0
 }
 
 async fn preparation_drained_before(
@@ -182,6 +194,8 @@ pub struct WorkerNodeBuilder {
     prepared_checkpoint_store: Option<awaken_execution_composition::PreparedCheckpointStore>,
     mcp_attachment_realizer:
         Option<Arc<dyn awaken_session_execution_contract::McpAttachmentRealizer>>,
+    auto_permission_resolver:
+        Option<Arc<dyn awaken_ext_permission::AutoPermissionEvaluatorResolver>>,
     memory_mounter_factory: Option<RegisteredMemoryMounterFactory>,
     admin_tools: Vec<Arc<dyn awaken_tool_contract::tool::RawTool>>,
     admin_listen: Option<String>,
@@ -292,6 +306,7 @@ impl WorkerNodeBuilder {
             prepared_local_sandbox: None,
             prepared_checkpoint_store: None,
             mcp_attachment_realizer: None,
+            auto_permission_resolver: None,
             memory_mounter_factory: None,
             admin_tools: Vec::new(),
             admin_listen: Some("0.0.0.0:9090".to_string()),
@@ -813,6 +828,17 @@ impl WorkerNodeBuilder {
         self
     }
 
+    /// Install the optional `auto` permission evaluator resolver composing
+    /// Workspace `/v1/config/permission` and per-Session narrowing checks.
+    #[must_use]
+    pub fn with_auto_permission_evaluator_resolver(
+        mut self,
+        resolver: Arc<dyn awaken_ext_permission::AutoPermissionEvaluatorResolver>,
+    ) -> Self {
+        self.auto_permission_resolver = Some(resolver);
+        self
+    }
+
     fn validate_build_topology(&self) -> Result<(), WorkerNodeBuildError> {
         self.deployment
             .validate_local_execution()
@@ -1054,6 +1080,7 @@ impl WorkerNodeBuilder {
             prepared_local_sandbox: self.prepared_local_sandbox,
             prepared_checkpoint_store,
             mcp_attachment_realizer: self.mcp_attachment_realizer,
+            auto_permission_resolver: self.auto_permission_resolver,
             memory_mounter_factory: self.memory_mounter_factory,
             admin_tools: self.admin_tools,
             admin_listen: self.admin_listen,
@@ -1167,6 +1194,8 @@ pub struct WorkerNode {
     prepared_checkpoint_store: awaken_execution_composition::PreparedCheckpointStore,
     mcp_attachment_realizer:
         Option<Arc<dyn awaken_session_execution_contract::McpAttachmentRealizer>>,
+    auto_permission_resolver:
+        Option<Arc<dyn awaken_ext_permission::AutoPermissionEvaluatorResolver>>,
     memory_mounter_factory: Option<RegisteredMemoryMounterFactory>,
     admin_tools: Vec<Arc<dyn awaken_tool_contract::tool::RawTool>>,
     admin_listen: Option<String>,
@@ -1757,6 +1786,12 @@ impl WorkerNode {
         if let Some(realizer) = self.mcp_attachment_realizer {
             execution = execution.with_mcp_attachment_realizer(realizer);
         }
+        let auto_permission_resolver = self.auto_permission_resolver.unwrap_or_else(|| {
+            Arc::new(remote_permission::RemoteAutoPermissionEvaluatorResolver::new(
+                control.clone(),
+            ))
+        });
+        execution = execution.with_auto_permission_evaluator_resolver(auto_permission_resolver);
         // Every registered Worker recovers a challenged MCP bearer through the
         // one credential grant endpoint, under the generation lease that
         // staged it; the Coordinator decides the grant and refreshes it.
@@ -1972,16 +2007,25 @@ impl WorkerNode {
                 cleanup_deadline = Some(deadline);
             }
         } else if !authority_lost {
-            // Prompt stop has no Run grace, but still gives an idle preparation
-            // loop one tick to observe the absorbing drain. Any occupied
-            // preparation OR in-flight Run MUST trigger bounded Session owner
-            // revocation before deregistering/releasing work (BP-2).
-            let prep_drained = preparation_drained_before(
-                &mut session_preparations,
-                std::time::Duration::from_millis(100),
-            )
-            .await;
-            if prompt_shutdown_requires_revocation(prep_drained, roles.dispatch().in_flight()) {
+            // Prompt stop has no full Run grace, but still gives idle loops and
+            // just-finished Runs a bounded settlement window so an in-flight
+            // `settle(Done)` receipt is not aborted mid-flight (which would
+            // strand a completed Run behind a 30s dispatch lease). Any still-
+            // occupied preparation, unsettled dispatch task, OR in-flight Run
+            // MUST trigger bounded Session owner revocation before deregistering
+            // or releasing work (BP-2).
+            let (runs_drained, prep_drained) = tokio::join!(
+                roles.drain(PROMPT_SETTLEMENT_DRAIN),
+                preparation_drained_before(
+                    &mut session_preparations,
+                    std::time::Duration::from_millis(100),
+                ),
+            );
+            if prompt_shutdown_requires_revocation(
+                prep_drained,
+                runs_drained,
+                roles.dispatch().in_flight(),
+            ) {
                 session_preparations.abort();
                 let deadline =
                     awaken_time::mono::now() + lifecycle::WORKER_REVOCATION_BUDGET;
@@ -2123,9 +2167,13 @@ mod exhaustive {
 
     #[test]
     fn prompt_shutdown_revokes_whenever_runs_in_flight_or_prep_active() {
-        assert!(!prompt_shutdown_requires_revocation(true, 0));
-        assert!(prompt_shutdown_requires_revocation(true, 1));
-        assert!(prompt_shutdown_requires_revocation(false, 0));
-        assert!(prompt_shutdown_requires_revocation(false, 2));
+        assert!(!prompt_shutdown_requires_revocation(true, true, 0));
+        assert!(prompt_shutdown_requires_revocation(true, true, 1));
+        assert!(prompt_shutdown_requires_revocation(true, false, 0));
+        assert!(prompt_shutdown_requires_revocation(true, false, 1));
+        assert!(prompt_shutdown_requires_revocation(false, true, 0));
+        assert!(prompt_shutdown_requires_revocation(false, true, 2));
+        assert!(prompt_shutdown_requires_revocation(false, false, 0));
+        assert!(prompt_shutdown_requires_revocation(false, false, 2));
     }
 }

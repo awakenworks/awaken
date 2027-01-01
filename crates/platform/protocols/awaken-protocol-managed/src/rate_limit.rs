@@ -168,6 +168,7 @@ fn is_create_endpoint(segments: &[&str]) -> bool {
             | ["v1", "organizations", "tunnels"]
             | ["v1", "organizations", "tunnels", _, "certificates"]
             | ["v1", "awaken", "sessions"]
+            | ["v1", "awaken", "sessions", _, "tokens"]
             | ["v1", "awaken", "repositories"]
             | ["v1", "awaken", "environments"]
             | ["v1", "awaken", "client-tokens"]
@@ -293,6 +294,7 @@ mod tests {
         }
         for (path, family) in [
             ("/v1/awaken/sessions", "awaken_sessions"),
+            ("/v1/awaken/sessions/ses_1/tokens", "awaken_sessions"),
             ("/v1/awaken/client-tokens", "awaken_client_tokens"),
             ("/v1/awaken/repositories", "awaken_repositories"),
             ("/v1/awaken/environments", "awaken_environments"),
@@ -308,6 +310,7 @@ mod tests {
             "/v1/awaken/sessions/ses_1/runs/run_1/resume",
             "/v1/awaken/sessions/ses_1/runs/run_1/cancel",
             "/v1/awaken/sessions/ses_1/release",
+            "/v1/awaken/sessions/ses_1/suspend",
             "/v1/awaken/sessions/ses_1/sandbox/suspend",
             "/v1/awaken/client-tokens/aat_1",
         ] {

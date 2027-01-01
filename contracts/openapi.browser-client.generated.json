@@ -1,0 +1,688 @@
+{
+  "components": {
+    "schemas": {
+      "AgUiRunRequest": {
+        "properties": {
+          "messages": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "runId": {
+            "type": "string"
+          },
+          "threadId": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "AiSdkRunRequest": {
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "messages": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "type": "object"
+      },
+      "AttachmentUploadRequest": {
+        "properties": {
+          "file": {
+            "format": "binary",
+            "type": "string"
+          }
+        },
+        "required": [
+          "file"
+        ],
+        "type": "object"
+      },
+      "ProblemDetails": {
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "current_metadata": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "current_updated_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "current_version": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "detail": {
+            "type": "string"
+          },
+          "status": {
+            "type": "integer"
+          },
+          "title": {
+            "type": "string"
+          },
+          "type": {
+            "format": "uri",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "title"
+        ],
+        "type": "object"
+      },
+      "SseStreamBody": {
+        "description": "text/event-stream SSE event stream",
+        "type": "string"
+      },
+      "ThreadMessagesView": {
+        "properties": {
+          "messages": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "type": "object"
+      },
+      "UploadedAttachmentView": {
+        "properties": {
+          "file_id": {
+            "type": "string"
+          },
+          "filename": {
+            "type": "string"
+          },
+          "mount_path": {
+            "type": "string"
+          },
+          "resource_id": {
+            "type": "string"
+          },
+          "size_bytes": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "resource_id",
+          "file_id",
+          "filename"
+        ],
+        "type": "object"
+      }
+    },
+    "securitySchemes": {
+      "BrowserCapabilityToken": {
+        "description": "Short-lived (<= 900s) single-Session browser capability token (aat_*) minted by your BFF via POST /v1/awaken/sessions/{id}/tokens. Keep strictly in JS memory.",
+        "scheme": "bearer",
+        "type": "http"
+      }
+    }
+  },
+  "info": {
+    "summary": "Browser-callable data-plane routes authenticated exclusively with short-lived single-Session capability tokens (Bearer aat_*). Never ship AWAKEN_API_KEY to browser code.",
+    "title": "Awaken Browser Data-Plane API",
+    "version": "0",
+    "x-awaken-audience": "browser-aat",
+    "x-awaken-surface": "browser-client"
+  },
+  "openapi": "3.1.0",
+  "paths": {
+    "/v1/ag-ui": {
+      "post": {
+        "operationId": "ag_ui_run",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AgUiRunRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SseStreamBody"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Error (RFC 9457 Problem Details)"
+          }
+        },
+        "summary": "Execute an AG-UI run over SSE for the token-bound Session",
+        "tags": [
+          "ag-ui"
+        ],
+        "x-awaken-audience": "browser-aat",
+        "x-awaken-surface": "browser-client"
+      }
+    },
+    "/v1/ag-ui/agents/{agent_id}": {
+      "post": {
+        "operationId": "ag_ui_agent_run",
+        "parameters": [
+          {
+            "description": "Published Agent identifier",
+            "in": "path",
+            "name": "agent_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AgUiRunRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SseStreamBody"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Error (RFC 9457 Problem Details)"
+          }
+        },
+        "summary": "Execute an AG-UI run addressed by agent_id over SSE",
+        "tags": [
+          "ag-ui"
+        ],
+        "x-awaken-audience": "browser-aat",
+        "x-awaken-surface": "browser-client"
+      }
+    },
+    "/v1/ag-ui/threads/{thread_id}/messages": {
+      "get": {
+        "operationId": "ag_ui_list_thread_messages",
+        "parameters": [
+          {
+            "description": "Application-owned external_thread_id bound in the aat_* grant",
+            "in": "path",
+            "name": "thread_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ThreadMessagesView"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Error (RFC 9457 Problem Details)"
+          }
+        },
+        "summary": "Read durable AG-UI message history for the bound thread",
+        "tags": [
+          "ag-ui"
+        ],
+        "x-awaken-audience": "browser-aat",
+        "x-awaken-surface": "browser-client"
+      }
+    },
+    "/v1/ag-ui/threads/{thread_id}/runs": {
+      "delete": {
+        "operationId": "ag_ui_stop_thread_run",
+        "parameters": [
+          {
+            "description": "Application-owned external_thread_id bound in the aat_* grant",
+            "in": "path",
+            "name": "thread_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Error (RFC 9457 Problem Details)"
+          }
+        },
+        "summary": "Explicitly interrupt the active AG-UI run on this thread",
+        "tags": [
+          "ag-ui"
+        ],
+        "x-awaken-audience": "browser-aat",
+        "x-awaken-surface": "browser-client"
+      }
+    },
+    "/v1/ai-sdk/chat": {
+      "post": {
+        "operationId": "ai_sdk_chat",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AiSdkRunRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SseStreamBody"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Error (RFC 9457 Problem Details)"
+          }
+        },
+        "summary": "Start a streaming AI SDK turn bound to the token's external_thread_id",
+        "tags": [
+          "ai-sdk"
+        ],
+        "x-awaken-audience": "browser-aat",
+        "x-awaken-surface": "browser-client"
+      }
+    },
+    "/v1/ai-sdk/threads/{thread_id}/messages": {
+      "get": {
+        "operationId": "ai_sdk_list_thread_messages",
+        "parameters": [
+          {
+            "description": "Application-owned external_thread_id bound in the aat_* grant",
+            "in": "path",
+            "name": "thread_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ThreadMessagesView"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Error (RFC 9457 Problem Details)"
+          }
+        },
+        "summary": "Hydrate durable UI message history for the bound thread",
+        "tags": [
+          "ai-sdk"
+        ],
+        "x-awaken-audience": "browser-aat",
+        "x-awaken-surface": "browser-client"
+      }
+    },
+    "/v1/ai-sdk/threads/{thread_id}/runs": {
+      "delete": {
+        "operationId": "ai_sdk_stop_thread_run",
+        "parameters": [
+          {
+            "description": "Application-owned external_thread_id bound in the aat_* grant",
+            "in": "path",
+            "name": "thread_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Error (RFC 9457 Problem Details)"
+          }
+        },
+        "summary": "Explicitly interrupt the active run on this thread before aborting the browser stream",
+        "tags": [
+          "ai-sdk"
+        ],
+        "x-awaken-audience": "browser-aat",
+        "x-awaken-surface": "browser-client"
+      },
+      "post": {
+        "operationId": "ai_sdk_start_thread_run",
+        "parameters": [
+          {
+            "description": "Application-owned external_thread_id bound in the aat_* grant",
+            "in": "path",
+            "name": "thread_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AiSdkRunRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SseStreamBody"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Error (RFC 9457 Problem Details)"
+          }
+        },
+        "summary": "Submit user messages or tool approvals and stream UI Message SSE chunks",
+        "tags": [
+          "ai-sdk"
+        ],
+        "x-awaken-audience": "browser-aat",
+        "x-awaken-surface": "browser-client"
+      }
+    },
+    "/v1/ai-sdk/threads/{thread_id}/stream": {
+      "get": {
+        "operationId": "ai_sdk_resume_thread_stream",
+        "parameters": [
+          {
+            "description": "Application-owned external_thread_id bound in the aat_* grant",
+            "in": "path",
+            "name": "thread_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SseStreamBody"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Error (RFC 9457 Problem Details)"
+          }
+        },
+        "summary": "Reconnect to an in-flight UI Message SSE stream for the bound thread",
+        "tags": [
+          "ai-sdk"
+        ],
+        "x-awaken-audience": "browser-aat",
+        "x-awaken-surface": "browser-client"
+      }
+    },
+    "/v1/client/threads/{thread_id}/attachments": {
+      "post": {
+        "operationId": "upload_thread_attachment",
+        "parameters": [
+          {
+            "description": "Application-owned external_thread_id bound in the aat_* grant",
+            "in": "path",
+            "name": "thread_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AttachmentUploadRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UploadedAttachmentView"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Error (RFC 9457 Problem Details)"
+          }
+        },
+        "summary": "Upload a browser file attachment (multipart/form-data) and mount it onto the bound Session (requires thread.attachments.upload)",
+        "tags": [
+          "client-attachments"
+        ],
+        "x-awaken-audience": "browser-aat",
+        "x-awaken-surface": "browser-client"
+      }
+    },
+    "/v1/client/threads/{thread_id}/attachments/{resource_id}": {
+      "delete": {
+        "operationId": "delete_thread_attachment",
+        "parameters": [
+          {
+            "description": "Application-owned external_thread_id bound in the aat_* grant",
+            "in": "path",
+            "name": "thread_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Session resource identifier",
+            "in": "path",
+            "name": "resource_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Success"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Error (RFC 9457 Problem Details)"
+          }
+        },
+        "summary": "Detach an uploaded file attachment from the bound Session (requires thread.attachments.upload)",
+        "tags": [
+          "client-attachments"
+        ],
+        "x-awaken-audience": "browser-aat",
+        "x-awaken-surface": "browser-client"
+      }
+    }
+  },
+  "security": [
+    {
+      "BrowserCapabilityToken": []
+    }
+  ],
+  "tags": [
+    {
+      "description": "Vercel AI SDK UI Message Stream endpoints",
+      "name": "ai-sdk"
+    },
+    {
+      "description": "AG-UI streaming agent protocol endpoints",
+      "name": "ag-ui"
+    },
+    {
+      "description": "Protocol-neutral browser file attachment upload and rollback",
+      "name": "client-attachments"
+    }
+  ]
+}

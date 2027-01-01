@@ -214,6 +214,60 @@ pub(super) struct ObservedModelRequest {
     pub(super) observation: awaken_agent_contract::audit::model_request::ModelRequestObservation,
 }
 
+/// Map Awaken's provider-neutral stop reason to the OTel GenAI semantic
+/// convention canonical finish-reason string.
+const fn otel_finish_reason(reason: StopReason) -> &'static str {
+    match reason {
+        StopReason::NaturalEnd => "stop",
+        StopReason::MaxTokens => "length",
+        StopReason::ToolUse => "tool_calls",
+        StopReason::StopSequence => "stop_sequence",
+        StopReason::ContentFilter => "content_filter",
+    }
+}
+
+fn record_chat_request_attrs(span: &tracing::Span, request: &ChatRequest, resumed: bool) {
+    let (provider, model, backend) = request.model_binding.identity();
+    span.record("otel.name", format!("chat {model}").as_str());
+    span.record("awaken.model.provider", provider);
+    span.record("awaken.model.backend", backend);
+    span.record("awaken.llm.resumed_from_checkpoint", resumed);
+    if let Some(effort) = request.inference.effort {
+        span.record(
+            "awaken.llm.reasoning_effort",
+            format!("{effort:?}").as_str(),
+        );
+    }
+    if let Some(speed) = request.inference.speed {
+        span.record("awaken.llm.speed", format!("{speed:?}").as_str());
+    }
+    if let Some(geo) = request.inference.inference_geo {
+        span.record("awaken.llm.inference_geo", format!("{geo:?}").as_str());
+    }
+}
+
+fn record_chat_usage_attrs(span: &tracing::Span, response: &ChatResponse) {
+    if let Some(usage) = &response.usage {
+        span.record("gen_ai.usage.input_tokens", usage.prompt_tokens as i64);
+        span.record("gen_ai.usage.output_tokens", usage.completion_tokens as i64);
+        if usage.cache_read_tokens > 0 {
+            span.record(
+                "gen_ai.usage.cache_read.input_tokens",
+                usage.cache_read_tokens as i64,
+            );
+        }
+        if usage.cache_creation_tokens > 0 {
+            span.record(
+                "gen_ai.usage.cache_creation.input_tokens",
+                usage.cache_creation_tokens as i64,
+            );
+        }
+    }
+    if let Some(reason) = response.stop_reason {
+        span.record("gen_ai.response.finish_reasons", otel_finish_reason(reason));
+    }
+}
+
 #[tracing::instrument(
     name = "chat",
     skip_all,
@@ -226,8 +280,19 @@ pub(super) struct ObservedModelRequest {
         gen_ai.response.finish_reasons = tracing::field::Empty,
         gen_ai.usage.input_tokens = tracing::field::Empty,
         gen_ai.usage.output_tokens = tracing::field::Empty,
+        gen_ai.usage.cache_read.input_tokens = tracing::field::Empty,
+        gen_ai.usage.cache_creation.input_tokens = tracing::field::Empty,
         gen_ai.input.messages = tracing::field::Empty,
         gen_ai.output.messages = tracing::field::Empty,
+        awaken.model.provider = tracing::field::Empty,
+        awaken.model.backend = tracing::field::Empty,
+        awaken.llm.retry_count = tracing::field::Empty,
+        awaken.llm.ttft_ms = tracing::field::Empty,
+        awaken.llm.resumed_from_checkpoint = tracing::field::Empty,
+        awaken.llm.reasoning_effort = tracing::field::Empty,
+        awaken.llm.speed = tracing::field::Empty,
+        awaken.llm.inference_geo = tracing::field::Empty,
+        awaken.content.truncated = tracing::field::Empty,
         error.type = tracing::field::Empty,
         otel.status_code = tracing::field::Empty,
     )
@@ -256,13 +321,14 @@ pub(super) async fn infer_with_retry_observed(
     let span = tracing::Span::current();
     // The routing model id, captured before `request` moves into the retry loop —
     // it labels both the span and the metric (structure only, never content).
-    let model_id = request.model_binding.identity().1.to_owned();
+    let (provider_id, model_id, backend_id) = {
+        let (provider, model, backend) = request.model_binding.identity();
+        (provider.to_owned(), model.to_owned(), backend.to_owned())
+    };
     let started = awaken_time::mono::now();
-    // OTel GenAI span name is the templated `{operation} {model}` (SHOULD).
-    span.record(
-        "otel.name",
-        format!("chat {}", request.model_binding.identity().1).as_str(),
-    );
+    // OTel GenAI span name is the templated `{operation} {model}` (SHOULD), plus
+    // structure-only routing/inference metadata.
+    record_chat_request_attrs(&span, &request, resume.is_some());
     // Content telemetry (ADR-0050): gated + scrubbed; before the request moves.
     model_read(
         cancellation.as_ref(),
@@ -276,6 +342,7 @@ pub(super) async fn infer_with_retry_observed(
     )
     .await;
     let mut retry_count = 0;
+    let mut first_token_latency = None;
     let quiescence = journal
         .as_deref()
         .map(|journal| journal.context.physical_quiescence.clone())
@@ -290,12 +357,20 @@ pub(super) async fn infer_with_retry_observed(
         resume,
         metrics,
         &mut retry_count,
+        &mut first_token_latency,
         ownership,
         journal.as_deref_mut(),
         cancellation.as_ref(),
         &quiescence,
     )
     .await;
+    span.record("awaken.llm.retry_count", i64::from(retry_count));
+    if let Some(ttft) = first_token_latency {
+        span.record(
+            "awaken.llm.ttft_ms",
+            i64::try_from(ttft.as_millis()).unwrap_or(i64::MAX),
+        );
+    }
     // A cancelled observation or failed evidence write has not concluded
     // recovery. Preserve its prior checkpoint instead of deleting the only
     // retained partial merely because the enclosing Rust future returned.
@@ -315,16 +390,7 @@ pub(super) async fn infer_with_retry_observed(
     }
     match &result {
         Ok(response) => {
-            if let Some(usage) = &response.usage {
-                span.record("gen_ai.usage.input_tokens", usage.prompt_tokens as i64);
-                span.record("gen_ai.usage.output_tokens", usage.completion_tokens as i64);
-            }
-            if let Some(reason) = &response.stop_reason {
-                span.record(
-                    "gen_ai.response.finish_reasons",
-                    format!("{reason:?}").as_str(),
-                );
-            }
+            record_chat_usage_attrs(&span, response);
             // Content telemetry (ADR-0050): completion, gated + redactor-scrubbed.
             model_read(
                 cancellation.as_ref(),
@@ -347,8 +413,14 @@ pub(super) async fn infer_with_retry_observed(
             // deadline from an authority loss without logging provider bodies,
             // prompts, credentials, URLs, or arbitrary error text.
             tracing::warn!(
+                model = %model_id,
+                provider = %provider_id,
+                backend = %backend_id,
                 error_code = err.code(),
                 retryable = err.is_retryable(),
+                retry_count,
+                ttft_ms = first_token_latency
+                    .map(|ttft| u64::try_from(ttft.as_millis()).unwrap_or(u64::MAX)),
                 execution_evidence = ?err.execution_evidence(),
                 elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
                 "model inference returned an error"
@@ -398,6 +470,7 @@ async fn infer_with_retry_inner(
     resume: Option<StreamCheckpoint>,
     metrics: &dyn awaken_runtime_contract::metrics::MetricsRecorder,
     retry_count: &mut u32,
+    first_token_latency: &mut Option<std::time::Duration>,
     ownership: Option<&dyn awaken_runtime_contract::AttemptOwnershipVerifier>,
     mut journal: Option<&mut super::model_operation::ModelOperationJournal<'_>>,
     cancellation: Option<&tokio_util::sync::CancellationToken>,
@@ -549,10 +622,8 @@ async fn infer_with_retry_inner(
         // absolute provider deadline; neither invents a terminal result.
         let consumer_closed = tokio_util::sync::CancellationToken::new();
         let consumer_guard = consumer_closed.clone().drop_guard();
-        let response_sink = ResponseConsumerSink {
-            inner: &sink,
-            closed: &consumer_closed,
-        };
+        let response_sink = ResponseConsumerSink::new(&sink, &consumer_closed);
+        let attempt_started = awaken_time::mono::now();
         let read = tokio::time::timeout_at(
             timing.watchdog_deadline().instant(),
             awaken_runtime_contract::model_operation::with_model_invocation_context(
@@ -575,6 +646,10 @@ async fn infer_with_retry_inner(
         };
         // Close the same borrowed output consumer before any result handling,
         // commit or physical ACK. Dropping this scope also closes it on unwind.
+        let attempt_ttft = response_sink.ttft_since(attempt_started);
+        if first_token_latency.is_none() {
+            *first_token_latency = attempt_ttft;
+        }
         drop(consumer_guard);
         let Some(outcome) = outcome else {
             return Err(awaken_runtime_contract::llm::Error::Cancelled(
@@ -694,6 +769,20 @@ async fn infer_with_retry_inner(
 
                 match verdict {
                     RetryVerdict::Retry { after } => {
+                        // Record a single structured retry event (visible on the
+                        // `chat` span timeline and in logs) instead of emitting a
+                        // noisy child span on every healthy attempt.
+                        tracing::warn!(
+                            model = %model,
+                            attempt,
+                            error_code = err.code(),
+                            backoff_ms = u64::try_from(after.as_millis()).unwrap_or(u64::MAX),
+                            attempt_elapsed_ms = u64::try_from(attempt_started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                            ttft_ms = attempt_ttft
+                                .map(|ttft| u64::try_from(ttft.as_millis()).unwrap_or(u64::MAX)),
+                            retained_partial = !combined_text.is_empty(),
+                            "model inference attempt failed; scheduling retry"
+                        );
                         // R1/R3/R4 collapse: continue from the combined text (empty ⇒
                         // clean restart); any still-open tool call is dropped.
                         prefix = combined_text;
@@ -776,8 +865,9 @@ impl DeltaSink for StreamDeltaSink<'_> {
 /// interrupted stream, so the model resumes instead of regenerating. Same intent
 /// as the in-place `MaxTokens` continuation, but for a transient mid-stream drop.
 const STREAM_CONTINUATION_PROMPT: &str = "Your previous response was interrupted \
-    mid-stream. Continue from the exact character where you left off (completing any \
-    unfinished value) without repeating any text you already wrote.";
+    mid-stream. Output ONLY the remaining text starting from the exact character where you left \
+    off (completing any unfinished value). Do NOT repeat, quote, or mention earlier text, and do \
+    NOT add preamble or commentary.";
 
 /// The current attempt's captured partial: streamed text plus any tool calls
 /// seen (each with its accumulated-so-far raw argument text, last-wins by id).
@@ -808,22 +898,50 @@ impl Snapshot {
 struct ResponseConsumerSink<'a> {
     inner: &'a dyn DeltaSink,
     closed: &'a tokio_util::sync::CancellationToken,
+    first_token_at: std::sync::OnceLock<awaken_time::mono::Instant>,
+}
+
+impl<'a> ResponseConsumerSink<'a> {
+    fn new(inner: &'a dyn DeltaSink, closed: &'a tokio_util::sync::CancellationToken) -> Self {
+        Self {
+            inner,
+            closed,
+            first_token_at: std::sync::OnceLock::new(),
+        }
+    }
+
+    fn mark_first_token(&self) {
+        let _ = self.first_token_at.set(awaken_time::mono::now());
+    }
+
+    fn ttft_since(&self, started: awaken_time::mono::Instant) -> Option<std::time::Duration> {
+        self.first_token_at
+            .get()
+            .map(|first| first.saturating_duration_since(started))
+    }
 }
 
 #[async_trait]
 impl DeltaSink for ResponseConsumerSink<'_> {
     async fn on_text(&self, chunk: &str) {
         if !self.closed.is_cancelled() {
+            if !chunk.is_empty() {
+                self.mark_first_token();
+            }
             self.inner.on_text(chunk).await;
         }
     }
     async fn on_reasoning(&self, chunk: &str) {
         if !self.closed.is_cancelled() {
+            if !chunk.is_empty() {
+                self.mark_first_token();
+            }
             self.inner.on_reasoning(chunk).await;
         }
     }
     async fn on_tool_call_delta(&self, call_id: &str, tool_id: &str, args_delta: &str) {
         if !self.closed.is_cancelled() {
+            self.mark_first_token();
             self.inner
                 .on_tool_call_delta(call_id, tool_id, args_delta)
                 .await;

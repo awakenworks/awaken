@@ -253,6 +253,52 @@ pub struct DeploymentRecord {
     pub next_fire_ms: Option<u64>,
 }
 
+/// Ownership-fence scope for exclusive pending DeploymentRun launch leases.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeploymentRunScope;
+
+impl awaken_lease_contract::fence::TenureScope for DeploymentRunScope {
+    type Subject = String;
+    type Holder = String;
+}
+
+/// Exclusive launch lease held by the replica currently driving a pending
+/// DeploymentRun, composed over the workspace ownership-fence kernel.
+/// Absent for terminal runs, explicitly released retries, and legacy pending
+/// rows created prior to launch-lease fencing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeploymentRunLease {
+    pub owner: String,
+    pub expires_at_ms: u64,
+    pub fencing_token: awaken_lease_contract::fence::Epoch,
+}
+
+impl DeploymentRunLease {
+    /// Whether this lease is still live at `now_ms` under the shared `Expiry` law.
+    #[must_use]
+    pub fn is_live_at(&self, now_ms: u64) -> bool {
+        awaken_time::Expiry::from_epoch_ms(self.expires_at_ms)
+            .is_live_at(awaken_time::UtcTime::from_epoch_ms(now_ms))
+    }
+
+    /// Project this persisted record onto the canonical ownership-fence kernel lease.
+    #[must_use]
+    pub fn to_kernel_lease(
+        &self,
+        run_id: &str,
+    ) -> awaken_lease_contract::fence::Lease<DeploymentRunScope> {
+        let tenure = awaken_lease_contract::fence::Tenure::granted(
+            run_id.to_owned(),
+            self.owner.clone(),
+            self.fencing_token,
+        );
+        awaken_lease_contract::fence::Lease::new(
+            tenure,
+            awaken_time::Expiry::from_epoch_ms(self.expires_at_ms),
+        )
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DeploymentRunRecord {
     pub created_at: String,
@@ -262,6 +308,8 @@ pub struct DeploymentRunRecord {
     pub trigger: DeploymentTrigger,
     pub session_id: Option<String>,
     pub error: Option<DeploymentRunFailure>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_lease: Option<DeploymentRunLease>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

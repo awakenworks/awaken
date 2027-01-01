@@ -14,6 +14,7 @@ pub enum SessionExecutionRecoveryGap {
     HistoryMissing,
     InventoryIncomplete,
     AttemptStillOpen,
+    UnprovableOccupiedAttempt,
     OrdinaryReturnOnly,
     IdentityMismatch,
     ReadBudgetExceeded,
@@ -270,6 +271,7 @@ mod recovery_observation_tests {
             Gap::HistoryMissing,
             Gap::InventoryIncomplete,
             Gap::AttemptStillOpen,
+            Gap::UnprovableOccupiedAttempt,
             Gap::OrdinaryReturnOnly,
             Gap::ReadBudgetExceeded,
         ] {
@@ -281,6 +283,11 @@ mod recovery_observation_tests {
                 "S3"
             );
         }
+        assert_eq!(
+            serde_json::to_value(Gap::UnprovableOccupiedAttempt).unwrap(),
+            serde_json::json!("unprovable_occupied_attempt"),
+            "UnprovableOccupiedAttempt wire shape"
+        );
         for reason in [
             Gap::NotTerminal,
             Gap::AdmissionFenceMissing,

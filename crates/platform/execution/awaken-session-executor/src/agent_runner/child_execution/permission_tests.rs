@@ -275,7 +275,7 @@ async fn durable_child_permission_recovers_and_duplicate_resume_is_idempotent() 
         let local = local.clone();
         async move {
             let dispatch = Arc::new(
-                awaken_dispatch::open_sqlite_dispatch_store(&path, clock.clone())
+                awaken_dispatch_store::open_sqlite_dispatch_store(&path, clock.clone())
                     .await
                     .expect("reopen original child dispatch"),
             );
@@ -449,12 +449,23 @@ fn child_resume_keeps_the_answered_ticket_when_a_later_wait_is_observed() {
     assert_eq!(input.run_id, run);
     assert_eq!(input.thread_id, thread);
     assert_eq!(
-        input.delivery().unwrap().context_messages, context,
+        input.delivery().unwrap().context_messages,
+        context,
         "accepted context is not discarded"
     );
-    assert_eq!(input.delivery().unwrap().result, result, "answer A is not rebuilt from wait B");
-    assert_eq!(input.delivery().unwrap().correlation_id, ticket.correlation_id);
-    assert_ne!(input.delivery().unwrap().correlation_id, latest.correlation_id);
+    assert_eq!(
+        input.delivery().unwrap().result,
+        result,
+        "answer A is not rebuilt from wait B"
+    );
+    assert_eq!(
+        input.delivery().unwrap().correlation_id,
+        ticket.correlation_id
+    );
+    assert_ne!(
+        input.delivery().unwrap().correlation_id,
+        latest.correlation_id
+    );
     assert_eq!(
         input.message_id,
         "child-resume:child-frozen-ticket:answered-wait"
@@ -509,10 +520,10 @@ async fn child_async_read_cancellation_preserves_ready_truth_and_original_deadli
         "R3 original typed failure: {error}"
     );
     let began = tokio::time::Instant::now();
-    // Tokio's timer wheel quantizes both 60s deadlines to the same tick. Use
+    // Tokio's timer wheel quantizes both 300s deadlines to the same tick. Use
     // an independent literal contract deadline on this SAME paused clock;
-    // exact elapsed==60s would reject that legal quantization. No slack is
-    // added: changing the helper to 59s or 61s yields distinct finish instants.
+    // exact elapsed==300s would reject that legal quantization. No slack is
+    // added: changing the helper to 299s or 301s yields distinct finish instants.
     let ((error, helper_finished), reference_finished) = tokio::join!(
         async {
             let error =
@@ -526,7 +537,7 @@ async fn child_async_read_cancellation_preserves_ready_truth_and_original_deadli
             (error, tokio::time::Instant::now())
         },
         async {
-            tokio::time::sleep_until(began + std::time::Duration::from_secs(60)).await;
+            tokio::time::sleep_until(began + std::time::Duration::from_secs(300)).await;
             tokio::time::Instant::now()
         },
     );
@@ -538,6 +549,6 @@ async fn child_async_read_cancellation_preserves_ready_truth_and_original_deadli
     );
     assert_eq!(
         helper_finished, reference_finished,
-        "R4 unchanged exact 60s contract"
+        "R4 unchanged exact 300s contract"
     );
 }

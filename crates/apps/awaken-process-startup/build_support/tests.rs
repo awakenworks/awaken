@@ -247,5 +247,23 @@ fn cached_asset_table_survives_an_independent_frontend_build() {
     );
 }
 
+#[test]
+fn console_command_replaces_ambient_node_options_with_safe_network_flags() {
+    let spec = ConsoleCommand {
+        program: "pnpm",
+        current_dir: PathBuf::from("."),
+        args: vec![OsString::from("--version")],
+    };
+    let command = spec.command();
+    let envs: Vec<_> = command.get_envs().collect();
+    assert_eq!(
+        envs,
+        vec![(
+            std::ffi::OsStr::new("NODE_OPTIONS"),
+            Some(std::ffi::OsStr::new(CONSOLE_NODE_OPTIONS))
+        )]
+    );
+}
+
 #[path = "staging_tests.rs"]
 mod staging_tests;

@@ -3,11 +3,12 @@
 // @formal reason: adapter.
 import { text as uiText, useTranslationUpdates } from "../../i18n";
 import { ArrowLeft, Check, Play, Sparkles } from "@awaken/ui/icons";
-import { Button } from "@awaken/ui";
+import { Button } from "@awaken/ui/core";
 import AgentIntegrationLink from "./AgentIntegrationLink";
 import { ASSISTANT_REQUEST_EVENT } from "../../lib/assistant-events";
 import { Pill, TechnicalId } from "../ui";
 import { entityDisplayName, identifierLabel } from "../../lib/presentation";
+import type { AgentConfig, InputBinding } from "../../lib/api/types";
 import type { ReviewStatus } from "./useAgentDraftReview";
 import { AgentCreatedSessionNotice } from "./AgentEditorChrome";
 
@@ -31,6 +32,7 @@ export default function AgentEditorHeader({
   assistantAvailable = false,
   blockers = [],
   integration,
+  publishedVersion,
 }: {
   id: string;
   name?: string | null;
@@ -51,7 +53,13 @@ export default function AgentEditorHeader({
   assistantAvailable?: boolean;
   /** Context-panel rows that need attention, named in the subtitle. */
   blockers?: readonly string[];
-  integration?: {environmentId?:string};
+  integration?: {
+    environmentId?: string;
+    config?: Partial<AgentConfig>;
+    resources?: readonly InputBinding[];
+    samplePrompt?: string;
+  };
+  publishedVersion?: number;
 }) {
   useTranslationUpdates();
   const busy = savePending || validatePending || publishPending || ["saving", "validating", "fixing"].includes(status);
@@ -64,6 +72,21 @@ export default function AgentEditorHeader({
             {(isNew ? uiText("Create Agent") : entityDisplayName(name, identifierLabel(id)))}
           </h1>
           {!isNew && <TechnicalId value={id} />}
+          {publishedVersion != null && (
+            <Pill tone="ok" title={uiText("Published version")}>
+              <Check /> {uiText("Published v{value0}", { values: { value0: publishedVersion } })}
+            </Pill>
+          )}
+          {(integration?.config?.metadata?.["git.commit"] || integration?.config?.metadata?.managed_by) && (
+            <Pill
+              tone="info"
+              title={uiText("Tagged via metadata from an external push. Online edits remain allowed and increment the version.")}
+            >
+              {integration.config.metadata["git.commit"]
+                ? `Commit · ${integration.config.metadata["git.commit"].slice(0, 7)}`
+                : integration.config.metadata.managed_by}
+            </Pill>
+          )}
         </span>
         <span className="row agent-editor-header__status">
           {blockers.length > 0
@@ -79,7 +102,19 @@ export default function AgentEditorHeader({
         </span>
       </span>
       <span className="row agent-editor-header__actions">
-        {integration ? <AgentIntegrationLink id={id} isNew={isNew} environmentId={integration.environmentId} /> : null}
+        {integration ? (
+          <AgentIntegrationLink
+            id={id}
+            name={name}
+            isNew={isNew}
+            dirty={dirty}
+            environmentId={integration.environmentId}
+            config={integration.config}
+            resources={integration.resources}
+            samplePrompt={integration.samplePrompt}
+            onPublish={canPublish ? onPublish : undefined}
+          />
+        ) : null}
         {assistantAvailable ? <Button variant={isNew && !dirty ? "primary" : "secondary"} disabled={busy} onClick={() => window.dispatchEvent(new CustomEvent(ASSISTANT_REQUEST_EVENT, { detail: { requestId: crypto.randomUUID() } }))}><Sparkles /> {uiText(isNew ? "Create with Assistant" : "Ask Console Assistant")}</Button> : null}
         {onTest ? <Button variant="secondary" onClick={onTest}><Play /> {uiText("Try run")}</Button> : null}
         <Button

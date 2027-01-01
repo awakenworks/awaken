@@ -286,6 +286,10 @@ fn clear_projection(host_path: &Path) -> Result<(), SandboxError> {
             Ok(()) => {}
             Err(error) => last_error = Some(error),
         }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "bounded 25ms retry waiting for kernel lazy FUSE detach before directory removal"
+        )]
         std::thread::sleep(std::time::Duration::from_millis(25));
     }
     Err(SandboxError::backend(

@@ -16,11 +16,12 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import tomllib
 import unittest
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping, Sequence
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_MANIFEST = SCRIPT_DIR / "manifest.toml"
@@ -28,13 +29,53 @@ DEFAULT_MANIFEST = SCRIPT_DIR / "manifest.toml"
 PROFILE_ALIASES = {
     "native-heavy": "linux-native-heavy",
     "wsl2": "linux-wsl2",
+    "base": "linux-base",
 }
 
+CANONICAL_CAPABILITIES = (
+    "cap-base",
+    "cap-podman",
+    "cap-cluster",
+    "cap-formal",
+    "cap-mac",
+    "cap-win",
+)
+
+LINUX_BASE_FORBIDDEN_REQUIRED_TOOLS = frozenset(
+    {"podman", "docker", "docker-buildx", "kani", "tla2tools", "tlapm", "k3d"}
+)
+
 CANONICAL_LABELS: dict[str, list[str]] = {
-    "linux-native-heavy": ["self-hosted", "linux", "x64", "awaken-full-gate", "awaken-heavy"],
-    "linux-wsl2": ["self-hosted", "linux", "x64", "awaken-full-gate", "awaken-wsl2"],
-    "macos-arm64": ["self-hosted", "macos", "arm64", "awaken-mac"],
-    "windows-x64": ["self-hosted", "windows", "x64", "awaken-win"],
+    "linux-native-heavy": [
+        "self-hosted",
+        "linux",
+        "x64",
+        "awaken-full-gate",
+        "awaken-heavy",
+        "cap-base",
+        "cap-podman",
+        "cap-cluster",
+        "cap-formal",
+    ],
+    "linux-wsl2": [
+        "self-hosted",
+        "linux",
+        "x64",
+        "awaken-full-gate",
+        "awaken-wsl2",
+        "cap-base",
+        "cap-podman",
+        "cap-formal",
+    ],
+    "linux-base": [
+        "self-hosted",
+        "linux",
+        "x64",
+        "awaken-full-gate",
+        "cap-base",
+    ],
+    "macos-arm64": ["self-hosted", "macos", "arm64", "awaken-mac", "cap-mac"],
+    "windows-x64": ["self-hosted", "windows", "x64", "awaken-win", "cap-win"],
 }
 
 
@@ -96,6 +137,14 @@ def validate_manifest(manifest: dict[str, Any], base_dir: Path = SCRIPT_DIR) -> 
             if not full_path.is_file():
                 errors.append(f"[templates].{key} points to missing file: {rel_path}")
 
+    capabilities = manifest.get("capabilities")
+    if not isinstance(capabilities, dict):
+        errors.append("missing [capabilities] table")
+    else:
+        for cap in CANONICAL_CAPABILITIES:
+            if not isinstance(capabilities.get(cap), str) or not capabilities[cap].strip():
+                errors.append(f"[capabilities] missing description for '{cap}'")
+
     profiles = manifest.get("profiles")
     if not isinstance(profiles, dict):
         errors.append("missing [profiles] table")
@@ -145,6 +194,13 @@ def validate_manifest(manifest: dict[str, Any], base_dir: Path = SCRIPT_DIR) -> 
             wfp = prof.get("work_folder_policy", {})
             if not wfp.get("must_be_outside_home"):
                 errors.append("profile 'linux-wsl2'.work_folder_policy.must_be_outside_home must be true")
+        if expected_name == "linux-base":
+            req_tools = set(prof.get("required_tools", []))
+            forbidden = sorted(req_tools & LINUX_BASE_FORBIDDEN_REQUIRED_TOOLS)
+            if forbidden:
+                errors.append(
+                    f"profile 'linux-base' must not require heavy/container tools: {', '.join(forbidden)}"
+                )
     return errors
 
 
@@ -965,7 +1021,7 @@ def run_audit(
     if canonical == "linux-wsl2":
         results.append(check_wsl2_python_toolcache(resolved_work_folder, prof["wsl2_specific"]))
         results.append(check_wsl2_root_mount_shared())
-    if prof["os"] == "linux":
+    if prof["os"] == "linux" and "cap-podman" in prof.get("labels", []):
         results.append(check_linux_user_linger())
     if prof["os"] == "macos":
         results.append(check_macos_sleep_prevention())
@@ -991,6 +1047,484 @@ def run_audit(
     }
 
 
+_GITHUB_PROXY_HINTS = (
+    "connection reset",
+    "recv failure",
+    "failed to connect",
+    "could not resolve",
+    "timed out",
+    "timeout",
+    "ssl",
+    "tls",
+    "gnutls",
+    "openssl",
+    "http/2",
+    "proxy",
+    "unable to access",
+)
+
+
+def check_github_reachability(
+    repo_url: str,
+    *,
+    timeout_seconds: float = 15.0,
+    env: Mapping[str, str] | None = None,
+    which_fn: Callable[[str], str | None] = shutil.which,
+    run_fn: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> CheckResult:
+    """Probe GitHub HTTPS reachability via a bounded `git ls-remote`."""
+    if which_fn("git") is None:
+        return CheckResult(
+            name="github_https_reachability",
+            status="FAIL",
+            detail="git executable not found on PATH",
+            remediation="Install git and ensure it is available on PATH before running CI jobs.",
+        )
+
+    probe_env = dict(os.environ if env is None else env)
+    probe_env["GIT_TERMINAL_PROMPT"] = "0"
+    started = time.monotonic()
+    try:
+        proc = run_fn(
+            ["git", "ls-remote", "--exit-code", repo_url, "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=timeout_seconds,
+            check=False,
+            env=probe_env,
+        )
+    except subprocess.TimeoutExpired:
+        elapsed = time.monotonic() - started
+        return CheckResult(
+            name="github_https_reachability",
+            status="FAIL",
+            detail=f"git ls-remote timed out after {elapsed:.1f}s for {repo_url}",
+            remediation=(
+                "Check HTTPS proxy/network connectivity to GitHub: verify HTTPS_PROXY/HTTP_PROXY "
+                "or your local proxy service is running, enforce HTTP/1.1 with "
+                "`git config --global http.version HTTP/1.1`, or configure "
+                "`git config --global http.https://github.com/.proxy <proxy_url>`."
+            ),
+        )
+    except OSError as exc:
+        return CheckResult(
+            name="github_https_reachability",
+            status="FAIL",
+            detail=f"failed to execute git ls-remote: {exc}",
+            remediation="Verify git installation and runner environment.",
+        )
+
+    elapsed = time.monotonic() - started
+    if proc.returncode == 0:
+        first_line = (proc.stdout or "").strip().splitlines()[0] if (proc.stdout or "").strip() else ""
+        head_sha = first_line.split()[0][:12] if first_line.split() else "unknown"
+        return CheckResult(
+            name="github_https_reachability",
+            status="PASS",
+            detail=f"HEAD reachable at {repo_url} ({head_sha}) in {elapsed:.2f}s",
+        )
+
+    err_text = (proc.stderr or proc.stdout or "").strip()
+    low = err_text.lower()
+    if any(token in low for token in _GITHUB_PROXY_HINTS):
+        remediation = (
+            "GitHub HTTPS connection failed (connection reset/TLS/timeout). Check HTTPS_PROXY/HTTP_PROXY "
+            "or local proxy daemon health, enforce HTTP/1.1 via "
+            "`git config --global http.version HTTP/1.1`, or set "
+            "`git config --global http.https://github.com/.proxy <proxy_url>`."
+        )
+    else:
+        remediation = (
+            f"Verify repository URL '{repo_url}' and git network/auth settings with "
+            f"`git ls-remote --exit-code {repo_url} HEAD`."
+        )
+    return CheckResult(
+        name="github_https_reachability",
+        status="FAIL",
+        detail=f"git ls-remote failed (exit {proc.returncode}) for {repo_url}: {err_text or 'no output'}",
+        remediation=remediation,
+    )
+
+
+def check_preflight_disk_headroom(
+    workspace_dir: Path,
+    temp_dir: Path,
+    min_free_gib: float,
+    *,
+    disk_usage_fn: Callable[[Path], Any] = shutil.disk_usage,
+) -> CheckResult:
+    """Verify both workspace and temp directories have >= min_free_gib free."""
+    targets = (("workspace", _nearest_existing_dir(workspace_dir)), ("temp", _nearest_existing_dir(temp_dir)))
+    failures: list[str] = []
+    summaries: list[str] = []
+    for label, probe_path in targets:
+        usage = disk_usage_fn(probe_path)
+        free_gib = usage.free / (1024**3)
+        summaries.append(f"{label}({probe_path})={free_gib:.1f} GiB")
+        if free_gib < min_free_gib:
+            failures.append(f"{label} '{probe_path}' has {free_gib:.1f} GiB free (< {min_free_gib:.1f} GiB minimum)")
+
+    if failures:
+        return CheckResult(
+            name="disk_headroom",
+            status="FAIL",
+            detail="; ".join(failures),
+            remediation=(
+                "Reclaim space before running CI jobs: run `python3 infra/github-runners/runner_doctor.py "
+                "--profile <profile> --reclaim` or `python3 scripts/ci/reclaim_build_space.py --summary`."
+            ),
+        )
+    return CheckResult(
+        name="disk_headroom",
+        status="PASS",
+        detail=f"{', '.join(summaries)} (min {min_free_gib:.1f} GiB)",
+    )
+
+
+def check_sccache_backend_selection(
+    home_dir: Path,
+    *,
+    env: Mapping[str, str] | None = None,
+    probe: Callable[[str, float], tuple[bool, str]] | None = None,
+) -> CheckResult:
+    """Evaluate 3-tier sccache backend selection via select_sccache_backend.py."""
+    active_env = os.environ if env is None else env
+    try:
+        if str(SCRIPT_DIR) not in sys.path:
+            sys.path.insert(0, str(SCRIPT_DIR))
+        import select_sccache_backend as ssb  # noqa: PLC0415
+
+        is_gh_hosted = active_env.get("RUNNER_ENVIRONMENT") == "github-hosted"
+        kwargs: dict[str, Any] = {"github_hosted": is_gh_hosted}
+        if probe is not None:
+            kwargs["probe"] = probe
+        selection = ssb.select_backend(active_env, **kwargs)
+    except Exception as exc:  # noqa: BLE001
+        return CheckResult(
+            name="sccache_backend",
+            status="FAIL",
+            detail=f"sccache backend selection failed: {exc}",
+            remediation="Run `python3 infra/github-runners/select_sccache_backend.py --dry-run` to diagnose.",
+        )
+
+    has_bin, bin_detail = locate_tool("sccache", home_dir, env=active_env)
+    if not has_bin:
+        return CheckResult(
+            name="sccache_backend",
+            status="WARN",
+            detail=f"selected tier={selection.tier} ({selection.reason}); sccache binary not found ({bin_detail})",
+            remediation="Install sccache on PATH to accelerate Rust builds.",
+        )
+    return CheckResult(
+        name="sccache_backend",
+        status="PASS",
+        detail=f"selected tier={selection.tier} ({selection.reason}); binary={bin_detail}",
+    )
+
+
+def check_container_engine(
+    *,
+    required: bool,
+    timeout_seconds: float = 10.0,
+    which_fn: Callable[[str], str | None] = shutil.which,
+    run_fn: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> CheckResult:
+    """Probe docker/podman daemon responsiveness when container support is required."""
+    if not required:
+        return CheckResult(
+            name="container_engine",
+            status="SKIP",
+            detail="container engine probe not required (pass --require-container to enforce)",
+        )
+
+    errors: list[str] = []
+    for engine in ("docker", "podman"):
+        binary = which_fn(engine)
+        if binary is None:
+            errors.append(f"{engine}: not found")
+            continue
+        try:
+            proc = run_fn(
+                [binary, "info"],
+                capture_output=True,
+                text=True,
+                timeout=timeout_seconds,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            errors.append(f"{engine}: `info` timed out after {timeout_seconds:.0f}s")
+            continue
+        except OSError as exc:
+            errors.append(f"{engine}: {exc}")
+            continue
+        if proc.returncode == 0:
+            return CheckResult(
+                name="container_engine",
+                status="PASS",
+                detail=f"{engine} info succeeded ({binary})",
+            )
+        err_line = (proc.stderr or proc.stdout or "").strip().splitlines()
+        errors.append(f"{engine}: exit {proc.returncode} ({err_line[0] if err_line else 'no output'})")
+
+    return CheckResult(
+        name="container_engine",
+        status="FAIL",
+        detail="no healthy container engine available (" + "; ".join(errors) + ")",
+        remediation=(
+            "Start Docker (`sudo systemctl start docker`) or verify rootless Podman "
+            "(`sudo loginctl enable-linger $USER && podman info`)."
+        ),
+    )
+
+
+def load_required_container_images(repo_root: Path | None = None) -> list[str]:
+    """Load canonical required pinned container images from scripts/ci/gate_tools.json."""
+    root = repo_root or Path(__file__).resolve().parents[2]
+    gate_tools_path = root / "scripts" / "ci" / "gate_tools.json"
+    if not gate_tools_path.is_file():
+        return []
+    data = json.loads(gate_tools_path.read_text(encoding="utf-8"))
+    images: list[str] = []
+    for entry in data.get("tools", []):
+        if (
+            isinstance(entry, dict)
+            and entry.get("locate") == "container-image"
+            and entry.get("requirement") == "required"
+            and isinstance(entry.get("name"), str)
+        ):
+            images.append(entry["name"])
+    return images
+
+
+def check_required_container_images(
+    *,
+    required: bool,
+    repo_root: Path | None = None,
+    timeout_seconds: float = 10.0,
+    which_fn: Callable[[str], str | None] = shutil.which,
+    run_fn: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> CheckResult:
+    """Verify all required pinned sandbox/k3d base images from gate_tools.json are cached locally."""
+    if not required:
+        return CheckResult(
+            name="container_images",
+            status="SKIP",
+            detail="required container image check not enabled (pass --require-container to enforce)",
+        )
+
+    images = load_required_container_images(repo_root)
+    if not images:
+        return CheckResult(
+            name="container_images",
+            status="SKIP",
+            detail="no required container-image entries declared in scripts/ci/gate_tools.json",
+        )
+
+    engine_bin: str | None = None
+    engine_name = "docker"
+    for candidate in ("docker", "podman"):
+        binary = which_fn(candidate)
+        if binary is not None:
+            engine_bin = binary
+            engine_name = candidate
+            break
+    if engine_bin is None:
+        return CheckResult(
+            name="container_images",
+            status="FAIL",
+            detail="cannot verify required container images because neither docker nor podman is on PATH",
+            remediation="Install Docker or Podman, then pull all required images from scripts/ci/gate_tools.json.",
+        )
+
+    missing: list[str] = []
+    for image in images:
+        try:
+            proc = run_fn(
+                [engine_bin, "image", "inspect", image],
+                capture_output=True,
+                text=True,
+                timeout=timeout_seconds,
+                check=False,
+            )
+            if proc.returncode != 0:
+                missing.append(image)
+        except (subprocess.TimeoutExpired, OSError):
+            missing.append(image)
+
+    if not missing:
+        return CheckResult(
+            name="container_images",
+            status="PASS",
+            detail=f"all {len(images)} required pinned container images present in {engine_name}",
+        )
+
+    pull_cmds = " && ".join(f"{engine_name} pull {img}" for img in missing)
+    return CheckResult(
+        name="container_images",
+        status="FAIL",
+        detail=f"{len(missing)}/{len(images)} required pinned container image(s) missing: {', '.join(missing)}",
+        remediation=f"Pre-pull missing sandbox base images before onboarding this runner: `{pull_cmds}`",
+    )
+
+
+def check_k3d_ready(
+    *,
+    required: bool,
+    timeout_seconds: float = 10.0,
+    which_fn: Callable[[str], str | None] = shutil.which,
+    run_fn: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> CheckResult:
+    """Probe `k3d version` when cluster/k3d support is required."""
+    if not required:
+        return CheckResult(
+            name="k3d",
+            status="SKIP",
+            detail="k3d probe not required (pass --require-k3d to enforce)",
+        )
+
+    binary = which_fn("k3d")
+    if binary is None:
+        return CheckResult(
+            name="k3d",
+            status="FAIL",
+            detail="k3d binary not found on PATH",
+            remediation="Install k3d and ensure it is on PATH, then verify with `k3d version`.",
+        )
+
+    try:
+        proc = run_fn(
+            [binary, "version"],
+            capture_output=True,
+            text=True,
+            timeout=timeout_seconds,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return CheckResult(
+            name="k3d",
+            status="FAIL",
+            detail=f"`k3d version` timed out after {timeout_seconds:.0f}s",
+            remediation="Inspect host health and re-run `k3d version`.",
+        )
+    except OSError as exc:
+        return CheckResult(
+            name="k3d",
+            status="FAIL",
+            detail=f"failed to execute k3d: {exc}",
+            remediation="Reinstall k3d and verify with `k3d version`.",
+        )
+
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip()
+        return CheckResult(
+            name="k3d",
+            status="FAIL",
+            detail=f"`k3d version` failed (exit {proc.returncode}): {detail}",
+            remediation="Verify k3d installation and run `k3d version`.",
+        )
+
+    first_line = (proc.stdout or "").strip().splitlines()[0] if (proc.stdout or "").strip() else "ok"
+    return CheckResult(
+        name="k3d",
+        status="PASS",
+        detail=f"{first_line} ({binary})",
+    )
+
+
+def run_preflight_smoke(
+    manifest: dict[str, Any],
+    *,
+    repo_url: str | None = None,
+    min_free_gib: float = 20.0,
+    workspace_dir: Path | None = None,
+    temp_dir: Path | None = None,
+    home_dir: Path | None = None,
+    profile_name: str | None = None,
+    require_container: bool = False,
+    require_k3d: bool = False,
+    git_timeout_seconds: float = 15.0,
+    env: Mapping[str, str] | None = None,
+    which_fn: Callable[[str], str | None] = shutil.which,
+    run_fn: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    disk_usage_fn: Callable[[Path], Any] = shutil.disk_usage,
+    sccache_probe: Callable[[str, float], tuple[bool, str]] | None = None,
+) -> dict[str, Any]:
+    """Run fast, deterministic preflight smoke checks before CI jobs execute."""
+    fleet = manifest.get("fleet", {})
+    resolved_repo_url = repo_url or str(fleet.get("repository_url") or "https://github.com/awakenworks/awaken")
+    resolved_workspace = (workspace_dir or Path.cwd()).resolve(strict=False)
+    resolved_temp = (temp_dir or Path(tempfile.gettempdir())).resolve(strict=False)
+    resolved_home = (home_dir or Path.home()).resolve(strict=False)
+
+    effective_container = require_container
+    effective_k3d = require_k3d
+    canonical_profile: str | None = None
+    if profile_name:
+        canonical_profile = resolve_profile_name(profile_name)
+        prof = manifest.get("profiles", {}).get(canonical_profile)
+        if not isinstance(prof, dict):
+            raise ValueError(f"Unknown profile '{profile_name}' (available: {sorted(manifest.get('profiles', {}))})")
+        labels = set(prof.get("labels", []))
+        req_tools = set(prof.get("required_tools", []))
+        if {"cap-podman", "cap-cluster"} & labels or {"docker", "podman"} & req_tools:
+            effective_container = True
+        if "cap-cluster" in labels or "k3d" in req_tools:
+            effective_k3d = True
+
+    results: list[CheckResult] = [
+        check_github_reachability(
+            resolved_repo_url,
+            timeout_seconds=git_timeout_seconds,
+            env=env,
+            which_fn=which_fn,
+            run_fn=run_fn,
+        ),
+        check_preflight_disk_headroom(
+            resolved_workspace,
+            resolved_temp,
+            min_free_gib,
+            disk_usage_fn=disk_usage_fn,
+        ),
+        check_sccache_backend_selection(
+            resolved_home,
+            env=env,
+            probe=sccache_probe,
+        ),
+        check_container_engine(
+            required=effective_container,
+            which_fn=which_fn,
+            run_fn=run_fn,
+        ),
+        check_required_container_images(
+            required=effective_container,
+            which_fn=which_fn,
+            run_fn=run_fn,
+        ),
+        check_k3d_ready(
+            required=effective_k3d,
+            which_fn=which_fn,
+            run_fn=run_fn,
+        ),
+    ]
+
+    failed = sum(1 for r in results if r.status == "FAIL")
+    warned = sum(1 for r in results if r.status == "WARN")
+    return {
+        "mode": "preflight-smoke",
+        "profile": canonical_profile,
+        "repo_url": resolved_repo_url,
+        "workspace_dir": str(resolved_workspace),
+        "temp_dir": str(resolved_temp),
+        "min_free_gib": min_free_gib,
+        "require_container": effective_container,
+        "require_k3d": effective_k3d,
+        "passed": failed == 0,
+        "failed_count": failed,
+        "warn_count": warned,
+        "checks": [r.to_dict() for r in results],
+    }
+
+
 def run_self_test() -> int:
     sys.path.insert(0, str(SCRIPT_DIR))
     suite = unittest.defaultTestLoader.discover(str(SCRIPT_DIR), pattern="test_runner_infra.py")
@@ -1001,7 +1535,13 @@ def run_self_test() -> int:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST)
-    parser.add_argument("--profile", help="Runner profile name (linux-native-heavy, linux-wsl2, macos-arm64, windows-x64, native-heavy, wsl2)")
+    parser.add_argument(
+        "--profile",
+        help=(
+            "Runner profile name (linux-native-heavy, linux-wsl2, linux-base, "
+            "macos-arm64, windows-x64, native-heavy, wsl2, base)"
+        ),
+    )
     parser.add_argument("--runner-dir", type=Path)
     parser.add_argument("--work-folder", type=Path)
     parser.add_argument("--home-dir", type=Path)
@@ -1011,6 +1551,38 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--runner-name")
     parser.add_argument("--check-github-labels", action="store_true")
     parser.add_argument("--tools-only", action="store_true", help="Verify only required/optional tools for the selected profile (fast CI preflight)")
+    parser.add_argument(
+        "--preflight-smoke",
+        action="store_true",
+        help="Run fast preflight probes (GitHub HTTPS reachability, workspace/temp disk headroom, sccache tier, optional container/k3d)",
+    )
+    parser.add_argument(
+        "--repo-url",
+        default=None,
+        help="Repository HTTPS URL to probe with --preflight-smoke (defaults to manifest [fleet].repository_url)",
+    )
+    parser.add_argument(
+        "--min-free-gib",
+        type=float,
+        default=20.0,
+        help="Minimum required free disk GiB for workspace & temp dir in --preflight-smoke (default: 20)",
+    )
+    parser.add_argument(
+        "--require-container",
+        action="store_true",
+        help="Require a healthy docker or podman engine during --preflight-smoke",
+    )
+    parser.add_argument(
+        "--require-k3d",
+        action="store_true",
+        help="Require a working k3d binary during --preflight-smoke",
+    )
+    parser.add_argument(
+        "--git-timeout-seconds",
+        type=float,
+        default=15.0,
+        help="Timeout in seconds for GitHub reachability probe in --preflight-smoke (default: 15)",
+    )
     parser.add_argument("--reclaim", action="store_true", help="Prune stale _diag and expired _work/_temp entries")
     parser.add_argument("--dry-run", action="store_true", help="Preview --reclaim actions without deleting files")
     parser.add_argument("--validate-manifest", action="store_true", help="Validate manifest.toml, templates, and shell syntax")
@@ -1036,8 +1608,34 @@ def main(argv: list[str] | None = None) -> int:
             print("OK - manifest.toml, templates, and shell scripts validated.")
         return 0 if not errors else 1
 
+    if args.preflight_smoke:
+        report = run_preflight_smoke(
+            manifest,
+            repo_url=args.repo_url,
+            min_free_gib=args.min_free_gib,
+            workspace_dir=args.work_folder,
+            home_dir=args.home_dir,
+            profile_name=args.profile,
+            require_container=args.require_container,
+            require_k3d=args.require_k3d,
+            git_timeout_seconds=args.git_timeout_seconds,
+        )
+        if args.as_json:
+            print(json.dumps(report, indent=2))
+        else:
+            print(f"Awaken Runner Doctor — preflight-smoke passed={report['passed']}")
+            print(f"  repo_url     : {report['repo_url']}")
+            print(f"  workspace_dir: {report['workspace_dir']}")
+            print(f"  temp_dir     : {report['temp_dir']}")
+            print(f"  min_free_gib : {report['min_free_gib']}")
+            for chk in report["checks"]:
+                print(f"  [{chk['status']:4s}] {chk['name']}: {chk['detail']}")
+                if chk.get("remediation"):
+                    print(f"         remediation: {chk['remediation']}")
+        return 0 if report["passed"] else 1
+
     if not args.profile:
-        parser.error("--profile is required unless --self-test or --validate-manifest is specified")
+        parser.error("--profile is required unless --self-test, --validate-manifest, or --preflight-smoke is specified")
 
     if args.tools_only:
         canonical = resolve_profile_name(args.profile)

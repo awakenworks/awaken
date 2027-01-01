@@ -15,15 +15,16 @@ use awaken_agent_contract::thread::read::recovery::{
 use awaken_coordinator_client::HttpDispatchQueue;
 use awaken_dispatch::{
     AttemptAdmission, AttemptExecutionBinding, AttemptStopStatus, ClosedAttemptExecution,
-    ClosedWorkerExecution, MemoryDispatchStore, PhysicalAttempt, PostgresDispatchStore, RunClaim,
-    RunDispatch, SqliteDispatchStore, WorkerDirectory, WorkerExecutionStopSource, WorkerHeartbeat,
-    WorkerIdentity, WorkerProcessExit, WorkerProcessStopStatus, WorkerRegistration, WorkerState,
+    ClosedWorkerExecution, MemoryDispatchStore, PhysicalAttempt, RunClaim, RunDispatch,
+    WorkerDirectory, WorkerExecutionStopSource, WorkerHeartbeat, WorkerIdentity, WorkerProcessExit,
+    WorkerProcessStopStatus, WorkerRegistration, WorkerState,
     has_active_physical_attempt_for_owner, stop_committed_terminal_attempt,
     stop_expired_predecessor,
 };
 use awaken_dispatch_http::{
     RegisteredDispatchDependencies, WorkerDispatchService, dispatch_transport_router_with_service,
 };
+use awaken_dispatch_store::{PostgresDispatchStore, SqliteDispatchStore};
 use awaken_dispatch_testkit::worker_dispatch::worker_dispatch_dependencies;
 use awaken_dispatch_testkit::worker_http::{activation, current_dispatch_codec_manifest};
 use awaken_dispatch_testkit::{AuthoritativeWallClock, ConformanceClock};
@@ -1230,7 +1231,7 @@ async fn postgres_guarded_admission_uses_one_process_connection_and_rejects_fore
     let store = PostgresDispatchStore::with_pool(pool.clone())
         .await
         .unwrap();
-    let composed = awaken_dispatch::with_postgres_dispatch_pool(pool.clone())
+    let composed = awaken_dispatch_store::with_postgres_dispatch_pool(pool.clone())
         .await
         .unwrap();
     let foreign = PostgresWorkerDirectory::connect_existing(&url, 1)

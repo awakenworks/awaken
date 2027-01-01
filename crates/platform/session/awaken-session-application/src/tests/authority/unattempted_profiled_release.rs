@@ -500,6 +500,7 @@ fn failed_profiled_release_joins_current_run_activity_without_claiming_cleanup()
                     awaken_agent_contract::agent::run::Failure::Inference {
                         code: "response_body".into(),
                         message: "provider failed".into(),
+                        retry_after_secs: None,
                     },
                 )),
                 _ => RunState::Ended(EndCause::Cancelled),

@@ -287,7 +287,7 @@ mod tests {
         use awaken_agent_contract::{RunId, ThreadCommit};
         let clock = awaken_time::system_clock();
         let store = Arc::new(
-            awaken_dispatch::open_sqlite_dispatch_store_in_memory(clock.clone())
+            awaken_dispatch_store::open_sqlite_dispatch_store_in_memory(clock.clone())
                 .await
                 .unwrap(),
         );

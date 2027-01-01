@@ -438,7 +438,7 @@ try {
       await page.locator(".search-box").click();
       const search = page.getByPlaceholder(/Search pages and workflows|搜索页面与流程/);
       await search.fill("protocol");
-      await page.getByRole("button", { name: /API & protocols|API 与协议/i }).click();
+      await page.getByRole("option", { name: /Developer integrations|开发者集成|API & protocols|API 与协议/i }).first().click();
       await page.waitForURL(/\/w\/default\/protocols$/, { timeout: 10_000 });
       const routeScrollTop = await page.locator(".content").evaluate((content) => content.scrollTop);
       if (routeScrollTop !== 0) failures.push({ viewport: name, route: "route-scroll-reset", routeScrollTop });

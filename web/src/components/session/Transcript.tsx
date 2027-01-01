@@ -1,11 +1,26 @@
 // @formal surface requirement=protocol.ui_adapters.stream_projection
 // @formal reason: Transcript rendering consumes projected stream state; perception and rendering are not
 // @formal reason: formally proved.
-import { textForLocale, type AgentsLocale } from "../../i18n";
 import ApiProblemNotice from "../app/ApiProblemNotice";
 import { text as uiText, useTranslationUpdates, RichText as UiText } from "../../i18n";
 import { ClipboardCheck, X } from "@awaken/ui/icons";
-import { InlineNotice, Button, ChatApproval, ChatComposer, ChatMarkdown, ChatMessage, ChatMessageList, ChatThinking, CopyButton, ToolCallCard as SharedToolCallCard } from "@awaken/ui";
+import { Button, CopyButton, InlineNotice } from "@awaken/ui/core";
+import {
+  ChatComposer,
+  ChatMarkdown,
+  ChatMessage,
+  ChatMessageList,
+  ChatThinking,
+} from "@awaken/ui/ai";
+import { ChatDraftHandoffBanner, ToolCallGroup } from "@awaken/ui/ai";
+import { GlassBoxPipelineRail } from "@awaken/ui/glassbox";
+import {
+  buildToolGroupViews,
+  groupTranscriptLog,
+  operatorMessageText,
+  receivePreparedMessage,
+  userFacingRunError,
+} from "./transcript-tool-groups";
 // The session transcript: a pure view over one SessionLog owner, with inline
 // HITL and a composer. The default export is the thin standalone owner used by
 // isolated chats; parent surfaces can render TranscriptView with their existing
@@ -13,11 +28,9 @@ import { InlineNotice, Button, ChatApproval, ChatComposer, ChatMarkdown, ChatMes
 
 import { useEffect, useRef, useState, type ReactNode } from "react";
 
-import { Pill } from "../ui";
 import type { ContentBlock, InboundEvent, Session, SessionEvent } from "../../lib/api/types";
 import { useApp } from "../../lib/app-state";
 import { isToolUseEvent, sessionErrorText, textOf } from "../../lib/session-log";
-import { readableMcpToolId } from "../../lib/mcp-tool-id";
 import { useSessionLog, type SessionLog } from "../../lib/useSessionLog";
 import { retainedToolResponseScope } from "../../lib/useSessionLog/send";
 import { useSubmittedDraft, type ComposerDraft } from "../../lib/useSubmittedDraft";
@@ -27,151 +40,29 @@ import SessionProgressNotice from "./SessionProgressNotice";
 import { CommittedThinking, LiveThinkingIndicator } from "./ThinkingBlock";
 import { filesFromTransfer, type InputReference } from "../../lib/conversation-inputs";
 import { currentToolApproval, toolApprovalScope, type CurrentRunRequest } from "../../lib/session-execution-evidence";
-import ToolApprovalReviewDetails from "./ToolApprovalReviewDetails";
+import {
+  ADMIN_TOOL_LABELS,
+  AdminToolGroup,
+  ToolCard,
+  humanizedToolName,
+  isAdminToolName,
+  projectAdminPipelineStages,
+  proposedFileWrite,
+  toolRegionLabel,
+} from "./TranscriptTools";
 
-export function userFacingRunError(message: string, locale: AgentsLocale): string {
-  if (message.includes("package requirements requested but backend cannot provision packages")) {
-    return textForLocale(locale, "The selected Environment requires packages, but this executor cannot install them. Remove the package requirements or use a package-capable Environment provider.");
-  }
-  if (message.includes("dispatch pool never drove it to completion") || message.includes("durable run did not settle")) {
-    return textForLocale(locale, "The execution worker has not confirmed completion. Check this Session's history and worker status before resending the original request.");
-  }
-  return message;
-}
-
-export function toolRegionLabel(name: string, locale: AgentsLocale): string {
-  return textForLocale(locale, "Tool {value0}", { values: { value0: name } });
-}
-
-/** The Assistant's committed user-channel context remains available in Trace,
- * but ordinary chat displays the operator's exact text. Only this explicitly
- * contextual surface hides one complete generated leading line. */
-export function operatorMessageText(text: string, contextual: boolean): string {
-  return contextual ? text.replace(/^\[Console context: [^\r\n]*\]\r?\n/, "") : text;
-}
-
-/** The sole composer receives new visible context without dropping human text.
- * This is local presentation only; no message, permission or execution is sent. */
-export function receivePreparedMessage(draft: string, previous: string | undefined, incoming: string | undefined): { draft: string; prepared?: string } {
-  return !draft.trim() || draft === previous ? { draft: incoming ?? "" }
-    : { draft, ...(incoming?.trim() ? { prepared: incoming } : {}) };
-}
-
-export function proposedFileWrite(ev: { type: string; name?: unknown; input?: unknown }): { path: string; content: string } | null {
-  if (ev.type !== "agent.tool_use" || ev.name !== "write" || !("input" in ev)) return null;
-  const input = ev.input;
-  if (!input || typeof input !== "object" || Array.isArray(input)) return null;
-  const path = "file_path" in input ? input.file_path : undefined;
-  const content = "content" in input ? input.content : undefined;
-  return typeof path === "string" && path.length > 0 && typeof content === "string"
-    ? { path, content }
-    : null;
-}
-
-export function ToolCard({
-  ev,
-  result,
-  pendingConfirm,
-  resolutionEnabled,
-  currentRequest,
-  reviewError,
-  onReadCurrent,
-  unconfirmedDecision,
-  onConfirm,
-}: {
-  ev: SessionEvent;
-  result?: SessionEvent;
-  pendingConfirm: boolean;
-  resolutionEnabled: boolean;
-  currentRequest?: CurrentRunRequest;
-  reviewError?: Error | null;
-  onReadCurrent?: () => void;
-  unconfirmedDecision?: "allow" | "deny";
-  onConfirm: (allow: boolean, note: string) => void;
-}) {
-  useTranslationUpdates();
-  const app = useApp();
-  const [note, setNote] = useState("");
-  const custom = ev.type === "agent.custom_tool_use";
-  const name = "name" in ev && typeof ev.name === "string" ? ev.name : "?";
-  const decoded = ev.type === "agent.mcp_tool_use" ? readableMcpToolId(name) : null;
-  const mcp = ev.type === "agent.mcp_tool_use" && ev.mcp_server_name
-    ? { server: ev.mcp_server_name, tool: decoded?.server === ev.mcp_server_name ? decoded.tool : name }
-    : decoded;
-  const displayName = mcp?.tool ?? name;
-  const isError = result && "is_error" in result && result.is_error === true;
-  // Only the existing write preview extracts known string fields. Its numeric
-  // effect fields are never reconstructed from a browser-parsed display value.
-  let fileWrite: ReturnType<typeof proposedFileWrite> = null;
-  if (pendingConfirm && currentRequest?.review?.kind === "arguments") {
-    try { fileWrite = proposedFileWrite({ type: ev.type, name, input: JSON.parse(currentRequest.review.arguments_json) }); }
-    catch { /* A malformed captured representation cannot create a file preview. */ }
-  }
-  const showDecision = pendingConfirm || Boolean(unconfirmedDecision);
-  const tone = showDecision ? "pending" : result ? (isError ? "error" : "done") : "running";
-  const statusLabel = unconfirmedDecision ? uiText("Decision receipt unconfirmed") : pendingConfirm
-    ? uiText("awaiting approval")
-    : result
-      ? isError ? uiText("error") : uiText("done")
-      : uiText("running");
-  return (
-    <section aria-label={toolRegionLabel(mcp ? `${mcp.tool} · ${mcp.server}` : name, app.locale)} data-tool={name} title={mcp ? name : undefined}>
-      <SharedToolCallCard
-        name={displayName}
-        tone={tone}
-        statusLabel={statusLabel}
-        defaultOpen={showDecision && !fileWrite}
-        input={showDecision ? null : JSON.stringify("input" in ev ? ev.input : null, null, 2)}
-        output={result ? textOf("content" in result ? (result.content as ContentBlock[]) : undefined) : null}
-        labels={{
-          input: uiText("Input"),
-          output: uiText("Result"),
-          inputAriaLabel: uiText("Tool input"),
-          outputAriaLabel: uiText("Tool result"),
-        }}
-        badges={<>
-        {mcp && <Pill tone="neutral">MCP · {mcp.server}</Pill>}
-        {custom && <Pill tone="neutral"><UiText message="client-executed" /></Pill>}
-        {"evaluated_permission" in ev && typeof ev.evaluated_permission === "string" && (
-          <Pill tone="neutral">{ev.evaluated_permission}</Pill>
-        )}
-        </>}
-      />
-      {fileWrite && <div className="pending-file-review">
-        <strong><UiText message="Proposed file" /></strong>
-        <code className="pending-file-review__path" dir="ltr">{fileWrite.path}</code>
-        <strong><UiText message="File content" /></strong>
-        <pre className="pending-file-review__content" aria-label={uiText("File content")} tabIndex={0}>{fileWrite.content}</pre>
-        <details><summary>{uiText("Tool input")}</summary><ToolApprovalReviewDetails review={currentRequest?.review ?? null} /></details>
-      </div>}
-      {showDecision && (!currentRequest?.review || unconfirmedDecision) ? <div className="ui-stack">
-        {reviewError ? <ApiProblemNotice error={reviewError} /> : null}
-        {onReadCurrent ? <Button variant="ghost" onClick={onReadCurrent}>{uiText("Read current request again")}</Button> : null}
-      </div> : null}
-      {showDecision && (
-        <fieldset disabled={!resolutionEnabled || !currentRequest || Boolean(unconfirmedDecision)} style={{ border: 0, margin: 0, minWidth: 0, padding: 0 }}>
-          <ChatApproval
-            title={unconfirmedDecision
-              ? <UiText message="Original {value0} decision receipt for {value1} is unconfirmed." values={{ value0: uiText(unconfirmedDecision === "allow" ? custom ? "Submit result" : "Allow" : custom ? "Submit failure" : "Deny"), value1: displayName }} />
-              : custom ? <UiText message="Submit result for {value0}?" values={{ value0: displayName }} /> : fileWrite
-              ? <UiText message="Approve writing {value0}?" values={{ value0: <code className="pending-file-review__path" dir="ltr">{fileWrite.path}</code> }} />
-              : <>{uiText("Approve")} <code>{displayName}</code> {uiText("execution?")}</>}
-            description={!unconfirmedDecision && !fileWrite ? <ToolApprovalReviewDetails review={currentRequest?.review ?? null} /> : undefined}
-            note={note}
-            onNoteChange={setNote}
-            noteLabel={uiText(custom ? "Tool result" : "Denial note (optional)")}
-            notePlaceholder={custom ? uiText("Describe the result or why it failed") : undefined}
-            approveLabel={custom ? uiText("Submit result") : currentRequest?.review?.kind === "operation" ? currentRequest.review.allow?.name ?? uiText("Allow") : uiText("Allow")}
-            rejectLabel={custom ? uiText("Submit failure") : currentRequest?.review?.kind === "operation" ? currentRequest.review.deny?.name ?? uiText("Deny") : uiText("Deny")}
-            approveDisabled={!currentRequest?.review || (currentRequest.review.kind === "operation" && !currentRequest.review.allow)}
-            onApprove={() => onConfirm(true, note)}
-            onReject={() => onConfirm(false, note)}
-          />
-        </fieldset>
-      )}
-    </section>
-  );
-}
+export {
+  ADMIN_TOOL_LABELS,
+  ToolCard,
+  humanizedToolName,
+  isAdminToolName,
+  operatorMessageText,
+  projectAdminPipelineStages,
+  proposedFileWrite,
+  receivePreparedMessage,
+  toolRegionLabel,
+  userFacingRunError,
+};
 
 export interface TranscriptProps {
   /** Session base path, already workspace-scoped via ws(). */
@@ -207,6 +98,9 @@ export interface TranscriptProps {
   autoMessage?: { id: string; text: string };
   /** Reports completed tools without exposing the session-log hook to consumers. */
   onToolComplete?: (tool: SessionEvent, result: SessionEvent) => void;
+  /** Optional inline artifact/review card rendered right beneath the tool call
+   * (or tool group) that produced it inside the conversation stream. */
+  renderToolArtifact?: (tool: SessionEvent, result: SessionEvent | undefined) => ReactNode;
   /** Fires after a locally started request returns to idle. */
   onRunSettled?: () => void;
   /** Reports local/inbox activity to the owning Session controls. */
@@ -259,6 +153,7 @@ function TranscriptBody({
   contextPrefix,
   autoMessage,
   onToolComplete,
+  renderToolArtifact,
   onRunSettled,
   onRunStateChange,
 }: TranscriptViewProps & { draftState: ComposerDraft; conversationInputs?: ConversationInputControls }) {
@@ -409,12 +304,26 @@ function TranscriptBody({
     void sendText(userText, references).then(finishSubmission, restoreSubmission);
   };
 
+  const pipelineStages = projectAdminPipelineStages(log, results, active, app.locale);
+
   return (
     <div className="transcript" onDragOver={event => { if (conversationInputs && event.dataTransfer.types.includes("Files")) event.preventDefault(); }}
       onDrop={event => { if (conversationInputs && event.dataTransfer.files.length) { event.preventDefault(); conversationInputs.onFiles(filesFromTransfer(event.dataTransfer)); } }}
       onPaste={event => { if (conversationInputs) { const files = filesFromTransfer(event.clipboardData); if (files.length) { event.preventDefault(); conversationInputs.onFiles(files); } } }}
       style={{ display: "flex", flexDirection: "column", gap: 8 }}>
       {header}
+      {pipelineStages.length > 0 && (
+        <GlassBoxPipelineRail
+          className="transcript-admin-pipeline"
+          stages={pipelineStages}
+          autoExpandOnIssue
+          labels={{
+            badgePrefix: uiText("Assistant"),
+            expand: uiText("Details"),
+            collapse: uiText("Hide"),
+          }}
+        />
+      )}
       {freshCount > 0 && (
         <Button style={{ alignSelf: "flex-start", borderRadius: 999 }} onClick={applyPending}>
           <span className="dot pulse" style={{ background: "var(--agent)" }} />
@@ -441,17 +350,65 @@ function TranscriptBody({
             <span>{uiText("Describe the outcome. This Agent will use the tools, skills, and policies already configured for this Session.")}</span>
           </div>
         )}
-        {log.map((ev) => {
+        {groupTranscriptLog(
+          log,
+          results,
+          pendingIds,
+          typeof sessionLog.unknownToolResponse === "object" ? sessionLog.unknownToolResponse?.toolUseId : undefined,
+        ).map((entry) => {
+        if (entry.kind === "tool_group") {
+          const allAdmin = entry.events.every(
+            (ev) => "name" in ev && typeof ev.name === "string" && isAdminToolName(ev.name),
+          );
+          if (allAdmin) {
+            return (
+              <AdminToolGroup
+                key={`admin-group-${entry.events[0]!.id}`}
+                group={entry.events}
+                results={results}
+                locale={app.locale}
+                renderToolArtifact={renderToolArtifact}
+              />
+            );
+          }
+          const { calls, previewNames } = buildToolGroupViews(entry.events, results, uiText("done"));
+          return (
+            <ToolCallGroup
+              key={entry.id}
+              calls={calls}
+              defaultOpen={false}
+              summaryLabel={previewNames
+                ? uiText("{value0} tool calls · {value1}", { values: { value0: calls.length, value1: previewNames } })
+                : uiText("{value0} tool calls", { values: { value0: calls.length } })}
+              labels={{
+                input: uiText("Input"),
+                output: uiText("Result"),
+                inputAriaLabel: uiText("Tool input"),
+                outputAriaLabel: uiText("Tool result"),
+              }}
+            />
+          );
+        }
+        const ev = entry.event;
         if (isToolUseEvent(ev)) {
           const observedRequest = inputBase ? currentToolApproval(reviewEvidence, inputBase, { toolUseId: ev.id },
             ev.type === "agent.custom_tool_use" ? "ExternalEvent" : "ToolPermission") : undefined;
           const unknown = sessionLog.unknownToolResponse;
           const retainedScope = retainedToolResponseScope(unknown, ev.id);
           const currentRequest = !sessionLog.toolReviewError && (!retainedScope || (observedRequest && toolApprovalScope(observedRequest) === retainedScope)) ? observedRequest : undefined;
-          return <ToolCard key={retainedScope ?? (observedRequest ? toolApprovalScope(observedRequest) : ev.id)} ev={ev} result={results.get(ev.id)}
-          pendingConfirm={pendingIds.has(ev.id) && !results.get(ev.id)} resolutionEnabled={admission.canResolveTools}
+          const res = results.get(ev.id);
+          const artifact = renderToolArtifact?.(ev, res);
+          const card = <ToolCard key={retainedScope ?? (observedRequest ? toolApprovalScope(observedRequest) : ev.id)} ev={ev} result={res}
+          pendingConfirm={pendingIds.has(ev.id) && !res} resolutionEnabled={admission.canResolveTools}
           currentRequest={currentRequest} unconfirmedDecision={retainedScope && typeof unknown === "object" ? unknown.decision : undefined}
           reviewError={sessionLog.toolReviewError} onReadCurrent={refetch} onConfirm={(allow, note) => confirm(ev, allow, note, currentRequest)} />;
+          if (!artifact) return card;
+          return (
+            <div key={`tool-wrap-${ev.id}`} className="transcript-tool-with-artifact">
+              {card}
+              <div className="transcript-inline-artifact">{artifact}</div>
+            </div>
+          );
         }
         switch (ev.type) {
           case "user.message":
@@ -531,7 +488,7 @@ function TranscriptBody({
         }
         })}
         {pendingMessage && !log.some((event) => event.type === "user.message" && textOf(event.content.filter(block => block.type === "text")).endsWith(pendingMessage)) && (
-          <ChatMessage compact={compactMessages} role="user" authorLabel={uiText("You")} body={<div dir="auto">{pendingMessage}</div>} className="transcript-pending-message">
+          <ChatMessage compact={compactMessages} role="user" authorLabel={uiText("You")} body={<div dir="auto">{operatorMessageText(pendingMessage, Boolean(contextPrefix))}</div>} className="transcript-pending-message">
             <span className={sendError ? "err" : "mut"} style={{ fontSize: 10.5 }}>
               {(sendError ? uiText("Submission not confirmed — message retained") : (sending || active ? uiText("sending…") : uiText("sent")))}
             </span>
@@ -557,18 +514,22 @@ function TranscriptBody({
         )}
         <SessionProgressNotice observation={sessionLog} sessionBase={inputBase} />
       </ChatMessageList>
-      {composer && preparedMessage ? <InlineNotice tone="info" actions={<>
-        <Button disabled={sending} onClick={() => {
-          setDraft((current) => current ? `${current}\n\n${preparedMessage}` : preparedMessage);
-          setPreparedMessage(undefined);
-        }}><UiText message="Add prepared message" /></Button>
-        <Button variant="ghost" onClick={() => setPreparedMessage(undefined)}><UiText message="Dismiss" /></Button>
-      </>}>
-        <UiText message="A new prepared message is available. Your unsent text is kept." />
-        <details><summary><UiText message="View prepared message" /></summary>
-          <pre style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere", maxHeight: 160, overflow: "auto" }}>{preparedMessage}</pre>
-        </details>
-      </InlineNotice> : null}
+      {composer ? (
+        <ChatDraftHandoffBanner
+          conflict={preparedMessage ? { id: "prepared", text: preparedMessage } : null}
+          onReplace={() => {
+            if (!preparedMessage || sending) return;
+            setDraft((current) => current ? `${current}\n\n${preparedMessage}` : preparedMessage);
+            setPreparedMessage(undefined);
+          }}
+          onKeep={() => setPreparedMessage(undefined)}
+          labels={{
+            conflictMessage: uiText("A new prepared message is available. Your unsent text is kept."),
+            replaceAction: uiText("Add prepared message"),
+            keepAction: uiText("Dismiss"),
+          }}
+        />
+      ) : null}
       {composer && conversationInputs?.items}
       {composer && (
         <ChatComposer

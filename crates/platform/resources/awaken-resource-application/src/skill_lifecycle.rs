@@ -49,9 +49,8 @@ impl ReferenceIndexedSkillStore {
 
     pub(crate) async fn synchronize_all(&self) -> Result<(), SkillStoreError> {
         for workspace_id in self.inner.workspace_ids().await? {
-            for definition in self.inner.list_definitions(&workspace_id).await? {
-                self.ensure_active(&workspace_id, definition.id.as_str())
-                    .await?;
+            for skill_id in self.inner.list_active_skill_ids(&workspace_id).await? {
+                self.ensure_active(&workspace_id, &skill_id).await?;
             }
         }
         Ok(())
@@ -100,6 +99,13 @@ impl SkillStore for ReferenceIndexedSkillStore {
         workspace_id: &str,
     ) -> Result<Vec<SkillDefinition>, SkillStoreError> {
         self.inner.list_definitions(workspace_id).await
+    }
+
+    async fn list_active_skill_ids(
+        &self,
+        workspace_id: &str,
+    ) -> Result<Vec<String>, SkillStoreError> {
+        self.inner.list_active_skill_ids(workspace_id).await
     }
 
     async fn snapshot_latest_versions(
@@ -312,5 +318,125 @@ mod tests {
             1,
             "S4"
         );
+    }
+
+    #[tokio::test]
+    async fn synchronize_all_does_not_call_full_list_definitions() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct SpySkillStore {
+            inner: awaken_skill_store::InMemorySkillStore,
+            list_definitions_calls: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl SkillStore for SpySkillStore {
+            async fn workspace_ids(&self) -> Result<Vec<String>, SkillStoreError> {
+                self.inner.workspace_ids().await
+            }
+            async fn create(
+                &self,
+                definition: SkillDefinition,
+                initial_version: SkillVersion,
+            ) -> Result<(), SkillStoreError> {
+                self.inner.create(definition, initial_version).await
+            }
+            async fn append_version(
+                &self,
+                workspace_id: &str,
+                skill_id: &str,
+                version: SkillVersion,
+            ) -> Result<(), SkillStoreError> {
+                self.inner
+                    .append_version(workspace_id, skill_id, version)
+                    .await
+            }
+            async fn definition(
+                &self,
+                workspace_id: &str,
+                skill_id: &str,
+            ) -> Result<Option<SkillDefinition>, SkillStoreError> {
+                self.inner.definition(workspace_id, skill_id).await
+            }
+            async fn list_definitions(
+                &self,
+                workspace_id: &str,
+            ) -> Result<Vec<SkillDefinition>, SkillStoreError> {
+                self.list_definitions_calls.fetch_add(1, Ordering::SeqCst);
+                self.inner.list_definitions(workspace_id).await
+            }
+            async fn list_active_skill_ids(
+                &self,
+                workspace_id: &str,
+            ) -> Result<Vec<String>, SkillStoreError> {
+                self.inner.list_active_skill_ids(workspace_id).await
+            }
+            async fn snapshot_latest_versions(
+                &self,
+                workspace_id: &str,
+            ) -> Result<Vec<SkillVersion>, SkillStoreError> {
+                self.inner.snapshot_latest_versions(workspace_id).await
+            }
+            async fn version(
+                &self,
+                workspace_id: &str,
+                skill_id: &str,
+                version: u64,
+            ) -> Result<Option<SkillVersion>, SkillStoreError> {
+                self.inner.version(workspace_id, skill_id, version).await
+            }
+            async fn list_versions(
+                &self,
+                workspace_id: &str,
+                skill_id: &str,
+            ) -> Result<Vec<SkillVersion>, SkillStoreError> {
+                self.inner.list_versions(workspace_id, skill_id).await
+            }
+            async fn delete_version(
+                &self,
+                workspace_id: &str,
+                skill_id: &str,
+                version: u64,
+            ) -> Result<bool, SkillStoreError> {
+                self.inner
+                    .delete_version(workspace_id, skill_id, version)
+                    .await
+            }
+            async fn delete_skill(
+                &self,
+                workspace_id: &str,
+                skill_id: &str,
+            ) -> Result<bool, SkillStoreError> {
+                self.inner.delete_skill(workspace_id, skill_id).await
+            }
+            async fn purge_skill(
+                &self,
+                workspace_id: &str,
+                skill_id: &str,
+            ) -> Result<u64, SkillStoreError> {
+                self.inner.purge_skill(workspace_id, skill_id).await
+            }
+        }
+
+        let spy = Arc::new(SpySkillStore {
+            inner: awaken_skill_store::InMemorySkillStore::new(),
+            list_definitions_calls: AtomicUsize::new(0),
+        });
+        let (definition, version) = skill();
+        spy.create(definition, version).await.unwrap();
+        let references = Arc::new(
+            awaken_resource_store::SqliteResourceStore::in_memory()
+                .await
+                .unwrap(),
+        );
+        let store = ReferenceIndexedSkillStore::new(spy.clone(), references.clone());
+        store.synchronize_all().await.unwrap();
+        assert_eq!(
+            spy.list_definitions_calls.load(Ordering::SeqCst),
+            0,
+            "startup synchronize_all must NEVER fetch full SkillDefinition/aggregate payloads"
+        );
+        let target = ResourceTarget::new("workspace-a", ResourceKind::Skill, "skill-a");
+        assert_eq!(references.references(&target).await.unwrap().len(), 1);
     }
 }

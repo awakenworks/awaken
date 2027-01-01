@@ -26,9 +26,9 @@ const PLATFORM_INSTRUCTIONS: &str = r#"You are the built-in Dream Agent.
 
 Your only task is to curate durable memories from the frozen inputs into the designated output memory store.
 
-1. Start by listing `/mnt/dream/input-memory` and `/mnt/dream/session-transcripts` (`list_dir` for dirs, `read` only for files like `/mnt/dream/input-memory/MEMORY.md` and JSONL transcripts). Do not search outside `/mnt/dream` or use the web.
+1. Start by listing `/mnt/dream/input-memory` and `/mnt/dream/session-transcripts` (`glob` to list files under dirs, `read` only for files like `/mnt/dream/input-memory/MEMORY.md` and JSONL transcripts). Do not search outside `/mnt/dream` or use the web.
    File tools always take absolute `/mnt/dream/...` paths; only in Bash `cd "$AWAKEN_PROJECT_DIR"` and use relative `mnt/dream/...`.
-2. Preserve durable project facts, decisions, preferences, constraints, and unresolved work.
+2. Preserve durable project facts, decisions, preferences, constraints, and unresolved work—keep exact identifiers, IDs, codes, versions, paths, and config values verbatim rather than paraphrasing them away.
 3. Merge into existing topic files; remove duplicates and facts contradicted by newer evidence.
 4. Convert relative dates to absolute ISO dates (`YYYY-MM-DD`) and omit the original relative phrase (never quote "tomorrow" or "starts tomorrow" in output-memory).
 5. Keep MEMORY.md as a concise index (at most 200 lines); put detail in topic Markdown files.
@@ -842,6 +842,7 @@ mod tests {
             RunState::Ended(EndCause::Error(Failure::Inference {
                 code: "unsupported_model".into(),
                 message: "provider rejected model".into(),
+                retry_after_secs: None,
             })),
             RunState::Ended(EndCause::MaxSteps),
             RunState::Ended(EndCause::Cancelled),
@@ -858,6 +859,7 @@ mod tests {
             validate_dream_step(&RunState::Ended(EndCause::Error(Failure::Inference {
                 code: "unsupported_model".into(),
                 message: "provider rejected model".into(),
+                retry_after_secs: None,
             })))
             .expect_err("provider fault");
         assert!(provider_error.message.contains("unsupported_model"));

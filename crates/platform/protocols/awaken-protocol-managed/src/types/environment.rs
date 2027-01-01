@@ -306,6 +306,7 @@ pub struct Environment {
 #[derive(Debug, Clone, Serialize)]
 pub struct DeletedEnvironment {
     pub id: String,
+    pub environment_id: String,
     #[serde(rename = "type")]
     pub object_type: &'static str,
 }

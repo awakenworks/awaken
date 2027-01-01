@@ -1,10 +1,7 @@
 // @formal surface requirement=product.admin_console.console_workflows
 // @formal reason: Toast state reports workflow effects and has no authority semantics.
 import { text as uiText, useTranslationUpdates } from "../../i18n";
-import {
-  ToastProvider as SharedToastProvider,
-  useToast as useSharedToast,
-} from "@awaken/ui";
+import { ToastProvider as SharedToastProvider, useToast as useSharedToast } from "@awaken/ui/core";
 import { createContext, useContext, useMemo, useRef, type ReactNode } from "react";
 import ApiProblemNotice from "../app/ApiProblemNotice";
 
@@ -24,7 +21,7 @@ export function useToast(): ToastApi {
   return api;
 }
 
-function Bridge({ children }: { readonly children: ReactNode }) {
+export function ToastBridge({ children }: { readonly children: ReactNode }) {
   useTranslationUpdates();
   const shared = useSharedToast();
   // An opaque shared-Toast handle, not a parallel notification list/timer.
@@ -42,8 +39,9 @@ function Bridge({ children }: { readonly children: ReactNode }) {
         tone: tone === "ok" ? "success" : tone === "err" ? "error" : "info",
         // One latest protocol failure remains operable until dismissal or
         // subsequent error/success feedback; retries cannot pile up overlays.
-        // Authored string notifications keep their existing finite lifetime.
+        // Authored string notifications coalesce repeated messages via dedupeKey.
         duration: value instanceof Error ? 0 : tone === "err" ? 6_000 : 3_200,
+        ...(typeof value === "string" ? { dedupeKey: `${tone}:${value}` } : {}),
       });
       if (value instanceof Error) latestError.current = id;
     };
@@ -62,9 +60,11 @@ export function ToastProvider({ children }: { readonly children: ReactNode }) {
   return (
     <SharedToastProvider
       dismissLabel={uiText("Dismiss notification")}
+      maxVisible={5}
+      placement="bottom-end"
       regionLabel={uiText("Notifications")}
     >
-      <Bridge>{children}</Bridge>
+      <ToastBridge>{children}</ToastBridge>
     </SharedToastProvider>
   );
 }

@@ -62,9 +62,8 @@ async fn a_hand_in_a_network_denied_container_is_reached_over_a_unix_rendezvous(
 
     // A host rendezvous dir bind-mounted RW into the container (a CacheVolume: an
     // in-place, node-local, never-harvested host-dir bind — exactly a socket rendezvous).
-    let rv = std::env::temp_dir().join(format!("awaken-hand-rv-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&rv);
-    std::fs::create_dir_all(&rv).expect("create rendezvous dir");
+    let temp = tempfile::tempdir().expect("create rendezvous dir");
+    let rv = temp.path().to_path_buf();
     // H1 causes: C1 the hardened Docker process runs as UID 10001; C2 a
     // default host-created directory is not writable by that UID. Effect:
     // the isolated test rendezvous admits its socket while the container
@@ -72,7 +71,6 @@ async fn a_hand_in_a_network_denied_container_is_reached_over_a_unix_rendezvous(
     std::fs::set_permissions(&rv, std::fs::Permissions::from_mode(0o1777))
         .expect("make test rendezvous writable by the sandbox UID");
     let host_sock = rv.join("hand.sock");
-    let _ = std::fs::remove_file(&host_sock);
 
     let scope = format!("hand-rv-{}", std::process::id());
     let _residue = residue::TestResidue::arm(&scope, residue::Backend::Docker);
@@ -149,7 +147,6 @@ async fn a_hand_in_a_network_denied_container_is_reached_over_a_unix_rendezvous(
         .expect("hand exit is bounded")
         .expect("hand exit");
     sandbox.dispose_unattached().await.expect("dispose");
-    let _ = std::fs::remove_dir_all(&rv);
 
     assert!(
         connected,

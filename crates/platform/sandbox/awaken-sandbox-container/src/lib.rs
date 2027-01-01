@@ -43,6 +43,8 @@ pub use awaken_sandbox_control::{
 use std::sync::Arc;
 
 mod cache_volume;
+#[cfg(kani)]
+mod disposal_proofs;
 // Session roles consume the one provider-neutral provisioning contract.
 use awaken_provisioning_contract::{SandboxCheckpointAccess, SandboxCheckpointMutation};
 mod control;

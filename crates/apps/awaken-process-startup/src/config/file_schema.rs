@@ -51,7 +51,13 @@ pub(super) struct FileConfig {
     /// Exact browser origins allowed to call the Coordinator AI SDK ingress.
     /// Omitted or empty keeps cross-origin access disabled.
     pub(super) ai_sdk_browser_origins: Option<Vec<String>>,
-    pub(super) agent_object_storage: Option<awaken_coordinator::AgentObjectStorageConfig>,
+    /// Exact browser origins allowed to call BOTH browser data-plane ingresses
+    /// (AI SDK and AG-UI) in public hosted deployments. Control-plane and
+    /// management routes remain closed.
+    pub(super) browser_origins: Option<Vec<String>>,
+    /// Optional public browser data-plane base URL (e.g. `https://client.awaken.dev`)
+    /// prefixed onto `endpoints` returned by token issuance routes.
+    pub(super) client_base_url: Option<String>,
     pub(super) runtime_database_url: Option<String>,
     pub(super) runtime_database_url_file: Option<PathBuf>,
     pub(super) postgres_max_connections: Option<u32>,
@@ -63,11 +69,17 @@ pub(super) struct FileConfig {
     pub(super) otlp_traces_endpoint: Option<String>,
     pub(super) otlp_protocol: Option<String>,
     pub(super) otlp_traces_protocol: Option<String>,
+    pub(super) otlp_traces_sampler: Option<String>,
+    pub(super) otlp_traces_sampler_arg: Option<String>,
     pub(super) otlp_headers: Option<BTreeMap<String, String>>,
     pub(super) otlp_timeout_ms: Option<u64>,
     pub(super) otel_service_name: Option<String>,
     pub(super) otel_service_version: Option<String>,
     pub(super) otel_metric_export_interval_ms: Option<u64>,
+    pub(super) pyroscope_url: Option<String>,
+    pub(super) profiling_app_name: Option<String>,
+    pub(super) profiling_interval_secs: Option<u64>,
+    pub(super) profiling_frequency_hz: Option<u32>,
     pub(super) management_database_url_file: Option<PathBuf>,
     pub(super) resource_database_url: Option<String>,
     pub(super) workspace_data: Option<super::workspace_data::Config>,

@@ -307,10 +307,8 @@ impl CapturedContentAdapters {
 /// add a Coordinator router.
 #[derive(Default)]
 pub struct CoordinatorServiceAdapters {
-    /// Paired Session and Runtime selection; never independently override their writers.
-    pub agent_persistence: Option<awaken_coordinator::ObjectAgentPersistence>,
-    /// Neutral trait-object Agent persistence bundle (mutually exclusive with
-    /// `agent_persistence` and `agent_object_storage`).
+    /// Neutral trait-object Agent persistence bundle injected by external
+    /// storage engines (e.g. cloud object-storage runtime authorities).
     pub external_agent_persistence: Option<awaken_coordinator::ExternalAgentPersistence>,
     /// Optional Worker directory override (replaces SQLite/PostgreSQL Worker registry).
     pub worker_directory: Option<awaken_coordinator::WorkerDirectoryHandle>,

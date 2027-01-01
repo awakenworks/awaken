@@ -716,6 +716,10 @@ async fn checkpoint_file_lock(path: &Path) -> tokio::sync::OwnedMutexGuard<()> {
 /// the caller, as it was inline. `Err` means the job never started (its
 /// runtime was shutting down), so nothing was read or written. Awaited outside
 /// a Tokio runtime there is no blocking pool, and the operation runs in place.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "runs synchronous fsync-heavy filesystem store operations on a blocking pool thread"
+)]
 async fn off_async_worker<T, Fut>(operation: Fut) -> Result<T, String>
 where
     T: Send + 'static,

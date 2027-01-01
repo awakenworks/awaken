@@ -4,7 +4,7 @@
 // @formal reason: product-boundary classification, not a direct formal-proof claim.
 //! One protocol adapter for Cloud-routed WebSearch and WebFetch.
 
-use std::io::Read;
+use awaken_outbound_http::{ExternalHttpClient, JsonRequest, status_is_retryable};
 
 #[cfg_attr(not(test), expect(clippy::wildcard_imports))]
 use super::*;
@@ -253,38 +253,55 @@ impl WebSearchProvider for ManagedGatewayWebProvider {
             let mut query = url.query_pairs_mut();
             query.append_pair("q", &request.query);
             query.append_pair("count", &request.count.to_string());
-            for option in ["country", "search_lang", "safesearch"] {
+            if let Some(country) = request
+                .user_location
+                .as_ref()
+                .and_then(|loc| loc.country.as_deref())
+                .or_else(|| request.options.get("country").and_then(Value::as_str))
+            {
+                query.append_pair("country", country);
+            }
+            for option in ["search_lang", "safesearch"] {
                 if let Some(value) = request.options.get(option).and_then(Value::as_str) {
                     query.append_pair(option, value);
                 }
             }
         }
         let token = endpoint.lease_token.expose_secret().to_owned();
-        blocking(move || {
-            let response: ManagedSearchResponse = ureq::get(url.as_str())
-                .set("Authorization", &format!("Bearer {token}"))
-                .call()
-                .map_err(|error| {
-                    ToolError::DefinitiveFailure(format!("managed WebSearch: {error}"))
-                })?
-                .into_json()
-                .map_err(|_| {
-                    ToolError::DefinitiveFailure(
-                        "managed WebSearch returned an invalid response".into(),
-                    )
-                })?;
-            Ok(response
-                .web
-                .results
-                .into_iter()
-                .map(|result| WebSearchResult {
-                    title: result.title,
-                    url: result.url,
-                    snippet: result.description,
-                })
-                .collect())
-        })
-        .await
+        let client = ExternalHttpClient::for_target(url.as_str(), DEFAULT_WEB_SEARCH_TIMEOUT)
+            .map_err(|error| {
+                ToolError::UnavailableBeforeDispatch(format!("managed WebSearch client: {error}"))
+            })?;
+        let http_request = JsonRequest::get(url.as_str())
+            .bearer(&token)
+            .header("Accept", "application/json");
+        let reply = client
+            .send_bounded(&http_request, MAX_SEARCH_RESPONSE_BYTES)
+            .await
+            .map_err(|error| {
+                ToolError::UnavailableBeforeDispatch(format!("managed WebSearch: {error}"))
+            })?;
+        if !reply.is_success() {
+            let message = format!("managed WebSearch HTTP {}", reply.status());
+            return Err(if status_is_retryable(reply.status()) {
+                ToolError::UnavailableBeforeDispatch(message)
+            } else {
+                ToolError::DefinitiveFailure(message)
+            });
+        }
+        let response: ManagedSearchResponse = serde_json::from_str(reply.body()).map_err(|_| {
+            ToolError::DefinitiveFailure("managed WebSearch returned an invalid response".into())
+        })?;
+        Ok(response
+            .web
+            .results
+            .into_iter()
+            .map(|result| WebSearchResult {
+                title: result.title,
+                url: result.url,
+                snippet: result.description,
+            })
+            .collect())
     }
 }
 
@@ -347,24 +364,26 @@ impl WebFetchProvider for ManagedGatewayWebProvider {
             }
         }
         let token = endpoint.lease_token.expose_secret().to_owned();
-        blocking(move || {
-            let response = ureq::get(url.as_str())
-                .set("Authorization", &format!("Bearer {token}"))
-                .call()
-                .map_err(|error| {
-                    ToolError::DefinitiveFailure(format!("managed WebFetch: {error}"))
-                })?;
-            let mut bytes = Vec::new();
-            response
-                .into_reader()
-                .take(MAX_BODY)
-                .read_to_end(&mut bytes)
-                .map_err(|error| {
-                    ToolError::DefinitiveFailure(format!("read managed WebFetch: {error}"))
-                })?;
-            Ok(String::from_utf8_lossy(&bytes).into_owned())
-        })
-        .await
+        let client = ExternalHttpClient::for_target(url.as_str(), DEFAULT_WEB_SEARCH_TIMEOUT)
+            .map_err(|error| {
+                ToolError::UnavailableBeforeDispatch(format!("managed WebFetch client: {error}"))
+            })?;
+        let http_request = JsonRequest::get(url.as_str()).bearer(&token);
+        let reply = client
+            .send_bounded(&http_request, MAX_BODY as usize)
+            .await
+            .map_err(|error| {
+                ToolError::UnavailableBeforeDispatch(format!("managed WebFetch: {error}"))
+            })?;
+        if !reply.is_success() {
+            let message = format!("managed WebFetch HTTP {}", reply.status());
+            return Err(if status_is_retryable(reply.status()) {
+                ToolError::UnavailableBeforeDispatch(message)
+            } else {
+                ToolError::DefinitiveFailure(message)
+            });
+        }
+        Ok(reply.into_body())
     }
 }
 
@@ -462,6 +481,7 @@ mod tests {
                     count: 3,
                     options: json!({"route_ref":"web-search:brave@7"}),
                     user_location: None,
+                    domain_filters: Vec::new(),
                 },
                 None,
             ),
@@ -504,8 +524,10 @@ mod tests {
         );
         for request in requests.lock().unwrap().iter() {
             assert!(
-                request.contains("Authorization: Bearer route-capability"),
-                "G1/G2"
+                request
+                    .to_ascii_lowercase()
+                    .contains("authorization: bearer route-capability"),
+                "G1/G2: {request}"
             );
         }
         assert!(
@@ -521,6 +543,7 @@ mod tests {
                         count: 1,
                         options: json!({"route_ref":"web-search:brave@7"}),
                         user_location: None,
+                        domain_filters: Vec::new(),
                     },
                     Some(&Credential::Header {
                         name: "X-Forbidden".into(),

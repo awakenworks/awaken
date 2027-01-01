@@ -467,6 +467,7 @@ fn end_cause(reason: TerminationReason) -> EndCause {
         TerminationReason::Error => EndCause::Error(Failure::Inference {
             code: "acp_error".to_string(),
             message: "agent reported an error".to_string(),
+            retry_after_secs: None,
         }),
         TerminationReason::TimedOut => EndCause::Stopped("Step deadline exceeded".to_string()),
     }
@@ -484,6 +485,7 @@ fn failure_cause(failure: &AcpFailure) -> EndCause {
                 Some(secs) => format!("{} (retry after {secs}s)", failure.message),
                 None => failure.message.clone(),
             },
+            retry_after_secs,
         })
     };
     match failure.termination() {
@@ -494,14 +496,27 @@ fn failure_cause(failure: &AcpFailure) -> EndCause {
             AcpFailureClass::RateLimited { retry_after_secs } => {
                 inference("rate_limited", retry_after_secs)
             }
+            AcpFailureClass::UsageLimit { retry_after_secs } => {
+                inference("usage_limit", retry_after_secs)
+            }
+            AcpFailureClass::ModelUnsupported => inference("model_not_found", None),
+            AcpFailureClass::ConfigurationRejected => inference("binding_rejected", None),
             AcpFailureClass::Overloaded { retry_after_secs } => {
                 inference("overloaded", retry_after_secs)
             }
             AcpFailureClass::Transient => inference("provider_error", None),
-            AcpFailureClass::CredentialRejected { .. }
-            | AcpFailureClass::Refusal
-            | AcpFailureClass::Timeout
-            | AcpFailureClass::Permanent => inference("acp_failure", None),
+            AcpFailureClass::CredentialRejected { kind } => match kind {
+                awaken_protocol_acp::CredentialKind::LoginRequired => {
+                    inference("login_required", None)
+                }
+                awaken_protocol_acp::CredentialKind::AuthenticationError
+                | awaken_protocol_acp::CredentialKind::SubscriptionDisabled => {
+                    inference("unauthorized", None)
+                }
+            },
+            AcpFailureClass::Refusal | AcpFailureClass::Timeout | AcpFailureClass::Permanent => {
+                inference("acp_failure", None)
+            }
         },
     }
 }
@@ -758,6 +773,12 @@ impl AcpRunExecutor {
         cleanup: &mut CleanupScope,
     ) -> Result<RunState> {
         verify_attempt_ownership(context.ownership.as_deref()).await?;
+        // Pre-spawn cancellation gate: if cancellation was already requested
+        // before spawning an external CLI process, finish cleanly without
+        // launching a subprocess.
+        if cancellation_requested(context) {
+            return finish_cancelled(context, &activation, permission_resume.as_ref()).await;
+        }
         // Wrapper acquisition completed during product startup. Per-run lifecycle
         // begins at launching and therefore never performs hidden network/package I/O.
         let scope = activation.thread_id.0.clone();
@@ -1108,6 +1129,33 @@ impl AcpRunExecutor {
                         ) =>
                 {
                     verify_attempt_ownership(context.ownership.as_deref()).await?;
+                    if cancellation_requested(context) {
+                        let disposition =
+                            RunDisposition::ended(run_id.clone(), EndCause::Cancelled);
+                        let state = disposition.state();
+                        commit(
+                            context,
+                            audit.drain(),
+                            resumed_permission
+                                .as_ref()
+                                .and_then(ResumedPermissionResolver::unconsumed_decision),
+                            &activation.thread_id,
+                            disposition,
+                            committed,
+                            run_state(
+                                context,
+                                &activation.thread_id,
+                                &run_usage,
+                                &model_ref,
+                                &backend_ref,
+                                acp_session_id.as_deref(),
+                                acp_runtime.as_ref(),
+                            )?,
+                            None,
+                        )
+                        .await?;
+                        return Ok(state);
+                    }
                     handshake_retry_used = true;
                     notify(
                         launch_sink,
@@ -1456,6 +1504,33 @@ impl AcpRunExecutor {
                     boundary::refuse_gap(context, gap).await?;
                     // Relaunch the CLI for the next Step (ACP is per-Step).
                     verify_attempt_ownership(context.ownership.as_deref()).await?;
+                    if cancellation_requested(context) {
+                        let disposition =
+                            RunDisposition::ended(run_id.clone(), EndCause::Cancelled);
+                        let state = disposition.state();
+                        commit(
+                            context,
+                            audit.drain(),
+                            resumed_permission
+                                .as_ref()
+                                .and_then(ResumedPermissionResolver::unconsumed_decision),
+                            &activation.thread_id,
+                            disposition,
+                            committed,
+                            run_state(
+                                context,
+                                &activation.thread_id,
+                                &run_usage,
+                                &model_ref,
+                                &backend_ref,
+                                acp_session_id.as_deref(),
+                                acp_runtime.as_ref(),
+                            )?,
+                            None,
+                        )
+                        .await?;
+                        return Ok(state);
+                    }
                     let (reopened_session, reopened_guard) =
                         match cleanup::open_guarded_session(source, &activation, context).await {
                             Ok(opened) => opened,
@@ -1621,7 +1696,7 @@ fn retryable_handshake_failure(
 /// it rather than re-deriving a weaker class from the flattened message string.
 fn classify_from_acp_error(err: &AcpError) -> AcpFailure {
     match err {
-        AcpError::HardLimit(failure) => failure.clone(),
+        AcpError::HardLimit(failure) | AcpError::StreamedFailure(failure) => failure.clone(),
         _ => classify_error(Stage::Prompt, &RawAcpError::message(err.to_string())),
     }
 }
@@ -2027,7 +2102,15 @@ pub use acp_cli::{ProcessSecretRequirement, ProviderConfigFile, ResolvedModel};
 pub use awaken_runtime_contract::resolved::{
     AcpMcpServer as McpServerConfig, AcpMcpTransport as McpTransport,
 };
-use commit::{commit, finish_failure};
+/// True when the attempt's cooperative cancellation token has already fired.
+pub(crate) fn cancellation_requested(context: &RuntimeRunContext) -> bool {
+    context
+        .cancellation
+        .as_ref()
+        .is_some_and(awaken_runtime_contract::CancellationToken::is_cancelled)
+}
+
+use commit::{commit, finish_cancelled, finish_failure};
 pub use instructions::{AcpInstructions, InstructionsFile, InstructionsPlacement};
 pub use permission::PermissionGrantObserver;
 use permission::{

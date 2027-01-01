@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from "vitest";
 import { EMPTY_LIVE_PREVIEW, projectManagedSessionRuntime } from "@awaken/managed-session-projection";
 import type { Environment, Session } from "../lib/api/types";
 import type { SessionLogPresentation } from "../lib/useSessionLog";
+import { SESSION_STREAM_POLICY, transitionSessionLivePhase, type SessionLiveEvent, type SessionLivePhase } from "../lib/session-view";
 
 const useQueryStub = vi.hoisted(() => vi.fn());
 const routeSearch = vi.hoisted(() => ({ value: "" }));
@@ -49,7 +50,7 @@ vi.mock("../components/session/SessionFiles", () => ({ default: () => null }));
 vi.mock("../components/session/SessionIntegrations", () => ({ default: () => null }));
 vi.mock("../components/session/SessionThreads", () => ({ default: () => null }));
 
-import SessionDetailSurface, { managedMoneyLabel, outcomeTone, sessionConfigDestinations, sessionEnvironmentName, sessionMcpPolicies, sessionRuntime, sessionSummaryRefetchInterval, withoutQuickstartProvenance } from "./session-detail";
+import SessionDetailSurface, { managedMoneyLabel, outcomeTone, sessionConfigDestinations, sessionDetailLiveStream, sessionEnvironmentName, sessionMcpPolicies, sessionRuntime, sessionSummaryRefetchInterval, withoutQuickstartProvenance } from "./session-detail";
 import { sessionEventSearch, sessionPrimaryView, sessionThreadSearch, sessionViewFromSearch, sessionViewSearch } from "../lib/session-view";
 
 function session(model: string): Session {
@@ -71,6 +72,7 @@ function session(model: string): Session {
       version: 1,
     },
     archived_at: null,
+    async_tools: { type: "disabled" },
     budget: null,
     created_at: "2026-01-01T00:00:00Z",
     environment_id: "env_default",
@@ -188,6 +190,102 @@ describe("Session detail transport presentation", () => {
     expect(sessionSummaryRefetchInterval("idle")).toBe(15_000);
     expect(sessionSummaryRefetchInterval("terminated")).toBe(15_000);
     expect(sessionSummaryRefetchInterval()).toBe(15_000);
+    // DT-OUTCOME-POLL: active ungraded Outcome keeps 2s refresh on non-terminated
+    // Sessions so verdicts appear promptly, but terminated stays at 15s.
+    expect(sessionSummaryRefetchInterval("idle", true)).toBe(2_000);
+    expect(sessionSummaryRefetchInterval("running", true)).toBe(2_000);
+    expect(sessionSummaryRefetchInterval("terminated", true)).toBe(15_000);
+    expect(sessionSummaryRefetchInterval(undefined, true)).toBe(2_000);
+  });
+
+  it("keeps SSE subscribed for every non-terminated Session without mount-time abort churn", () => {
+    // DT-LIVE-STREAM (Equivalence Partitioning + State Transitions):
+    expect(sessionDetailLiveStream(undefined)).toBe(false);
+    expect(sessionDetailLiveStream("idle")).toBe(true);
+    expect(sessionDetailLiveStream("running")).toBe(true);
+    expect(sessionDetailLiveStream("rescheduling")).toBe(true);
+    expect(sessionDetailLiveStream("future" as Session["status"])).toBe(true);
+    expect(sessionDetailLiveStream("terminated")).toBe(false);
+
+    const lifecycle = [undefined, "idle", "running", "idle", "terminated"] as const;
+    expect(lifecycle.map((s) => sessionDetailLiveStream(s))).toEqual([false, true, true, true, false]);
+    expect(([undefined, "terminated"] as const).map((s) => sessionDetailLiveStream(s))).toEqual([false, false]);
+
+    const idlePresentation: SessionLogPresentation = {
+      active: false,
+      admission: { canInterrupt: false, canResolveTools: false, canSendMessage: true },
+      needsRecovery: false,
+      pendingToolIds: new Set(),
+      phase: "idle",
+      sending: false,
+    };
+    for (const [status, expectedLive] of [
+      ["idle", true],
+      ["running", true],
+      ["rescheduling", true],
+      ["terminated", false],
+    ] as const) {
+      useSessionLogStub.mockClear();
+      renderSessionDetailWithPresentation(idlePresentation, null, null, status);
+      const opts = useSessionLogStub.mock.calls.at(-1)?.[2] as { live?: boolean; followLive?: boolean } | undefined;
+      expect(opts?.live).toBe(expectedLive);
+      expect(opts?.followLive).toBe(true);
+    }
+    useSessionLogStub.mockClear();
+    useQueryStub.mockImplementation(({ queryKey }: { queryKey: readonly unknown[] }) =>
+      queryKey[0] === "session-resource-manifest"
+        ? { data: { revision: 0, desired_revision: 0, applied_revision: 0, phase: "active", resources: [], inputs: [], skills: [], mutations: { files: true, replace_manifest: true, repository_credentials: true } }, error: null, refetch: vi.fn() }
+        : queryKey[0] === "session"
+        ? { data: undefined, error: null, refetch: vi.fn() }
+        : { data: { data: [] }, error: null, refetch: vi.fn() });
+    renderToStaticMarkup(createElement(SessionDetailSurface));
+    expect((useSessionLogStub.mock.calls.at(-1)?.[2] as { live?: boolean } | undefined)?.live).toBe(false);
+  });
+
+  it("enforces Session SSE lifecycle FSM invariants (zero mount churn, idle liveness, terminal close)", () => {
+    const runTrace = (events: readonly SessionLiveEvent[]) => {
+      let phase: SessionLivePhase = "loading";
+      const effects: string[] = [];
+      const phases: SessionLivePhase[] = [];
+      for (const event of events) {
+        const next = transitionSessionLivePhase(phase, event);
+        phase = next.phase;
+        phases.push(phase);
+        effects.push(next.effect);
+      }
+      return { phases, effects };
+    };
+
+    // Invariant 1: loading -> terminated NEVER opens SSE (zero 7ms abort churn).
+    expect(runTrace([{ type: "snapshot_loaded", status: "terminated" }])).toEqual({
+      phases: ["closed"],
+      effects: ["none"],
+    });
+
+    // Invariant 2: running -> idle -> running -> terminated opens once, stays subscribed on idle, closes once.
+    expect(runTrace([
+      { type: "snapshot_loaded", status: "running" },
+      { type: "status_changed", status: "idle" },
+      { type: "status_changed", status: "rescheduling" },
+      { type: "status_changed", status: "running" },
+      { type: "status_changed", status: "terminated" },
+    ])).toEqual({
+      phases: ["subscribed", "subscribed", "subscribed", "subscribed", "closed"],
+      effects: ["open_sse", "none", "none", "none", "close_sse"],
+    });
+
+    // Invariant 3: switching sessions resets to loading and closes prior live SSE.
+    expect(runTrace([
+      { type: "snapshot_loaded", status: "idle" },
+      { type: "reset" },
+      { type: "snapshot_loaded", status: "terminated" },
+    ])).toEqual({
+      phases: ["subscribed", "loading", "closed"],
+      effects: ["open_sse", "close_sse", "none"],
+    });
+
+    // Exhaustive policy table covers every protocol status explicitly.
+    expect(Object.keys(SESSION_STREAM_POLICY).sort()).toEqual(["idle", "rescheduling", "running", "terminated"]);
   });
   // Peer identity decision rule: a linked shared Transcript may have a React
   // peer installed by Cowork; this renderer and its hooks must still share the

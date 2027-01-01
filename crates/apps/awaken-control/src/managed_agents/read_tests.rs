@@ -555,3 +555,236 @@ async fn immutable_agent_reads_do_not_repeat_published_table_loads() {
         "R5 fail closed"
     );
 }
+
+#[test]
+fn protocol_endpoint_target_uses_frozen_publication_in_ordinary_and_governed_views() {
+    // DT-MODEL-PROJ (Equivalence Partitioning + Decision Table):
+    // Console UI model picker authors `ModelSelection::Target` with `protocol_endpoint_id: Some(...)`.
+    // | Rule | ModelSelection                           | Publication state   | Expected Managed model.id               |
+    // | T1   | Target(protocol_endpoint_id=Some)        | valid matched rev   | canonical published ref (both readers)  |
+    // | T2   | Target(protocol_endpoint_id=Some)        | broken route        | Err(Storage) fail-closed                |
+    // | T3   | Target(protocol_endpoint_id=Some)        | absent / stale rev  | Err(Invalid) fail-closed (no bare loss) |
+    // | T4   | Target(protocol_endpoint_id=None)        | valid matched rev   | preserves authored wire target          |
+    use awaken_executable_agent_contract::CanonicalPublishedModelReferenceProjector;
+    let projector = &CanonicalPublishedModelReferenceProjector;
+    let clock = awaken_time::system_clock();
+    let candidate = |route: &str| {
+        awaken_runtime_contract::resolved::ResolvedModelCandidate::try_brokered_provider(
+            awaken_runtime_contract::resolved::ModelBinding::parse(
+                "private-account",
+                "deepseek-chat-byok",
+                "genai",
+            )
+            .unwrap(),
+            "anthropic@2",
+            route,
+            "workspace",
+            awaken_runtime_contract::InferenceEndpoint {
+                adapter_kind: "anthropic".into(),
+                api_dialect: "anthropic_messages".into(),
+                base_url: "https://provider.example.invalid".into(),
+                upstream_model: "deepseek-chat-byok".into(),
+                processing_placement: None,
+            },
+        )
+        .unwrap()
+    };
+    let make_pub = |route| {
+        StoredPublication::published_at_revision(
+            awaken_runtime_contract::ExecutableAgentSnapshot::builder("ui-agent")
+                .resolved_model(candidate(route))
+                .build(),
+            "ui-agent",
+            3,
+            "workspace",
+        )
+    };
+    let valid = make_pub("ep-primary@1");
+    let broken = make_pub("opaque-without-revision");
+    let expected_public_id =
+        "deepseek-chat-byok;provider=anthropic;api=anthropic_messages;endpoint=ep-primary";
+
+    let ui_target: ModelSelection = serde_json::from_value(serde_json::json!({
+        "mode": "target",
+        "backend_ref": "genai",
+        "target": {
+            "model_id": "deepseek-chat-byok",
+            "provider_id": "anthropic",
+            "protocol_endpoint_id": "workspace:1:ws:anthropic.anthropic_messages",
+            "api_dialect": "anthropic_messages"
+        }
+    }))
+    .unwrap();
+    let revision = AgentConfigRevision {
+        config: AgentConfig {
+            id: "ui-agent".into(),
+            model_binding: ui_target,
+            ..Default::default()
+        },
+        revision: 3,
+        created_at_unix_ms: Some(1_000),
+        updated_at_unix_ms: Some(2_000),
+    };
+
+    // T1: valid matched publication projects identically in ordinary and governed views
+    let ordinary = project_revision_with_publication(
+        revision.clone(),
+        Some(&valid),
+        clock.as_ref(),
+        projector,
+    )
+    .unwrap();
+    let governed = project_catalog_entry(
+        awaken_agent_config::catalog_snapshot::AgentCatalogEntry {
+            head: revision.clone(),
+            published: None,
+            publication: Some(valid.clone()),
+        },
+        clock.as_ref(),
+        projector,
+    )
+    .unwrap();
+    assert_eq!(ordinary.model.id, expected_public_id, "T1 ordinary");
+    assert_eq!(governed.model.id, expected_public_id, "T1 governed");
+
+    // T2: broken publication fails closed with Storage
+    assert!(
+        matches!(
+            project_revision_with_publication(
+                revision.clone(),
+                Some(&broken),
+                clock.as_ref(),
+                projector
+            ),
+            Err(ManagedAgentError::Storage(_))
+        ),
+        "T2"
+    );
+
+    // T3: absent or stale publication fails closed with Invalid (never loses endpoint identity)
+    let mut stale = valid.clone();
+    stale.source_revision = 2;
+    for receipt in [None, Some(&stale)] {
+        assert!(
+            matches!(
+                project_revision_with_publication(
+                    revision.clone(),
+                    receipt,
+                    clock.as_ref(),
+                    projector
+                ),
+                Err(ManagedAgentError::Invalid(_))
+            ),
+            "T3"
+        );
+    }
+
+    // T4: authored Managed Target without protocol_endpoint_id preserves its authored wire id
+    let wire_target: ModelSelection = serde_json::from_value(serde_json::json!({
+        "mode": "target",
+        "backend_ref": "genai",
+        "target": {
+            "model_id": "deepseek-chat-byok",
+            "provider_id": "anthropic",
+            "api_dialect": "anthropic_messages"
+        }
+    }))
+    .unwrap();
+    let wire_revision = AgentConfigRevision {
+        config: AgentConfig {
+            id: "ui-agent".into(),
+            model_binding: wire_target,
+            ..Default::default()
+        },
+        revision: 3,
+        created_at_unix_ms: Some(1_000),
+        updated_at_unix_ms: Some(2_000),
+    };
+    assert_eq!(
+        project_revision_with_publication(wire_revision, Some(&valid), clock.as_ref(), projector)
+            .unwrap()
+            .model
+            .id,
+        "deepseek-chat-byok;provider=anthropic;api=anthropic_messages",
+        "T4 authored wire target preserved"
+    );
+}
+
+#[tokio::test]
+async fn list_excludes_archived_unprojectable_drafts_without_poisoning_workspace() {
+    // Regression guard: an archived unpublished Auto draft in the same workspace must not
+    // cause `GET /v1/agents?limit=100` (include_archived=false) to fail with HTTP 400.
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("config.sqlite");
+    let (plane, _catalog) = plane_with_catalog(path.to_str().unwrap()).await;
+    let repository = ConfigPlaneManagedAgentRepository::new(
+        plane.clone(),
+        "workspace-a",
+        awaken_time::system_clock(),
+    );
+
+    let published = repository
+        .create("workspace-a", create_params("healthy published agent"))
+        .await
+        .unwrap();
+    let scope = ScopeId::from("workspace-a");
+    let mut archived_auto = AgentConfig {
+        id: "archived-auto-draft".into(),
+        instructions: "draft".into(),
+        model_binding: ModelSelection::Auto,
+        ..Default::default()
+    };
+    archived_auto.name = Some("Archived Auto Draft".into());
+    plane
+        .put_if_revision(&scope, &archived_auto, 0)
+        .await
+        .unwrap();
+    archived_auto.archived_at = Some("2026-12-30T00:00:00Z".into());
+    plane
+        .archive_if_revision(&scope, &archived_auto, 1)
+        .await
+        .unwrap();
+
+    let listed = repository
+        .list(
+            "workspace-a",
+            &AgentListParams {
+                limit: Some(100),
+                include_archived: false,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("non-archived list must not be poisoned by archived unprojectable draft");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, published.id);
+}
+
+#[test]
+fn visible_managed_revision_typestate_enforces_filter_before_project() {
+    let active = AgentConfigRevision {
+        config: AgentConfig {
+            id: "active-agent".into(),
+            ..Default::default()
+        },
+        revision: 1,
+        created_at_unix_ms: Some(1_000),
+        updated_at_unix_ms: Some(1_000),
+    };
+    let archived = AgentConfigRevision {
+        config: AgentConfig {
+            id: "archived-agent".into(),
+            archived_at: Some("2026-12-30T00:00:00Z".into()),
+            model_binding: ModelSelection::Auto,
+            ..Default::default()
+        },
+        revision: 2,
+        created_at_unix_ms: Some(1_000),
+        updated_at_unix_ms: Some(2_000),
+    };
+
+    assert!(VisibleManagedRevision::admit(active.clone(), false).is_some());
+    assert!(VisibleManagedRevision::admit(active, true).is_some());
+    assert!(VisibleManagedRevision::admit(archived.clone(), false).is_none());
+    assert!(VisibleManagedRevision::admit(archived, true).is_some());
+}

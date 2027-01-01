@@ -29,7 +29,7 @@ decision tables.
 | C5 | Protocol not granted by token (e.g., `ag_ui` absent) | Refused before `fetch` (`agUiUrl()` & `authorizedFetch("/v1/ag-ui")`) |
 
 ### DT-E2E-CHAIN — End-to-End Browser Provider ↔ BFF Handler ↔ Awaken Mock
-- Verifies complete chain from `@awaken/client-auth` → `@awaken/server` `createClientTokenHandler` → `POST /v1/awaken/client-tokens` → `authorizedFetch` → silent renewal → `401` single-retry recovery.
+- Verifies complete chain from `@awaken/client-auth` → `@awaken/server` `createClientTokenHandler` → `POST /v1/awaken/client-sessions` & `/tokens` → `authorizedFetch` → silent renewal → `401` single-retry recovery.
 - Verifies `agUiAgentOptions()` and `aiSdkTransportOptions()` inject `authorizedFetch` so long-lived AG-UI and AI SDK sessions (>15 min) automatically renew without static header expiry, and verifies `readMessages()` + `stop()` receipt checking.
 
 ## Running

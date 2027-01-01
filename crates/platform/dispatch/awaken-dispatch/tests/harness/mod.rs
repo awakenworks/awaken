@@ -13,7 +13,7 @@
 //! store are supplied by each test (in-memory or Postgres), so this harness is
 //! storage-agnostic and shared by every suite.
 
-#![allow(dead_code)]
+#![allow(dead_code, unreachable_pub)]
 
 pub mod attempt_binding;
 pub mod attempt_retirement;
@@ -1461,36 +1461,6 @@ impl awaken_dispatch::Outbox for FlakyDispatchStore {
         self.observe_maintenance(maintenance::Operation::Relay, self.inner.relay())
             .await
     }
-}
-
-mod postgres_fixture;
-#[allow(unused_imports)] // The shared harness is compiled by each integration target.
-pub use postgres_fixture::*;
-use sqlx::postgres::PgPool;
-
-/// One SQL fixture for exhausted high-priority discovery, shared by semantic
-/// boundary tests and opt-in performance observations. The template retains
-/// each caller's placement requirements while Run and Thread ids stay unique.
-pub async fn seed_exhausted_candidate_prefix(
-    pool: &PgPool,
-    template: awaken_dispatch::RunDispatch,
-    count: i64,
-) {
-    let template = serde_json::to_value(template).expect("serializable candidate template");
-    sqlx::query(
-        "INSERT INTO runtime_dispatch (run_id, thread_id, request, status, priority, lease_epoch) \
-         SELECT 'incompatible-' || g, 'incompatible-thread-' || g, \
-                jsonb_set(jsonb_set($1::jsonb, '{activation,run_id}', \
-                    to_jsonb('incompatible-' || g)), '{activation,thread_id}', \
-                    to_jsonb('incompatible-thread-' || g)), 'pending', 100, \
-                9223372036854775807 \
-         FROM generate_series(1, $2::bigint) AS g",
-    )
-    .bind(sqlx::types::Json(&template))
-    .bind(count)
-    .execute(pool)
-    .await
-    .expect("seed exhausted exact claim epochs");
 }
 
 /// Shared spec for revision-guarded pending edit/retract (M3a): every backend

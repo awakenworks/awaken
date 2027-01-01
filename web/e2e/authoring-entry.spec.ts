@@ -94,7 +94,7 @@ for (const result of ["authoring", "other-agent", "unavailable"] as const) test(
     // AssistantPanel -> original FAB emitter supplies the required Workspace.
     // No generation is fabricated from the tool's prose result or UI epoch.
     await expect.poll(() => page.evaluate(() => (window as unknown as { __draftScopeEvents: unknown[] }).__draftScopeEvents))
-      .toContainEqual({ workspaceId: "default", id: state.draft.id, paths: [] });
+      .toContainEqual(expect.objectContaining({ workspaceId: "default", id: state.draft.id, paths: [], tool: "admin_draft_agent", sessionId: sid }));
     const assistant = page.locator('.assistant-fab-panel');
     await expect(assistant).toContainText("Create a customer follow-up Agent.");
     // DT-RAIL: the authoring Session link opens the global Console Assistant

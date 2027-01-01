@@ -37,13 +37,16 @@ export const FAKE_USAGE = {
 // ---- wire accessors: read the Anthropic request the way the neutral model read
 // the ChatRequest (system field, user text, tool-result count, images, tools). ----
 
-function blockText(content) {
+function blockText(content, separator = '') {
   if (typeof content === 'string') return content;
-  return (content ?? []).filter((b) => b.type === 'text').map((b) => b.text).join('');
+  return (content ?? []).filter((b) => b.type === 'text').map((b) => b.text).join(separator);
 }
 
 function systemText(parsed) {
-  return blockText(parsed.system);
+  // Anthropic prompt caching emits each distinct Role::System message as its own
+  // text block in the top-level `system` array. Join blocks with LF so line-oriented
+  // resource references (JSON file refs, AWK_* fields) stay separated on their own lines.
+  return blockText(parsed.system, '\n');
 }
 
 function exactMountedMemoryPath(parsed) {
@@ -705,7 +708,10 @@ export const BEHAVIORS = {
   delegating(parsed) {
     const requested = lastUserText(parsed);
     if (requested.includes('self-copy task')) return text('self copy: 42');
-    if (requested === 'Provide your advice for the primary agent now.') {
+    if (
+      requested === 'Provide your advice for the primary agent now.'
+      || requested === "Provide concise, actionable advice for the primary agent's immediate unresolved decision."
+    ) {
       return text('independent advisor advice: verify the durable evidence');
     }
     if (requested.includes('consult the advisor')) {

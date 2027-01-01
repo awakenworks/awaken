@@ -2,13 +2,15 @@
 // @formal surface requirement=session.lifecycle.session_state
 // @formal reason: Session detail queries and commands project durable Session state into browser
 // @formal reason: workflows.
-import { agentEditorPath } from "../lib/navigation/paths";
+import { agentEditorPath, hasSurface } from "../lib/navigation/paths";
+import { useConfigCapabilities } from "../lib/useConfigCapabilities";
 import { editorDestinationForPath } from "../components/agent/agent-editor-navigation";
 import { text as uiText, useTranslationUpdates, RichText as UiText } from "../i18n";
 import ApiProblemNotice from "../components/app/ApiProblemNotice";
 import { ArrowRight, Flag, Package, Pencil, Square } from "@awaken/ui/icons";
-import { InlineNotice, Button, Card, TabNav, TabNavItem } from "@awaken/ui";
-import { isManagedSessionActiveStatus } from "@awaken/managed-session-projection";
+import { Button, Card, InlineNotice, TabNav, TabNavItem } from "@awaken/ui/core";
+import { LiveActivityGlyph } from "@awaken/ui/glassbox";
+import { AgentTermHelp } from "../components/glassbox/AgentTermHelp";
 // Session detail: header actions (rename/archive/interrupt) + an
 // agent/properties aside around the shared TranscriptView. This surface owns
 // exactly one live SessionLog; header, chat, approvals, and trace consume it.
@@ -24,6 +26,7 @@ import { TranscriptView } from "../components/session/Transcript";
 import SessionFiles from "../components/session/SessionFiles";
 import SessionIntegrations from "../components/session/SessionIntegrations";
 import SessionThreads from "../components/session/SessionThreads";
+import SessionControlsPanel from "../components/session/SessionControlsPanel";
 import { Drawer, Modal, Pill, TechnicalId, TextField, useConfirm, useToast } from "../components/ui";
 import { PageHelp } from "../components/app/PageIntentHeader";
 import { api, ws } from "../lib/api/client";
@@ -36,7 +39,8 @@ import { sessionErrorText } from "../lib/session-log";
 import { useSessionLog } from "../lib/useSessionLog";
 import QuickstartIntegrateNotice from "../components/session/QuickstartIntegrateNotice";
 import SessionOutcomeDialog from "../components/session/SessionOutcomeDialog";
-import { sessionPrimaryView, sessionViewFromSearch, sessionViewSearch } from "../lib/session-view";
+import { sessionDetailLiveStream, sessionPrimaryView, sessionSummaryRefetchInterval, sessionViewFromSearch, sessionViewSearch } from "../lib/session-view";
+export { sessionDetailLiveStream, sessionSummaryRefetchInterval };
 import {
   type OutcomeDraft,
   activeOutcome,
@@ -101,9 +105,11 @@ export interface SessionConfigDestination {
 export function sessionConfigDestinations(
   workspaceId: string,
   agent: SessionAgent | undefined,
+  fromSessionId?: string,
 ): SessionConfigDestination[] {
   if (!agent?.id) return [];
-  const repairPath = (field: string) => agentEditorPath(workspaceId, agent.id, editorDestinationForPath(field).section);
+  const intent: Record<string, string> = fromSessionId ? { from: `session:${fromSessionId}` } : {};
+  const repairPath = (field: string) => agentEditorPath(workspaceId, agent.id, editorDestinationForPath(field).section, intent);
   const destinations: SessionConfigDestination[] = [
     { kind: "instructions", href: repairPath("system") },
   ];
@@ -140,19 +146,14 @@ export function withoutQuickstartProvenance(searchParams: URLSearchParams): URLS
   return next;
 }
 
-/** Refresh the authoritative aggregate promptly while it can still change.
- * Event truth never overrules a stale active aggregate; once settled, the
- * ordinary slower background refresh is enough for a reviewable Session. */
-export function sessionSummaryRefetchInterval(status?: Session["status"]): number {
-  return isManagedSessionActiveStatus(status) ? 2_000 : 15_000;
-}
-
 export default function SessionDetailSurface() {
   useTranslationUpdates();
   const app = useApp();
   const { ws: wsId = "default", sid = "" } = useParams();
   const [searchParams, setSearchParams] = useSearchParams();
   const fromQuickstart = searchParams.get("from") === "quickstart";
+  const capabilities = useConfigCapabilities();
+  const assistantAvailable = hasSurface(capabilities.data, "managed_runtime");
   const qc = useQueryClient();
   const confirm = useConfirm();
   const toast = useToast();
@@ -171,7 +172,10 @@ export default function SessionDetailSurface() {
   const session = useQuery({
     queryKey: ["session", wsId, sid],
     queryFn: () => api.get<Session>(base),
-    refetchInterval: (query) => sessionSummaryRefetchInterval(query.state.data?.status),
+    refetchInterval: (query) => sessionSummaryRefetchInterval(
+      query.state.data?.status,
+      Boolean(activeOutcome(query.state.data)),
+    ),
   });
   const executionEvidence = useSessionExecutionEvidence(base, {
     // Read once for frozen runtime provenance; only poll the full committed
@@ -185,12 +189,11 @@ export default function SessionDetailSurface() {
     staleTime: 30_000,
   });
   // One hook owns merge/reducer/admission, SSE, mutation identity, and pending
-  // transport state for every detail control and view. Keep SSE open while the
-  // session is loading or actively executing; close on idle/terminated sessions
-  // to avoid pointless reconnect/replay storms.
-  const sessionLive = session.data == null
-    || session.data.status === "running"
-    || session.data.status === "rescheduling";
+  // transport state for every detail control and view. Wait for the first
+  // aggregate status, then stay subscribed until the Session terminates so
+  // external SDK turns, Outcome revisions, and post-restart continuations
+  // stream live without mount-time abort churn.
+  const sessionLive = sessionDetailLiveStream(session.data?.status);
   const sessionLog = useSessionLog(base, eventsKey, {
     sessionStatus: session.data?.status,
     live: sessionLive,
@@ -202,7 +205,7 @@ export default function SessionDetailSurface() {
   const effectiveStatus = presentation.phase;
   const runtimeName = sessionRuntime(executionEvidence.data);
   const mcpPolicies = sessionMcpPolicies(session.data?.agent);
-  const configDestinations = sessionConfigDestinations(wsId, session.data?.agent);
+  const configDestinations = sessionConfigDestinations(wsId, session.data?.agent, sid || undefined);
   const environmentName = sessionEnvironmentName(
     session.data?.environment_id,
     environments.data?.data,
@@ -398,22 +401,32 @@ export default function SessionDetailSurface() {
             </div>
           </Card>
   </>;
+  const displayTitle = sessionDisplayTitle(session.data?.title, session.data?.agent.id, app.locale);
+  const statusLabel = uiText(
+    presentation.pendingToolIds.size > 0 && admission.canResolveTools ? "Needs your response" : presentation.sending ? "Sending request"
+      : presentation.needsRecovery ? "Status needs verification" : effectiveStatus === "rescheduling" ? "Waiting to resume"
+        : presentation.active ? "Agent is working" : effectiveStatus === "terminated" || effectiveStatus === "deleted" ? "Stopped"
+          : !session.data || effectiveStatus === "unknown" ? "Checking execution status" : "Ready for your next message",
+  );
   return (
     <>
       <div className="session-workbench-header">
-        <Link to={`/w/${wsId}/sessions`}>‹ {uiText("Sessions")}</Link>
-        <div className="session-title-block">
-          <div className="row" style={{ marginTop: 6 }}>
-            <h1 className="entity-title">
-              {sessionDisplayTitle(session.data?.title, session.data?.agent.id, app.locale)}
-            </h1>
-            {session.data?.archived_at && (
-              <Pill tone="neutral">
-                {uiText("archived")}
-              </Pill>
-            )}
+        <div className="session-title-line">
+          <Link className="session-back-link" to={`/w/${wsId}/sessions`}>‹ {uiText("Sessions")}</Link>
+          <h1 className="entity-title session-compact-title" title={displayTitle}>
+            {displayTitle}
+          </h1>
+          <div className="session-runtime-summary" data-phase={presentation.phase} aria-label={uiText("Execution status")}>
+            <LiveActivityGlyph active={presentation.active} stalled={presentation.needsRecovery} />
+            <Pill tone={presentation.pendingToolIds.size > 0 ? "warn" : presentation.active ? "agent" : "neutral"}>
+              {statusLabel}
+            </Pill>
+            {session.data?.archived_at && <Pill tone="neutral">{uiText("archived")}</Pill>}
+            {runtime.latestError ? <span className="err">{sessionErrorText(runtime.latestError)}</span> : null}
           </div>
-          <TechnicalId value={sid} />
+          <div className="session-id-chip">
+            <TechnicalId value={sid} />
+          </div>
         </div>
         <div className="session-header-actions">
           <details className="session-more-actions"><summary>{uiText("More actions")}</summary>
@@ -500,15 +513,6 @@ export default function SessionDetailSurface() {
         </InlineNotice>
       )}
 
-      <div className="session-runtime-summary" data-phase={presentation.phase} aria-label={uiText("Execution status")}>
-        <Pill tone={presentation.pendingToolIds.size > 0 ? "warn" : presentation.active ? "agent" : "neutral"}>
-          {uiText(presentation.pendingToolIds.size > 0 && admission.canResolveTools ? "Needs your response" : presentation.sending ? "Sending request"
-            : presentation.needsRecovery ? "Status needs verification" : effectiveStatus === "rescheduling" ? "Waiting to resume"
-              : presentation.active ? "Agent is working" : effectiveStatus === "terminated" || effectiveStatus === "deleted" ? "Stopped"
-                : !session.data || effectiveStatus === "unknown" ? "Checking execution status" : "Ready for your next message")}
-        </Pill>
-        {runtime.latestError ? <span className="err">{sessionErrorText(runtime.latestError)}</span> : null}
-      </div>
       <div className="session-detail-layout" data-view={primaryView}>
         <div className="session-detail-main">
           {session.error instanceof Error && <ApiProblemNotice error={session.error} />}
@@ -522,12 +526,22 @@ export default function SessionDetailSurface() {
                 render={<Link to={`?${sessionViewSearch(searchParams, tab.value)}`} />}>{tab.label}</TabNavItem>)}
             </TabNav>
             <nav className="session-inspection-nav" aria-label={uiText("Session details")}>
+              {session.data?.agent ? (
+                <span className="session-provenance-strip">
+                  <Pill tone="agent" title={session.data.agent.id}>{session.data.agent.name || session.data.agent.id}</Pill>
+                  {session.data.agent.version != null && <Pill tone="neutral">v{session.data.agent.version}</Pill>}
+                  <AgentTermHelp termKey="durable_session" />
+                </span>
+              ) : null}
+              <Link className="ui-button" data-variant="ghost" data-size="sm" aria-current={view === "controls" ? "page" : undefined}
+                to={`?${sessionViewSearch(searchParams, "controls")}`}>{uiText("Controls")}</Link>
               <Link className="ui-button" data-variant="ghost" data-size="sm" aria-current={view === "usage" ? "page" : undefined}
                 to={`?${sessionViewSearch(searchParams, "usage")}`}>{uiText("Results & usage")}</Link>
             </nav>
           </div>
           <div className="session-chat-pane" hidden={primaryView !== "chat"}><TranscriptView key={JSON.stringify([app.principalScopeKey, base])} sessionLog={sessionLog} draftKey={app.principalScopeKey ? JSON.stringify([app.principalScopeKey, base]) : undefined} inputBase={base} /></div>
-          {primaryView === "activity" && <SessionThreads base={base} workspaceId={wsId} log={sessionLog.log}
+          {primaryView === "activity" && <SessionThreads base={base} workspaceId={wsId} sessionId={sid} agentId={session.data?.agent.id}
+            assistantAvailable={assistantAvailable} log={sessionLog.log}
             loadError={sessionLog.loadError} selectedEventId={selectedEventId} />}
           {primaryView === "artifacts" && <SessionFiles sid={sid} />}
           {primaryView === "activity" && <>
@@ -537,6 +551,9 @@ export default function SessionDetailSurface() {
               <SessionIntegrations session={session.data} workspaceId={wsId} /></details>
           </>}
         </div>
+        {view === "controls" ? <Drawer title={uiText("Session controls")} onClose={() => setSearchParams(sessionViewSearch(searchParams, "chat"))}>
+          <SessionControlsPanel workspaceId={wsId} sessionId={sid} isTerminal={Boolean(session.data?.archived_at) || session.data?.status === "terminated"} />
+        </Drawer> : null}
         {view === "usage" ?
           <Drawer title={uiText("Results & usage")} onClose={() => setSearchParams(sessionViewSearch(searchParams, "chat"))}>
           {view === "usage" && (hasUsageEvidence ? (

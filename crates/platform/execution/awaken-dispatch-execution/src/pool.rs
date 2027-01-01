@@ -383,11 +383,116 @@ impl AdmissionState {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RetryExhaustedProbeOutcome {
+    Empty,
+    Recheck,
+}
+
+#[derive(Default)]
+struct RetryExhaustedFlightState {
+    next_generation: u64,
+    in_flight: Option<(
+        u64,
+        tokio::sync::watch::Receiver<Option<RetryExhaustedProbeOutcome>>,
+    )>,
+}
+
+/// Cancel-safe single-flight coalescer for `claim_retry_exhausted` probes
+/// across concurrent drain slots. When multiple slots wake on the same burst
+/// and no retry-exhausted runs exist, they share one probe; if a probe finds a
+/// retry-exhausted run or fails, waiting peers re-probe before claiming
+/// ordinary work so retry-exhausted terminalization keeps strict priority.
+#[derive(Default)]
+struct RetryExhaustedFlight {
+    state: awaken_sync::LeafLock<RetryExhaustedFlightState>,
+}
+
+impl RetryExhaustedFlight {
+    async fn run<T, E, Fut>(&self, mut probe: impl FnMut() -> Fut) -> Result<Option<T>, E>
+    where
+        Fut: std::future::Future<Output = Result<Option<T>, E>>,
+    {
+        enum ProbeRole {
+            Leader(
+                u64,
+                tokio::sync::watch::Sender<Option<RetryExhaustedProbeOutcome>>,
+            ),
+            Follower(tokio::sync::watch::Receiver<Option<RetryExhaustedProbeOutcome>>),
+        }
+
+        loop {
+            let role = {
+                let mut state = self.state.lock();
+                if let Some((_, rx)) = state.in_flight.as_ref() {
+                    ProbeRole::Follower(rx.clone())
+                } else {
+                    state.next_generation = state.next_generation.wrapping_add(1);
+                    let generation = state.next_generation;
+                    let (tx, rx) = tokio::sync::watch::channel(None);
+                    state.in_flight = Some((generation, rx));
+                    ProbeRole::Leader(generation, tx)
+                }
+            };
+            match role {
+                ProbeRole::Leader(generation, tx) => {
+                    let _cleanup = RetryExhaustedFlightGuard {
+                        flight: self,
+                        generation,
+                    };
+                    let result = probe().await;
+                    let broadcast = match &result {
+                        Ok(None) => RetryExhaustedProbeOutcome::Empty,
+                        Ok(Some(_)) | Err(_) => RetryExhaustedProbeOutcome::Recheck,
+                    };
+                    {
+                        let mut state = self.state.lock();
+                        if state
+                            .in_flight
+                            .as_ref()
+                            .is_some_and(|(current_gen, _)| *current_gen == generation)
+                        {
+                            state.in_flight = None;
+                        }
+                    }
+                    let _ = tx.send(Some(broadcast));
+                    return result;
+                }
+                ProbeRole::Follower(mut rx) => match rx.wait_for(|value| value.is_some()).await {
+                    Ok(guard) if *guard == Some(RetryExhaustedProbeOutcome::Empty) => {
+                        return Ok(None);
+                    }
+                    Ok(_) | Err(_) => continue,
+                },
+            }
+        }
+    }
+}
+
+struct RetryExhaustedFlightGuard<'a> {
+    flight: &'a RetryExhaustedFlight,
+    generation: u64,
+}
+
+impl Drop for RetryExhaustedFlightGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self.flight.state.lock();
+        if state
+            .in_flight
+            .as_ref()
+            .is_some_and(|(current_gen, _)| *current_gen == self.generation)
+        {
+            state.in_flight = None;
+        }
+    }
+}
+
 pub(crate) struct PoolAdmission {
     gate: tokio::sync::RwLock<AdmissionState>,
     shutdown: CancellationToken,
     error_gate: DrainErrorGate,
     execution_capacity: ExecutionCapacity,
+    retry_exhausted_flight: RetryExhaustedFlight,
     wake: Notify,
     max_attempts: u64,
 }
@@ -428,14 +533,44 @@ impl DrainErrorState {
 }
 
 #[derive(Default)]
-struct DrainErrorGate {
-    state: tokio::sync::Mutex<DrainErrorState>,
+struct DrainErrorGateInner {
+    state: awaken_sync::LeafLock<DrainErrorState>,
     changed: Notify,
+}
+
+#[derive(Default)]
+struct DrainErrorGate {
+    inner: Arc<DrainErrorGateInner>,
+}
+
+/// RAII ownership guard for the single pool-wide outage recovery probe.
+/// Dropping a probe (including via `tokio::select!` cancellation or task
+/// panic) synchronously releases `probe_in_flight` and wakes waiting drains,
+/// making probe-slot leakage unrepresentable.
+struct DrainProbeGuard {
+    inner: Arc<DrainErrorGateInner>,
+    token: SlotToken,
+}
+
+impl DrainProbeGuard {
+    fn release(&self) {
+        let mut state = self.inner.state.lock();
+        if state.release_probe(&self.token) {
+            drop(state);
+            self.inner.changed.notify_waiters();
+        }
+    }
+}
+
+impl Drop for DrainProbeGuard {
+    fn drop(&mut self) {
+        self.release();
+    }
 }
 
 enum DrainCycle {
     Healthy,
-    Probe(SlotToken),
+    Probe(DrainProbeGuard),
 }
 
 impl DrainErrorGate {
@@ -456,11 +591,11 @@ impl DrainErrorGate {
             // notify_waiters does not retain a permit for a future waiter.
             // Register before reading state so a probe that returns after the
             // read cannot strand every drain behind an already-open gate.
-            let changed = self.changed.notified();
+            let changed = self.inner.changed.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
             let delay = {
-                let mut state = self.state.lock().await;
+                let mut state = self.inner.state.lock();
                 if state.consecutive_errors == 0 {
                     debug_assert!(state.admit_cycle(false));
                     return Some(DrainCycle::Healthy);
@@ -470,12 +605,14 @@ impl DrainErrorGate {
                     .expect("an error state owns a retry deadline");
                 let now = awaken_time::mono::now();
                 if state.admit_cycle(now >= retry_not_before) {
-                    return Some(DrainCycle::Probe(
-                        state
-                            .probe_in_flight
-                            .clone()
-                            .expect("admitted recovery probe"),
-                    ));
+                    let token = state
+                        .probe_in_flight
+                        .clone()
+                        .expect("admitted recovery probe");
+                    return Some(DrainCycle::Probe(DrainProbeGuard {
+                        inner: self.inner.clone(),
+                        token,
+                    }));
                 }
                 state
                     .probe_in_flight
@@ -500,36 +637,31 @@ impl DrainErrorGate {
     /// Queue recovery probes end before long-running execution. Keep the error
     /// count/deadline until settlement so repeated drive failures still back off.
     /// Arc identity cannot be reused while a delayed cycle retains its token.
-    async fn release_probe(&self, cycle: &DrainCycle) {
-        let DrainCycle::Probe(probe) = cycle else {
-            return;
-        };
-        let mut state = self.state.lock().await;
-        if state.release_probe(probe) {
-            drop(state);
-            self.changed.notify_waiters();
+    fn release_probe(&self, cycle: &DrainCycle) {
+        if let DrainCycle::Probe(guard) = cycle {
+            guard.release();
         }
     }
 
-    async fn record_success(&self) {
-        let mut state = self.state.lock().await;
+    fn record_success(&self) {
+        let mut state = self.inner.state.lock();
         if state.consecutive_errors == 0 && state.probe_in_flight.is_none() {
             return;
         }
         *state = DrainErrorState::default();
         drop(state);
-        self.changed.notify_waiters();
+        self.inner.changed.notify_waiters();
     }
 
-    async fn record_failure(&self) -> (u32, Duration) {
-        let mut state = self.state.lock().await;
+    fn record_failure(&self) -> (u32, Duration) {
+        let mut state = self.inner.state.lock();
         state.consecutive_errors = state.consecutive_errors.saturating_add(1);
         let delay = drain_error_backoff(state.consecutive_errors);
         state.retry_not_before = Some(awaken_time::mono::now() + delay);
         state.probe_in_flight = None;
         let consecutive_errors = state.consecutive_errors;
         drop(state);
-        self.changed.notify_waiters();
+        self.inner.changed.notify_waiters();
         (consecutive_errors, delay)
     }
 }
@@ -547,6 +679,7 @@ impl PoolAdmission {
             shutdown: CancellationToken::new(),
             error_gate: DrainErrorGate::default(),
             execution_capacity: ExecutionCapacity::default(),
+            retry_exhausted_flight: RetryExhaustedFlight::default(),
             wake: Notify::new(),
             max_attempts,
         }
@@ -1014,7 +1147,7 @@ async fn drain_loop<S: Dispatch + 'static>(
         .await
         {
             Ok(true) => {
-                admission.error_gate.record_success().await;
+                admission.error_gate.record_success();
                 // A successful drive can make a same-Thread or same-Session
                 // successor eligible only at settlement. Any permit published
                 // while the predecessor was live may already have been consumed
@@ -1027,31 +1160,49 @@ async fn drain_loop<S: Dispatch + 'static>(
                 admission.wake.notify_one();
                 continue;
             }
-            Ok(false) => admission.error_gate.record_success().await,
+            Ok(false) => admission.error_gate.record_success(),
             // A store/drive error is transient — the next tick retries — so log it
             // and back off rather than kill the task. A stale owner's rejected
             // commit (terminal-is-final fence) never reaches here: `drive_claimed`
             // absorbs it as an already-done settle, so this only fires on genuine
             // faults.
             Err(failure) => {
-                let (error, retry_after, shared_fault) = match failure {
-                    ClaimAndDriveFailure::ClaimDeferred(error, delay) => {
-                        (error, Some(delay), false)
+                let (error, retry_after, shared_fault, deferred_claim) = match failure {
+                    ClaimAndDriveFailure::ClaimDeferred(error, delay, context) => {
+                        (error, Some(delay), false, Some(context))
                     }
-                    ClaimAndDriveFailure::FaultDeferred(error, delay) => (error, Some(delay), true),
-                    ClaimAndDriveFailure::Fault(error) => (error, None, true),
+                    ClaimAndDriveFailure::FaultDeferred(error, delay) => {
+                        (error, Some(delay), true, None)
+                    }
+                    ClaimAndDriveFailure::Fault(error) => (error, None, true, None),
                 };
                 if shared_fault {
-                    let (consecutive_errors, delay) = admission.error_gate.record_failure().await;
+                    let (consecutive_errors, delay) = admission.error_gate.record_failure();
                     tracing::warn!(owner = %owner, error = %error, consecutive_errors,
                         retry_delay_ms = delay.as_millis(), "drain tick failed; retrying");
                 } else {
                     // Request-local pressure releases a prior recovery probe,
                     // so unrelated claims can run without a pool-wide delay.
-                    admission.error_gate.record_success().await;
-                    tracing::warn!(owner = %owner, error = %error,
-                        retry_delay_ms = retry_after.map(|delay| delay.as_millis()),
-                        "request-local dispatch retry deferred");
+                    admission.error_gate.record_success();
+                    if let Some(context) = deferred_claim
+                        && is_blocked_predecessor_error(&error)
+                        && context.claim.epoch >= BLOCKED_PREDECESSOR_HINT_ATTEMPT
+                    {
+                        tracing::warn!(
+                            owner = %owner,
+                            run_id = %context.claim.run_id.0,
+                            thread_id = %context.thread_id.0,
+                            epoch = context.claim.epoch,
+                            error = %error,
+                            retry_delay_ms = retry_after.map(|delay| delay.as_millis()),
+                            hint = "predecessor physical attempt remains unconfirmed; if the owning worker is dead and effects can remain Indeterminate, retire it via POST /v1/durable/threads/{thread}/runs/{run_id}/retire-quarantined-attempt",
+                            "request-local dispatch retry deferred (escalated blocked-predecessor backoff)"
+                        );
+                    } else {
+                        tracing::warn!(owner = %owner, error = %error,
+                            retry_delay_ms = retry_after.map(|delay| delay.as_millis()),
+                            "request-local dispatch retry deferred");
+                    }
                 }
                 admission.wake.notify_one();
                 if let Some(retry_after) = retry_after {
@@ -1098,11 +1249,16 @@ fn retry_deadline_blocks_repeated_cancellation_until_due() {
     assert!(retry_deadline_is_due(Some(10), 10));
 }
 
+struct DeferredClaimContext {
+    claim: crate::RunClaim,
+    thread_id: ThreadId,
+}
+
 /// Private pool control-flow classification. Resolution deferral is deliberately
 /// not added to the public Managed Agents or run-ingress error schema: callers
 /// keep seeing the established API while the drain loop avoids global backoff.
 enum ClaimAndDriveFailure {
-    ClaimDeferred(Error, Duration),
+    ClaimDeferred(Error, Duration, DeferredClaimContext),
     FaultDeferred(Error, Duration),
     Fault(Error),
 }
@@ -1121,10 +1277,62 @@ fn drain_error_backoff(consecutive_errors: u32) -> Duration {
     )
 }
 
+/// Attempt threshold after which a blocked predecessor physical quiescence wait
+/// emits an explicit operator quarantine hint alongside its escalated backoff.
+pub(crate) const BLOCKED_PREDECESSOR_HINT_ATTEMPT: u64 = 6;
+
 /// The claim epoch is already the durable count of claims of this exact Run.
 /// Reuse its fence rather than adding a second retry counter or queue.
 pub(crate) fn claim_failure_backoff(epoch: u64) -> Duration {
     bounded_exponential_backoff(Duration::from_millis(250), Duration::from_secs(30), epoch)
+}
+
+/// Escalated backoff for permanently blocked predecessor physical quiescence
+/// waits (for example, an opaque external CLI or legacy unbound slot whose
+/// owning Worker disappeared). Matches ordinary `claim_failure_backoff` at low
+/// attempts so transient closure stays prompt, then escalates exponentially up
+/// to 15 minutes (`900_000 ms`) to avoid hammering storage and logs every 30s.
+pub(crate) fn blocked_predecessor_retry_backoff(attempt: u64) -> Duration {
+    bounded_exponential_backoff(
+        Duration::from_millis(250),
+        Duration::from_secs(900),
+        attempt,
+    )
+}
+
+pub(crate) fn is_blocked_predecessor_error(error: &Error) -> bool {
+    match error {
+        Error::SettlementObservationPending(message) => {
+            message.contains("predecessor physical quiescence")
+        }
+        Error::ResolutionNotReady(not_ready) => not_ready
+            .reason()
+            .contains("predecessor physical quiescence"),
+        _ => false,
+    }
+}
+
+/// Permanently or long-stalled Session realization readiness waits (e.g. a
+/// queued dispatch row whose Session is not in a realizable phase) should keep
+/// prompt low-epoch retries for normal startup, then escalate up to 15 minutes
+/// so stale rows do not contend for SQLite write locks every 30s indefinitely.
+pub(crate) fn is_stalled_session_realization_error(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::ResolutionNotReady(not_ready)
+            if not_ready.reason().contains("waiting for Session realization")
+                || not_ready
+                    .reason()
+                    .contains("Session is not ready for this realization phase")
+    )
+}
+
+pub(crate) fn claim_retry_backoff(error: &Error, claim: &crate::RunClaim) -> Duration {
+    if is_blocked_predecessor_error(error) || is_stalled_session_realization_error(error) {
+        blocked_predecessor_retry_backoff(claim.epoch)
+    } else {
+        claim_failure_backoff(claim.epoch)
+    }
 }
 
 fn claim_failure_is_request_local(error: &Error) -> bool {
@@ -1219,6 +1427,34 @@ mod drain_error_proofs {
             assert_eq!(delay, Duration::from_secs(5));
         }
     }
+
+    /// @obligation run_ingress.pool_retry_gate_admits_one_probe_and_uses_bounded_monotonic_backoff
+    /// @kani default-features=false
+    #[kani::proof]
+    fn dropped_probe_guard_restores_liveness_and_preserves_backoff() {
+        let consecutive_errors: u32 = kani::any();
+        kani::assume(consecutive_errors > 0);
+        let mut state = DrainErrorState {
+            consecutive_errors,
+            retry_not_before: None,
+            probe_in_flight: None,
+        };
+        assert!(state.admit_cycle(true));
+        let token = state.probe_in_flight.clone().unwrap();
+        assert!(!state.admit_cycle(true));
+        // RAII Drop on `DrainProbeGuard` unconditionally invokes
+        // `state.release_probe(&token)` without touching `consecutive_errors`
+        // or `retry_not_before`; afterwards, the gate MUST immediately admit a
+        // replacement probe when due and retain backoff history.
+        assert!(state.release_probe(&token));
+        assert!(state.probe_in_flight.is_none());
+        assert_eq!(state.consecutive_errors, consecutive_errors);
+        assert!(state.admit_cycle(true));
+        // Double-release (explicit `release_probe` followed by `Drop`) is a
+        // safe no-op that can never disturb the successor probe.
+        assert!(!state.release_probe(&token));
+        assert!(state.probe_in_flight.is_some());
+    }
 }
 
 /// Convert the external/cross-node wake plus the fallback timer into one
@@ -1249,6 +1485,18 @@ async fn wake_coordinator_loop(
     }
 }
 
+async fn claim_retry_exhausted_coalesced<S: Dispatch + 'static>(
+    store: &Arc<S>,
+    admission: &PoolAdmission,
+    owner: &str,
+    lease_ms: u64,
+) -> Result<Option<awaken_dispatch_contract::Claimed>, awaken_dispatch_contract::DispatchError> {
+    admission
+        .retry_exhausted_flight
+        .run(|| store.claim_retry_exhausted(owner, lease_ms, admission.max_attempts))
+        .await
+}
+
 /// Claim one runnable dispatch from the shared queue and drive it on the worker
 /// that owns its thread. Returns whether a run was claimed. On settle, notifies the
 /// [`CompletionSink`] so a foreground waiter wakes by event, not by poll.
@@ -1269,8 +1517,7 @@ async fn claim_and_drive<S: Dispatch + 'static>(
         if !gate.accepts_claim() {
             return Ok(false);
         }
-        if let Some(claimed) = store
-            .claim_retry_exhausted(owner, lease_ms, admission.max_attempts)
+        if let Some(claimed) = claim_retry_exhausted_coalesced(store, admission, owner, lease_ms)
             .await
             .map_err(Error::from)?
         {
@@ -1292,10 +1539,17 @@ async fn claim_and_drive<S: Dispatch + 'static>(
     let Some(claimed) = claimed else {
         return Ok(false);
     };
+    if matches!(cycle, DrainCycle::Healthy) {
+        // Hand a claim permit to the next idle drain slot before session
+        // realization begins so concurrent sessions realize and execute in
+        // parallel instead of ramping up 1 -> 2 -> 4 behind resolution I/O.
+        // Outage recovery probes stay serialized until `release_probe`.
+        admission.wake.notify_one();
+    }
     // Session resolution can create/adopt a sandbox and materialize credentials
     // before `drive_claimed` installs its guard. Renew from queue exit onward.
     let claim = crate::RunClaim::from(&claimed.lease);
-    let retry_after = claim_failure_backoff(claim.epoch);
+    let thread_id = claimed.request.thread_id().clone();
     let claim_renewal = renew_claim_while_active(store.clone(), &claim, lease_ms);
     // Route to the runtime that owns this run's thread, then drive+settle there.
     // The resolved worker shares this store and owner, so the settle it performs
@@ -1308,7 +1562,7 @@ async fn claim_and_drive<S: Dispatch + 'static>(
         // Retry exhaustion is never execution resolution. Every pool and remote
         // path calls the same Worker terminal method through this resolver seam;
         // a failure leaves the exact claim leased for later re-claim.
-        admission.error_gate.release_probe(cycle).await;
+        admission.error_gate.release_probe(cycle);
         admission.wake.notify_one();
         match resolve_claimed_worker(store, resolver, &claimed, true).await {
             Ok(worker) => worker.terminalize_retry_exhausted(&claimed).await,
@@ -1321,7 +1575,7 @@ async fn claim_and_drive<S: Dispatch + 'static>(
                 // Only now hand a permit to a peer: notifying before resolution
                 // would let a temporarily inadmissible head item hot-loop and starve
                 // later runnable work.
-                admission.error_gate.release_probe(cycle).await;
+                admission.error_gate.release_probe(cycle);
                 admission.wake.notify_one();
                 let result = worker
                     .drive_claimed_with_cancellation(
@@ -1340,7 +1594,7 @@ async fn claim_and_drive<S: Dispatch + 'static>(
                     .await
             }
             Err(error) => {
-                let retry_after = error.retry_after(retry_after);
+                let retry_after = error.retry_after(claim_retry_backoff(&error, &claim));
                 release_failed_claim(
                     store.as_ref(),
                     &claim,
@@ -1349,7 +1603,11 @@ async fn claim_and_drive<S: Dispatch + 'static>(
                     &error,
                 )
                 .await?;
-                return Err(ClaimAndDriveFailure::ClaimDeferred(error, retry_after));
+                return Err(ClaimAndDriveFailure::ClaimDeferred(
+                    error,
+                    retry_after,
+                    DeferredClaimContext { claim, thread_id },
+                ));
             }
         }
     };
@@ -1362,7 +1620,7 @@ async fn claim_and_drive<S: Dispatch + 'static>(
             // attempt spends one attempt of the retry budget. A stale claim is
             // fenced by the same store operation.
             let request_local = claim_failure_is_request_local(&error);
-            let retry_after = error.retry_after(retry_after);
+            let retry_after = error.retry_after(claim_retry_backoff(&error, &claim));
             release_failed_claim(
                 store.as_ref(),
                 &claim,
@@ -1372,7 +1630,11 @@ async fn claim_and_drive<S: Dispatch + 'static>(
             )
             .await?;
             return Err(if request_local {
-                ClaimAndDriveFailure::ClaimDeferred(error, retry_after)
+                ClaimAndDriveFailure::ClaimDeferred(
+                    error,
+                    retry_after,
+                    DeferredClaimContext { claim, thread_id },
+                )
             } else {
                 ClaimAndDriveFailure::FaultDeferred(error, retry_after)
             });
@@ -1755,6 +2017,90 @@ mod in_flight_tests {
     }
 
     #[test]
+    fn blocked_predecessor_waits_escalate_past_30s_and_cap_at_15_minutes() {
+        // Causes: C1 low epochs (0..=7) on blocked predecessor wait; C2 high
+        // epochs (8..=13, 148, 2850, u64::MAX); C3 ordinary transient errors
+        // vs predecessor physical quiescence waits.
+        // Effects: E1 low epochs remain identical to ordinary backoff; E2 high
+        // epochs escalate exponentially to 900s (15 min) without overflow;
+        // E3 ordinary errors stay capped at 30s.
+        for epoch in 0..=7 {
+            assert_eq!(
+                blocked_predecessor_retry_backoff(epoch),
+                claim_failure_backoff(epoch),
+                "low epoch={epoch} preserves prompt transient retry"
+            );
+        }
+        for (epoch, expected) in [
+            (8, Duration::from_secs(32)),
+            (9, Duration::from_secs(64)),
+            (10, Duration::from_secs(128)),
+            (11, Duration::from_secs(256)),
+            (12, Duration::from_secs(512)),
+            (13, Duration::from_secs(900)),
+            (148, Duration::from_secs(900)),
+            (2850, Duration::from_secs(900)),
+            (u64::MAX, Duration::from_secs(900)),
+        ] {
+            assert_eq!(
+                blocked_predecessor_retry_backoff(epoch),
+                expected,
+                "escalated epoch={epoch}"
+            );
+        }
+
+        let blocked_settle = Error::SettlementObservationPending(
+            "Session boundary is waiting for predecessor physical quiescence".into(),
+        );
+        let blocked_resolution =
+            Error::ResolutionNotReady("waiting for predecessor physical quiescence".into());
+        let stalled_realization = Error::ResolutionNotReady(
+            "run session-event-run-1 is waiting for Session realization: claimed Session control failed: Session is not ready for this realization phase"
+                .into(),
+        );
+        let ordinary_pending =
+            Error::SettlementObservationPending("temporary coordinator lag".into());
+        let ordinary_conflict = Error::Dispatch(crate::DispatchError::Conflict("stale".into()));
+
+        let low_claim = crate::RunClaim {
+            run_id: RunId("run-stalled".into()),
+            owner: "worker-a".into(),
+            epoch: 1,
+        };
+        let high_claim = crate::RunClaim {
+            run_id: RunId("run-blocked".into()),
+            owner: "worker-a".into(),
+            epoch: 148,
+        };
+        assert_eq!(
+            claim_retry_backoff(&stalled_realization, &low_claim),
+            Duration::from_millis(250),
+            "low-epoch realization waits stay prompt"
+        );
+        assert_eq!(
+            claim_retry_backoff(&stalled_realization, &high_claim),
+            Duration::from_secs(900),
+            "stalled realization waits escalate to 15m instead of hammering SQLite every 30s"
+        );
+        assert_eq!(
+            claim_retry_backoff(&blocked_settle, &high_claim),
+            Duration::from_secs(900)
+        );
+        assert_eq!(
+            claim_retry_backoff(&blocked_resolution, &high_claim),
+            Duration::from_secs(900)
+        );
+        assert_eq!(
+            claim_retry_backoff(&ordinary_pending, &high_claim),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            claim_retry_backoff(&ordinary_conflict, &high_claim),
+            Duration::from_secs(30)
+        );
+    }
+
+    #[test]
     fn failed_claims_preserve_request_local_and_shared_fault_boundaries() {
         // Causes: C1 exact stale claim; C2 pending Session projection; C3
         // unavailable shared store; C4 general execution fault. Effects: E1
@@ -1789,7 +2135,7 @@ mod in_flight_tests {
         // fixed wall-clock sleeps must not decide the test's outcome.
         let gate = DrainErrorGate::default();
         let shutdown = CancellationToken::new();
-        let (errors, delay) = gate.record_failure().await;
+        let (errors, delay) = gate.record_failure();
         assert_eq!(errors, 1);
         let first = gate.wait_cycle(&shutdown);
         let second = gate.wait_cycle(&shutdown);
@@ -1801,10 +2147,9 @@ mod in_flight_tests {
         })
         .await;
         tokio::time::advance(delay).await;
-        assert!(
-            first.await.is_some(),
-            "one pool-wide probe owns recovery authority"
-        );
+        let first_cycle = first
+            .await
+            .expect("one pool-wide probe owns recovery authority");
         poll_fn(|cx| {
             assert!(second.as_mut().poll(cx).is_pending());
             Poll::Ready(())
@@ -1815,6 +2160,49 @@ mod in_flight_tests {
             second.await.is_none(),
             "shutdown releases the blocked sibling"
         );
+        drop(first_cycle);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_or_dropped_recovery_probe_immediately_unblocks_sibling_drain() {
+        use std::future::{Future, poll_fn};
+        use std::task::Poll;
+
+        // Liveness under cancellation/panic: dropping `DrainCycle::Probe`
+        // (without ever calling `release_probe`, `record_success`, or
+        // `record_failure`) must synchronously free `probe_in_flight` and wake
+        // a parked sibling drain while retaining outage backoff state.
+        let gate = DrainErrorGate::default();
+        let shutdown = CancellationToken::new();
+        let (errors, delay) = gate.record_failure();
+        assert_eq!(errors, 1);
+        tokio::time::advance(delay).await;
+
+        let first = gate.wait_cycle(&shutdown).await.unwrap();
+        assert!(matches!(first, DrainCycle::Probe(_)));
+        let sibling = gate.wait_cycle(&shutdown);
+        tokio::pin!(sibling);
+        poll_fn(|cx| {
+            assert!(sibling.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+
+        // Simulate `tokio::select!` cancellation or task unwind dropping the probe.
+        drop(first);
+
+        let replacement = tokio::time::timeout(Duration::from_secs(1), sibling)
+            .await
+            .expect("dropping a cancelled probe must synchronously wake waiting drains")
+            .expect("sibling acquires the replacement recovery probe");
+        assert!(matches!(replacement, DrainCycle::Probe(_)));
+        assert_eq!(
+            gate.inner.state.lock().consecutive_errors,
+            1,
+            "probe cancellation must not erase outage backoff state"
+        );
+        drop(replacement);
+        assert!(gate.inner.state.lock().probe_in_flight.is_none());
     }
 
     #[tokio::test(start_paused = true)]
@@ -1825,30 +2213,30 @@ mod in_flight_tests {
         // C4 retains exponential backoff rather than restarting at 100ms.
         let gate = DrainErrorGate::default();
         let shutdown = CancellationToken::new();
-        let (_, delay) = gate.record_failure().await;
+        let (_, delay) = gate.record_failure();
         tokio::time::advance(delay).await;
         let first = gate.wait_cycle(&shutdown).await.unwrap();
-        let deadline = gate.state.lock().await.retry_not_before;
-        gate.release_probe(&first).await;
+        let deadline = gate.inner.state.lock().retry_not_before;
+        gate.release_probe(&first);
         {
-            let state = gate.state.lock().await;
+            let state = gate.inner.state.lock();
             assert!(state.probe_in_flight.is_none());
             assert_eq!(state.consecutive_errors, 1);
             assert_eq!(state.retry_not_before, deadline);
         }
         let second = gate.wait_cycle(&shutdown).await.unwrap();
-        gate.release_probe(&DrainCycle::Healthy).await;
-        gate.release_probe(&first).await;
-        assert!(gate.state.lock().await.probe_in_flight.is_some());
-        gate.release_probe(&second).await;
-        assert_eq!(gate.record_failure().await, (2, Duration::from_millis(200)));
+        gate.release_probe(&DrainCycle::Healthy);
+        gate.release_probe(&first);
+        assert!(gate.inner.state.lock().probe_in_flight.is_some());
+        gate.release_probe(&second);
+        assert_eq!(gate.record_failure(), (2, Duration::from_millis(200)));
         tokio::time::advance(Duration::from_millis(200)).await;
         let third = gate.wait_cycle(&shutdown).await.unwrap();
-        gate.release_probe(&second).await;
-        assert!(gate.state.lock().await.probe_in_flight.is_some());
-        gate.release_probe(&third).await;
-        gate.record_success().await;
-        assert_eq!(gate.state.lock().await.consecutive_errors, 0);
+        gate.release_probe(&second);
+        assert!(gate.inner.state.lock().probe_in_flight.is_some());
+        gate.release_probe(&third);
+        gate.record_success();
+        assert_eq!(gate.inner.state.lock().consecutive_errors, 0);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1859,19 +2247,16 @@ mod in_flight_tests {
         // wall-clock polling, cancellation, model call, or new dispatch input.
         let gate = DrainErrorGate::default();
         let shutdown = CancellationToken::new();
-        gate.record_failure().await;
-        gate.state.lock().await.probe_in_flight = Some(SlotToken::mint());
+        gate.record_failure();
+        gate.inner.state.lock().probe_in_flight = Some(SlotToken::mint());
         let mut observed = false;
         let waiter = gate.wait_cycle_observed(&shutdown, || {
             assert!(!observed, "the reopened gate must admit on the next check");
             observed = true;
             // Same state transition and broadcast as record_success, performed
             // synchronously at the otherwise cross-thread race boundary.
-            *gate
-                .state
-                .try_lock()
-                .expect("observation released the mutex") = DrainErrorState::default();
-            gate.changed.notify_waiters();
+            *gate.inner.state.lock() = DrainErrorState::default();
+            gate.inner.changed.notify_waiters();
         });
         assert!(
             tokio::time::timeout(Duration::from_secs(1), waiter)
@@ -2225,5 +2610,276 @@ mod exhaustive {
                 assert_eq!(drained.transition(command), drained);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn retry_exhausted_flight_coalesces_empty_rechecks_on_some_and_err_and_survives_cancel() {
+        use std::collections::VecDeque;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // 1. 16 concurrent callers coalesce on Ok(None) into a single probe.
+        let flight = Arc::new(RetryExhaustedFlight::default());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+
+        let mut handles = Vec::with_capacity(16);
+        for _ in 0..16 {
+            let flight = Arc::clone(&flight);
+            let calls = Arc::clone(&calls);
+            let started = Arc::clone(&started);
+            let release = Arc::clone(&release);
+            handles.push(tokio::spawn(async move {
+                flight
+                    .run(|| {
+                        let calls = Arc::clone(&calls);
+                        let started = Arc::clone(&started);
+                        let release = Arc::clone(&release);
+                        async move {
+                            calls.fetch_add(1, Ordering::SeqCst);
+                            started.notify_one();
+                            tokio::time::timeout(Duration::from_secs(5), release.notified())
+                                .await
+                                .expect("coalesce release signal");
+                            Ok::<Option<u32>, &'static str>(None)
+                        }
+                    })
+                    .await
+            }));
+        }
+        tokio::time::timeout(Duration::from_secs(5), started.notified())
+            .await
+            .expect("coalesce leader entered probe");
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        release.notify_waiters();
+        for handle in handles {
+            assert_eq!(handle.await.unwrap(), Ok(None));
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // 2. Two retry-exhausted items: Leader 1 claims item 1 -> Recheck ->
+        // Leader 2 claims item 2 -> Recheck -> remaining peers coalesce on None.
+        let queue = Arc::new(awaken_sync::LeafLock::new(VecDeque::from([
+            Ok::<Option<u32>, &'static str>(Some(101)),
+            Ok(Some(202)),
+            Ok(None),
+        ])));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let gate = Arc::new(Notify::new());
+        let first_started = Arc::new(Notify::new());
+        let mut handles = Vec::with_capacity(4);
+        for _ in 0..4 {
+            let flight = Arc::clone(&flight);
+            let queue = Arc::clone(&queue);
+            let calls = Arc::clone(&calls);
+            let gate = Arc::clone(&gate);
+            let first_started = Arc::clone(&first_started);
+            handles.push(tokio::spawn(async move {
+                flight
+                    .run(|| {
+                        let queue = Arc::clone(&queue);
+                        let calls = Arc::clone(&calls);
+                        let gate = Arc::clone(&gate);
+                        let first_started = Arc::clone(&first_started);
+                        async move {
+                            let call_num = calls.fetch_add(1, Ordering::SeqCst);
+                            if call_num == 0 {
+                                first_started.notify_one();
+                                tokio::time::timeout(Duration::from_secs(5), gate.notified())
+                                    .await
+                                    .expect("recheck gate signal");
+                            }
+                            queue.lock().pop_front().unwrap_or(Ok(None))
+                        }
+                    })
+                    .await
+            }));
+        }
+        tokio::time::timeout(Duration::from_secs(5), first_started.notified())
+            .await
+            .expect("recheck leader entered probe");
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        gate.notify_waiters();
+        let mut claimed = Vec::new();
+        for handle in handles {
+            if let Some(id) = handle.await.unwrap().expect("ok") {
+                claimed.push(id);
+            }
+        }
+        claimed.sort_unstable();
+        assert_eq!(claimed, vec![101, 202]);
+
+        // 3. Probe error broadcasts Recheck so waiting peers re-probe cleanly.
+        let queue = Arc::new(awaken_sync::LeafLock::new(VecDeque::from([
+            Err::<Option<u32>, &'static str>("transient-io"),
+            Ok(None),
+        ])));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let mut handles = Vec::with_capacity(3);
+        for _ in 0..3 {
+            let flight = Arc::clone(&flight);
+            let queue = Arc::clone(&queue);
+            let calls = Arc::clone(&calls);
+            let started = Arc::clone(&started);
+            let release = Arc::clone(&release);
+            handles.push(tokio::spawn(async move {
+                flight
+                    .run(|| {
+                        let queue = Arc::clone(&queue);
+                        let calls = Arc::clone(&calls);
+                        let started = Arc::clone(&started);
+                        let release = Arc::clone(&release);
+                        async move {
+                            let call_num = calls.fetch_add(1, Ordering::SeqCst);
+                            if call_num == 0 {
+                                started.notify_one();
+                                tokio::time::timeout(Duration::from_secs(5), release.notified())
+                                    .await
+                                    .expect("error probe release signal");
+                            }
+                            queue.lock().pop_front().unwrap_or(Ok(None))
+                        }
+                    })
+                    .await
+            }));
+        }
+        tokio::time::timeout(Duration::from_secs(5), started.notified())
+            .await
+            .expect("coalesce leader entered probe");
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        release.notify_waiters();
+        let mut errs = 0usize;
+        let mut empties = 0usize;
+        for handle in handles {
+            match handle.await.unwrap() {
+                Err("transient-io") => errs += 1,
+                Ok(None) => empties += 1,
+                other => panic!("unexpected outcome: {other:?}"),
+            }
+        }
+        assert_eq!(errs, 1);
+        assert_eq!(empties, 2);
+
+        // 4. Leader cancelled mid-flight -> waiting followers promote and complete.
+        let started = Arc::new(Notify::new());
+        let leader = {
+            let flight = Arc::clone(&flight);
+            let started = Arc::clone(&started);
+            tokio::spawn(async move {
+                flight
+                    .run(|| {
+                        let started = Arc::clone(&started);
+                        async move {
+                            started.notify_one();
+                            std::future::pending::<Result<Option<u32>, &'static str>>().await
+                        }
+                    })
+                    .await
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(5), started.notified())
+            .await
+            .expect("coalesce leader entered probe");
+
+        let mut followers = Vec::with_capacity(4);
+        for _ in 0..4 {
+            let flight = Arc::clone(&flight);
+            followers.push(tokio::spawn(async move {
+                flight
+                    .run(|| async { Ok::<Option<u32>, &'static str>(None) })
+                    .await
+            }));
+        }
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        leader.abort();
+        let _ = leader.await;
+
+        for follower in followers {
+            assert_eq!(follower.await.unwrap(), Ok(None));
+        }
+
+        // 5. Stale Leader 1 guard drop must not clear Leader 2's generation slot.
+        {
+            let (_tx2, rx2) = tokio::sync::watch::channel(None);
+            {
+                let mut state = flight.state.lock();
+                state.next_generation = 2;
+                state.in_flight = Some((2, rx2));
+            }
+            let stale_guard = RetryExhaustedFlightGuard {
+                flight: &flight,
+                generation: 1,
+            };
+            drop(stale_guard);
+            let state = flight.state.lock();
+            assert!(
+                state.in_flight.as_ref().is_some_and(|(g, _)| *g == 2),
+                "stale guard drop must not clear newer generation"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn missed_wake_signal_converges_via_fallback_poll_without_duplicates() {
+        // Cross-node missed-wake Liveness test: when an external WakeSignal
+        // (such as NATS) drops 100% of wake notifications, `wake_coordinator_loop`
+        // still arms the drain permit via its bounded fallback poll so queued
+        // work converges in <= poll_interval without stalling.
+        struct BlackHoleWake;
+        #[async_trait]
+        impl WakeSignal for BlackHoleWake {
+            async fn publish(&self) -> Result<(), awaken_dispatch_contract::DispatchError> {
+                Ok(())
+            }
+            async fn wait(&self) {
+                std::future::pending::<()>().await;
+            }
+        }
+
+        let admission = Arc::new(PoolAdmission::default());
+        let reconciliation_wake = Arc::new(LocalWakeSignal::new());
+        let shutdown = CancellationToken::new();
+        let poll_interval = Duration::from_secs(2);
+        let coordinator = tokio::spawn(wake_coordinator_loop(
+            Arc::new(BlackHoleWake),
+            admission.clone(),
+            reconciliation_wake,
+            shutdown.clone(),
+            poll_interval,
+        ));
+
+        // Consume the initial startup recovery permit.
+        tokio::time::timeout(Duration::from_secs(1), admission.wake.notified())
+            .await
+            .expect("initial startup wake fires immediately");
+
+        // Advance virtual time by one poll_interval with zero external wakes:
+        // fallback poll must arm the next drain permit promptly.
+        tokio::time::advance(poll_interval).await;
+        tokio::time::timeout(Duration::from_secs(1), admission.wake.notified())
+            .await
+            .expect("fallback poll arms drain even when external WakeSignal drops every message");
+
+        // Advance a second interval to prove sustained periodic liveness.
+        tokio::time::advance(poll_interval).await;
+        tokio::time::timeout(Duration::from_secs(1), admission.wake.notified())
+            .await
+            .expect("second fallback poll arms drain");
+
+        shutdown.cancel();
+        tokio::time::timeout(Duration::from_secs(1), coordinator)
+            .await
+            .expect("wake coordinator exits cleanly on shutdown")
+            .unwrap();
     }
 }

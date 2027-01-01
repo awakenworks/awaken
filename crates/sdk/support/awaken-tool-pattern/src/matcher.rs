@@ -216,8 +216,9 @@ fn normalize_wildcards(pattern: &str) -> String {
                 }
             }
         } else {
-            result.push(bytes[i] as char);
-            i += 1;
+            let ch = pattern[i..].chars().next().expect("valid UTF-8 boundary");
+            result.push(ch);
+            i += ch.len_utf8();
         }
     }
     result
@@ -1040,5 +1041,15 @@ mod tests {
         let over = matched_specificity(&n_fields(100, MatchOp::Exact, "x"), &args);
         assert_eq!(over.field_precision, 255);
         assert_eq!(over.field_count, 100);
+    }
+
+    #[test]
+    fn wildcard_match_preserves_multibyte_utf8_characters() {
+        // normalize_wildcards previously pushed raw bytes as Latin-1 chars,
+        // silently breaking every non-ASCII glob/deny rule.
+        assert!(wildcard_match("café", "café"));
+        assert!(wildcard_match("*删除*", "rm -rf 删除文件"));
+        assert!(wildcard_match("src/**/*中文*.rs", "src/模块/中文测试.rs"));
+        assert!(!wildcard_match("*删除*", "rm -rf safe"));
     }
 }

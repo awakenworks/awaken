@@ -113,7 +113,7 @@
     {
       "name": "cargo-llvm-cov",
       "locate": "cargo-bin",
-      "gates": ["e2e"],
+      "gates": ["rust", "e2e"],
       "requirement": "required",
       "install": "cargo install cargo-llvm-cov --locked"
     },
@@ -462,6 +462,15 @@
       "note": "runtime stage of deploy/images/sandbox/Dockerfile. Required rather than fetched on demand: the gate builds from all five at once, and when the registry is slow or unreachable the on-demand path burns minutes inside buildkit and then reports `DeadlineExceeded: failed to resolve source metadata`, which reads as a broken build rather than a missing image. Deciding it in the preflight costs one lookup and names the exact pull to run. The digest is the one pinned in the Dockerfile; both must move together.",
       "install": "docker pull docker.io/library/ubuntu:24.04@sha256:33ceb71981b602c1a7443a53469e4dba065f7503eab3078a2d7a57a2ab987517",
       "owner": "deploy/images/sandbox/Dockerfile"
+    },
+    {
+      "name": "docker.io/library/busybox:1.36@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662",
+      "locate": "container-image",
+      "gates": ["sandbox", "kubernetes", "k3d"],
+      "requirement": "required",
+      "note": "Pinned busybox fixture image for container/k8s capability suites (tagged locally to busybox:1.36 and busybox:latest so test suites never pull mutable :latest tags mid-test).",
+      "install": "docker pull docker.io/library/busybox:1.36@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662",
+      "owner": "scripts/e2e/k8s_container_e2e.sh"
     }
   ]
 }

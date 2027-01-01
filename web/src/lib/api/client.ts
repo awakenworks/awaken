@@ -393,6 +393,7 @@ export const api = {
   get: <T>(path: string, signal?: AbortSignal) => request<T>("GET", path, undefined, undefined, signal),
   getAll,
   post: <T>(path: string, body?: unknown, headers?: Record<string, string>, signal?: AbortSignal) => request<T>("POST", path, body, headers, signal),
+  patch: <T>(path: string, body?: unknown, headers?: Record<string, string>, signal?: AbortSignal) => request<T>("PATCH", path, body, headers, signal),
   put: <T>(path: string, body?: unknown, headers?: Record<string, string>) => request<T>("PUT", path, body, headers),
   del: <T>(path: string, signal?: AbortSignal) => request<T>("DELETE", path, undefined, undefined, signal),
   upload,

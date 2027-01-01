@@ -12,6 +12,14 @@ warn_free_gb = 50
 stale_diag_retention_days = 7
 stale_temp_retention_days = 2
 
+[capabilities]
+cap-base = "Rust + Node + bwrap"
+cap-podman = "rootless Podman + user D-Bus"
+cap-cluster = "Docker + k3d + Postgres"
+cap-formal = "Kani/CBMC + JDK/TLA+ + high memory"
+cap-mac = "Apple Silicon macOS arm64 native host"
+cap-win = "Windows x64 MSVC native host"
+
 [templates]
 linux_runner_service = "templates/awaken-github-runner.service.tmpl"
 linux_disk_guard_service = "templates/awaken-runner-disk-guard.service.tmpl"
@@ -52,7 +60,7 @@ host_class = "192.168.96.16"
 description = "Primary bare-metal Linux x64 heavy gate runner (Rust, formal Kani/TLA+, k3d, Postgres, E2E)."
 os = "linux"
 arch = "x64"
-labels = ["self-hosted", "linux", "x64", "awaken-full-gate", "awaken-heavy"]
+labels = ["self-hosted", "linux", "x64", "awaken-full-gate", "awaken-heavy", "cap-base", "cap-podman", "cap-cluster", "cap-formal"]
 default_runner_dir = "/build/scratch/actions-runner"
 default_work_folder = "/build/scratch/actions-runner/_work"
 min_ram_gb = 32
@@ -139,7 +147,7 @@ host_class = "192.168.96.13-wsl2"
 description = "WSL2 Ubuntu Linux x64 runner for overflow/parallel full-gate execution."
 os = "linux"
 arch = "x64"
-labels = ["self-hosted", "linux", "x64", "awaken-full-gate", "awaken-wsl2"]
+labels = ["self-hosted", "linux", "x64", "awaken-full-gate", "awaken-wsl2", "cap-base", "cap-podman", "cap-formal"]
 default_runner_dir = "/srv/awaken-runner"
 default_work_folder = "/srv/awaken-runner/_work"
 min_ram_gb = 20
@@ -233,7 +241,79 @@ root_mount_propagation = "shared"
 podman_linger_required = true
 
 # ---------------------------------------------------------------------------
-# Profile 3: macOS arm64 (mac-arm64-awaken-mac class)
+# Profile 3: Linux Base (ordinary Linux dev/cloud hosts, Rust + Node + bwrap)
+# ---------------------------------------------------------------------------
+[profiles.linux-base]
+short_name = "base"
+host_class = "linux-x64-base"
+description = "Lightweight Linux x64 runner for ordinary dev/cloud hosts (Rust, Node, bwrap; no Podman/Docker/Kani/TLA+/k3d required)."
+os = "linux"
+arch = "x64"
+labels = ["self-hosted", "linux", "x64", "awaken-full-gate", "cap-base"]
+default_runner_dir = "/srv/awaken-runner"
+default_work_folder = "/srv/awaken-runner/_work"
+min_ram_gb = 16
+min_free_disk_gb = 30
+warn_free_disk_gb = 50
+required_tools = [
+  "cargo",
+  "rustup",
+  "cargo-nextest",
+  "node",
+  "system-node",
+  "pnpm",
+  "python3",
+  "sccache",
+  "bwrap",
+]
+optional_tools = [
+  "cargo-llvm-cov",
+  "cargo-deny",
+  "cargo-public-api",
+  "jq",
+  "clang",
+  "mold",
+]
+
+[profiles.linux-base.work_folder_policy]
+must_be_outside_home = true
+forbid_ancestor_cargo_config = true
+forbid_runner_json_crlf = true
+recommended_path = "/srv/awaken-runner/_work"
+rationale = "Keeping workFolder outside $HOME prevents Cargo from discovering $HOME/.cargo/config.toml during cold check_dependency_fetch.py runs."
+
+[profiles.linux-base.cargo_config]
+rustc_wrapper = "sccache"
+incremental = false
+jobs = 8
+dev_debug = "line-tables-only"
+test_debug = "line-tables-only"
+target_triple = "x86_64-unknown-linux-gnu"
+linker = "clang"
+rustflags = ["-C", "link-arg=-fuse-ld=mold"]
+net_retry = 5
+http_timeout = 120
+net_git_fetch_with_cli = false
+
+[profiles.linux-base.pip_config]
+index_url = "https://pypi.tuna.tsinghua.edu.cn/simple"
+timeout = 60
+retries = 5
+
+[profiles.linux-base.git_config]
+http_version = "HTTP/1.1"
+http_post_buffer = 524288000
+http_low_speed_time = 120
+core_longpaths = false
+optional_github_proxy_key = "http.https://github.com/.proxy"
+
+[profiles.linux-base.runner_env]
+SCCACHE_CACHE_SIZE = "30G"
+NEXTEST_TEST_THREADS = "6"
+AWAKEN_SCCACHE_ENDPOINT = ""
+
+# ---------------------------------------------------------------------------
+# Profile 4: macOS arm64 (mac-arm64-awaken-mac class)
 # ---------------------------------------------------------------------------
 [profiles.macos-arm64]
 short_name = "macos-arm64"
@@ -241,7 +321,7 @@ host_class = "mac-arm64-awaken-mac"
 description = "Apple Silicon macOS arm64 runner for native macOS builds, tests, and signing checks."
 os = "macos"
 arch = "arm64"
-labels = ["self-hosted", "macos", "arm64", "awaken-mac"]
+labels = ["self-hosted", "macos", "arm64", "awaken-mac", "cap-mac"]
 default_runner_dir = "$HOME/actions-runner"
 default_work_folder = "/tmp/awaken-runner-work"
 min_ram_gb = 16
@@ -295,7 +375,7 @@ NEXTEST_TEST_THREADS = "4"
 AWAKEN_SCCACHE_ENDPOINT = ""
 
 # ---------------------------------------------------------------------------
-# Profile 4: Windows x64 (win-x64-awaken-win class)
+# Profile 5: Windows x64 (win-x64-awaken-win class)
 # ---------------------------------------------------------------------------
 [profiles.windows-x64]
 short_name = "windows-x64"
@@ -303,7 +383,7 @@ host_class = "win-x64-awaken-win"
 description = "Native Windows x64 MSVC runner (also hosts WSL2 distro and optional v2rayN proxy task)."
 os = "windows"
 arch = "x64"
-labels = ["self-hosted", "windows", "x64", "awaken-win"]
+labels = ["self-hosted", "windows", "x64", "awaken-win", "cap-win"]
 default_runner_dir = "C:\\actions-runner"
 default_work_folder = "C:\\actions-runner\\_work"
 min_ram_gb = 32

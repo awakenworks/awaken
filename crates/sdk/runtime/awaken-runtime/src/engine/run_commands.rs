@@ -69,7 +69,13 @@ impl RunExecutor for Runtime {
         // claimed Worker before entering this executor. Keeping the registration
         // outside the native loop prevents nested generations and gives ACP/A2A
         // the same lifecycle boundary.
-        run_agent_loop(self, activation, context, ResumeContinuation::NativeLoop).await
+        Box::pin(run_agent_loop(
+            self,
+            activation,
+            context,
+            ResumeContinuation::NativeLoop,
+        ))
+        .await
     }
 }
 
@@ -81,13 +87,13 @@ impl RunAttemptExecutor for Runtime {
         command: ResumeCommand,
         context: RuntimeRunContext,
     ) -> Result<RunState> {
-        resume_activated(
+        Box::pin(resume_activated(
             self,
             activation,
             command,
             context,
             ResumeContinuation::NativeLoop,
-        )
+        ))
         .await
     }
 }
@@ -458,7 +464,13 @@ pub(crate) async fn recover_tool_batch(
         ));
     }
     runtime.register_snapshot(activation.snapshot.clone());
-    run_agent_loop(runtime, activation, context, ResumeContinuation::ToolBatch).await
+    Box::pin(run_agent_loop(
+        runtime,
+        activation,
+        context,
+        ResumeContinuation::ToolBatch,
+    ))
+    .await
 }
 
 /// Complete context binding after the current ticket/command validation.

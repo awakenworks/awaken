@@ -1,3 +1,6 @@
+// @formal surface exclude=composition_wiring
+// @formal reason: Composition root selecting Workdir/Namespace/TrustedHost providers from deployment config; isolation and warm-pool invariants live in awaken-sandbox-local.
+// @formal owner crates/platform/sandbox/awaken-sandbox-local/src/namespace/warm_pool.rs
 //! Deployment-driven selection of the local Session environment tiers:
 //! Workdir, Namespace, and the operator-enabled TrustedHost backend.
 
@@ -172,8 +175,15 @@ pub(crate) fn installed_namespace_hand_path() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(format!("awaken-sandbox{}", std::env::consts::EXE_SUFFIX)))
 }
 
-/// The provider of a non-container Deployment tier; container tiers return
-/// `None` because their provider requires async assembly.
+type LocalTierProvider = (
+    SandboxEnvironmentProvider,
+    Option<Arc<dyn awaken_provisioning_contract::SandboxCapacity>>,
+);
+
+/// The provider (and optional [`awaken_provisioning_contract::SandboxCapacity`]
+/// warm pool) of a non-container Deployment tier; container tiers return `None`
+/// because their provider requires async assembly.
+#[allow(clippy::too_many_arguments)]
 fn local_tier_provider(
     tier: SandboxTier,
     base: PathBuf,
@@ -182,25 +192,74 @@ fn local_tier_provider(
     hand_factory: Option<Arc<dyn HandExecutorFactory>>,
     namespace_hand_bin: String,
     hand_idle_after: std::time::Duration,
-) -> Result<Option<SandboxEnvironmentProvider>, String> {
+    warm_pool_config: awaken_sandbox_local::WarmNamespacePoolConfig,
+) -> Result<Option<LocalTierProvider>, String> {
     Ok(match tier {
-        SandboxTier::Local => Some(
+        SandboxTier::Local => Some((
             SandboxEnvironmentProvider::workdir_with_agent_stderr(base, inherit_agent_stderr)
                 .with_allowed_local_repository_roots(allowed_local_repository_roots),
-        ),
+            None,
+        )),
         SandboxTier::Namespace => {
             let hand_factory = hand_factory
                 .ok_or("namespace Session environments require a hand executor factory")?;
-            Some(
-                SandboxEnvironmentProvider::namespace_with_agent_stderr(
-                    base,
+            if cfg!(target_os = "linux") && warm_pool_config.per_shape_target > 0 {
+                let pool = Arc::new(awaken_sandbox_local::WarmNamespacePool::new(
+                    base.clone(),
+                    namespace_hand_bin.clone(),
                     inherit_agent_stderr,
-                    hand_factory,
-                    namespace_hand_bin,
-                    hand_idle_after,
-                )
-                .with_allowed_local_repository_roots(allowed_local_repository_roots),
-            )
+                    warm_pool_config,
+                ));
+                // Trigger non-blocking prewarm of the default Retained mount-less
+                // Namespace shape so All-in-One and standalone Workers start warm
+                // immediately alongside `SandboxCapacity`-driven catalog warmup.
+                let default_spec = awaken_provisioning_contract::SandboxSpec {
+                    process_tree_supervision: false,
+                    scope: "warm-default".into(),
+                    isolation: awaken_provisioning_contract::IsolationClass::Namespace,
+                    mounts: Vec::new(),
+                    env: Vec::new(),
+                    packages: Default::default(),
+                    network: awaken_provisioning_contract::NetworkPolicy::None,
+                    outputs_path: awaken_provisioning_contract::WorkspaceLayout::OUTPUTS_ROOT
+                        .into(),
+                    requests: Default::default(),
+                    limits: Default::default(),
+                    filesystem_continuity:
+                        awaken_provisioning_contract::FilesystemContinuity::Retained,
+                    lease_ttl_secs: None,
+                    control_services: Default::default(),
+                    environment: None,
+                    command: Vec::new(),
+                    deny_tool_egress: false,
+                };
+                pool.ensure_auto_warm(&default_spec);
+                let capacity: Arc<dyn awaken_provisioning_contract::SandboxCapacity> = pool.clone();
+                Some((
+                    SandboxEnvironmentProvider::namespace_with_warm_pool(
+                        base,
+                        inherit_agent_stderr,
+                        hand_factory,
+                        namespace_hand_bin,
+                        hand_idle_after,
+                        pool,
+                    )
+                    .with_allowed_local_repository_roots(allowed_local_repository_roots),
+                    Some(capacity),
+                ))
+            } else {
+                Some((
+                    SandboxEnvironmentProvider::namespace_with_agent_stderr(
+                        base,
+                        inherit_agent_stderr,
+                        hand_factory,
+                        namespace_hand_bin,
+                        hand_idle_after,
+                    )
+                    .with_allowed_local_repository_roots(allowed_local_repository_roots),
+                    None,
+                ))
+            }
         }
         SandboxTier::Docker | SandboxTier::Podman | SandboxTier::K8s => None,
     })
@@ -288,7 +347,16 @@ pub async fn select_local_session_environment(
         host = host.with_backend_owned_environment_provider(provider.into_provider_roles());
     }
     if !explicit {
-        let Some(provider) = local_tier_provider(
+        let warm_pool_config = awaken_sandbox_local::WarmNamespacePoolConfig {
+            per_shape_target: deployment.sandbox.warm_pool_size,
+            total_cap: deployment
+                .sandbox
+                .warm_pool_total_size
+                .max(deployment.sandbox.warm_pool_size),
+            idle_ttl: std::time::Duration::from_secs(deployment.sandbox.warm_pool_idle_ttl_secs),
+            ..awaken_sandbox_local::WarmNamespacePoolConfig::default()
+        };
+        let Some((provider, capacity)) = local_tier_provider(
             tier,
             base,
             deployment.sandbox.inherit_agent_stderr,
@@ -296,6 +364,7 @@ pub async fn select_local_session_environment(
             hand_factory,
             namespace_hand_bin,
             hand_idle_after,
+            warm_pool_config,
         )?
         else {
             // The container tiers are assembled by `install_container_environment`,
@@ -307,7 +376,7 @@ pub async fn select_local_session_environment(
                  the execution composition, which this process did not run"
             ));
         };
-        host = host.with_session_environment_provider(provider.into_provider_roles(), None);
+        host = host.with_session_environment_provider(provider.into_provider_roles(), capacity);
     }
     Ok(host)
 }
@@ -382,7 +451,8 @@ mod tests {
         // probed here (their installed provider probes before Ready) and have
         // no local readiness probe; E4 every local tier has one, so it joins
         // the heartbeat monitor.
-        let base = std::env::temp_dir().join(format!("awaken-tier-ut-{}", std::process::id()));
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().to_path_buf();
         assert_eq!(
             resolve_sandbox_tier(SandboxTier::Local, true, &base)
                 .await
@@ -410,7 +480,8 @@ mod tests {
         // | yes             | either         | Namespace |
         // | no              | true           | Local |
         // The assertion covers either host state without ambient configuration.
-        let base = std::env::temp_dir().join(format!("awaken-tier-ut-{}", std::process::id()));
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().to_path_buf();
         let resolved = resolve_sandbox_tier(SandboxTier::Namespace, true, &base).await;
         assert!(matches!(
             resolved,

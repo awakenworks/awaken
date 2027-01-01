@@ -100,6 +100,8 @@ test-support = [
 k8s-tests = ["awaken-session-realization/k8s-tests"]
 
 [dev-dependencies]
+awaken-ext-permission-evaluator.workspace = true
+awaken-provider-systemone.workspace = true
 # The real PG child case uses the public, process-owned Coordinator composition.
 awaken-coordinator.workspace = true
 awaken-dispatch-erasure = { workspace = true, features = ["test-support"] }
@@ -144,6 +146,7 @@ awaken-credential-vault = { workspace = true, features = ["test-support"] }
 awaken-file-store = { workspace = true, features = ["test-support"] }
 awaken-memory-store = { workspace = true, features = ["sqlite", "test-support"] }
 awaken-dispatch = { workspace = true, features = ["test-support"] }
+awaken-dispatch-store = { workspace = true, features = ["test-support"] }
 awaken-session-store = { workspace = true, features = ["test-support"] }
 awaken-skill-store = { workspace = true, features = ["test-support"] }
 tokio = { workspace = true, features = ["test-util"] }
@@ -157,6 +160,7 @@ tempfile = "3"
 # agent said through the in-memory commit boundary.
 awaken-store-inmem = { workspace = true }
 awaken-store-sqlite = { workspace = true, features = ["test-support"] }
+awaken-ext-builtin-tools = { workspace = true, features = ["test-support"] }
 awaken-lease-testkit.workspace = true
 awaken-tenancy.workspace = true
 proptest.workspace = true

@@ -32,7 +32,7 @@ $ErrorActionPreference = "Stop"
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $WslConfigTemplate = Join-Path $ScriptDir "templates\wslconfig.tmpl"
 $DoctorScript = Join-Path $ScriptDir "runner_doctor.py"
-$CanonicalLabels = "self-hosted,windows,x64,awaken-win"
+$CanonicalLabels = "self-hosted,windows,x64,awaken-win,cap-win"
 $RepositoryUrl = "https://github.com/awakenworks/awaken"
 
 function Write-Info([string]$Message) {

@@ -277,6 +277,22 @@ impl SkillStore for SqliteSkillStore {
             .collect())
     }
 
+    async fn list_active_skill_ids(
+        &self,
+        workspace_id: &str,
+    ) -> Result<Vec<String>, SkillStoreError> {
+        sqlx::query_scalar::<_, String>(
+            "SELECT id FROM skill_store_aggregate \
+             WHERE workspace_id = ?1 \
+               AND COALESCE(json_extract(data, '$.deleted'), 0) = 0 \
+             ORDER BY id COLLATE BINARY",
+        )
+        .bind(workspace_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(storage)
+    }
+
     async fn snapshot_latest_versions(
         &self,
         workspace_id: &str,

@@ -1,16 +1,12 @@
-import {
-  Badge as SharedBadge,
-  StatusPill,
-  type UiTone,
-} from "@awaken/ui";
+import { StatusPill, type CoreUiTone } from "@awaken/ui/core";
 import type { HTMLAttributes } from "react";
-import { cx, type Tone } from "./cx";
+import type { Tone } from "./cx";
 
-const TONE: Record<Tone, UiTone> = {
+const TONE: Record<Tone, CoreUiTone> = {
   ok: "success",
   warn: "warning",
   danger: "danger",
-  agent: "agent",
+  agent: "info",
   neutral: "neutral",
   info: "info",
 };
@@ -27,8 +23,4 @@ export function Pill({ tone = "neutral", dot, className, children, ...props }: P
       {children}
     </StatusPill>
   );
-}
-
-export function Badge({ className, ...props }: HTMLAttributes<HTMLSpanElement>) {
-  return <SharedBadge {...props} className={cx("nav-badge", className)} />;
 }

@@ -201,6 +201,7 @@ mod tests {
             EndCause::Error(Failure::Inference {
                 code: "inference_failed".into(),
                 message: "upstream is down".into(),
+                retry_after_secs: None,
             }),
         );
         let task = encode_task("th", &[], &outcome, TIMESTAMP.into());

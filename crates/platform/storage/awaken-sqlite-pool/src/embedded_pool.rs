@@ -20,16 +20,31 @@ use std::sync::Arc;
 use futures_core::future::BoxFuture;
 use futures_core::stream::BoxStream;
 use futures_util::StreamExt as _;
+use sqlx::error::BoxDynError;
 use sqlx::pool::PoolConnection;
 use sqlx::sqlite::{
-    Sqlite, SqliteConnection, SqlitePool, SqliteQueryResult, SqliteRow, SqliteStatement,
-    SqliteTypeInfo,
+    Sqlite, SqliteArguments, SqliteConnection, SqlitePool, SqliteQueryResult, SqliteRow,
+    SqliteStatement, SqliteTypeInfo,
 };
 use sqlx::{Describe, Either, Execute, Executor, SqlSafeStr, SqlStr, Transaction};
 
 use crate::clock_hold::{ClockHold, held};
 use crate::identity::{DatabaseIdentity, DatabaseRelation};
 use crate::settle::LiveFile;
+
+/// Shared process-wide read-only WAL pool for one canonical SQLite file.
+/// Every `EmbeddedPool` opened against the same file shares this bounded
+/// 4-connection reader pool, avoiding `O(stores * 4)` FD and thread fan-out.
+pub(crate) struct SharedReaderPool {
+    pub(crate) pool: SqlitePool,
+    pub(crate) _live: Option<LiveFile>,
+}
+
+impl SharedReaderPool {
+    pub(crate) fn new(pool: SqlitePool, live: Option<LiveFile>) -> Self {
+        Self { pool, _live: live }
+    }
+}
 
 /// An embedded store's SQLite handle. Clones share the one connection.
 #[derive(Clone)]
@@ -38,9 +53,101 @@ pub struct EmbeddedPool {
 }
 
 struct Inner {
-    pool: SqlitePool,
+    pool: Option<SqlitePool>,
+    reader: Option<Arc<SharedReaderPool>>,
     _live: Option<LiveFile>,
     database: DatabaseIdentity,
+}
+
+impl Inner {
+    #[inline]
+    fn writer_pool(&self) -> &SqlitePool {
+        self.pool
+            .as_ref()
+            .expect("EmbeddedPool writer pool remains present until Inner::drop")
+    }
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        let reader = self.reader.take();
+        let writer = self.pool.take();
+        // Release the handle's live count synchronously so `settled()` sees
+        // `connected > live` immediately while background closing completes.
+        let _ = self._live.take();
+        if let Some(shared) = reader {
+            match Arc::try_unwrap(shared) {
+                Ok(mut sole_reader) => {
+                    // Sole remaining owner of the shared WAL read pool: close
+                    // read-only connections strictly before the writer pool so
+                    // SQLite's final connection is read-write and reliably
+                    // checkpoints and unlinks the `-wal` file.
+                    let _ = sole_reader._live.take();
+                    match (writer, tokio::runtime::Handle::try_current()) {
+                        (Some(writer_pool), Ok(handle)) => {
+                            handle.spawn(async move {
+                                sole_reader.pool.close().await;
+                                drop(sole_reader);
+                                writer_pool.close().await;
+                            });
+                        }
+                        (writer, _) => {
+                            drop(sole_reader);
+                            drop(writer);
+                        }
+                    }
+                }
+                Err(shared) => {
+                    drop(shared);
+                    drop(writer);
+                }
+            }
+        }
+    }
+}
+
+/// Strictly detect standalone read-only SELECT statements safe for the WAL read
+/// pool (no multi-statements, no CTE/write clauses, no PRAGMA, no RETURNING).
+fn is_pure_read_select(sql: &str) -> bool {
+    let trimmed = sql.trim_start();
+    let Some(rest) = trimmed
+        .strip_prefix("SELECT")
+        .or_else(|| trimmed.strip_prefix("select"))
+        .or_else(|| {
+            (trimmed.len() >= 6
+                && trimmed.is_char_boundary(6)
+                && trimmed[..6].eq_ignore_ascii_case("select"))
+            .then(|| &trimmed[6..])
+        })
+    else {
+        return false;
+    };
+    if !rest.starts_with(char::is_whitespace) {
+        return false;
+    }
+    if trimmed.contains(';') {
+        return false;
+    }
+    !trimmed
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .any(|tok| {
+            matches!(
+                tok.to_ascii_uppercase().as_str(),
+                "INSERT"
+                    | "UPDATE"
+                    | "DELETE"
+                    | "REPLACE"
+                    | "CREATE"
+                    | "DROP"
+                    | "ALTER"
+                    | "ATTACH"
+                    | "DETACH"
+                    | "VACUUM"
+                    | "PRAGMA"
+                    | "REINDEX"
+                    | "RETURNING"
+            )
+        })
 }
 
 impl fmt::Debug for EmbeddedPool {
@@ -52,15 +159,26 @@ impl fmt::Debug for EmbeddedPool {
 impl EmbeddedPool {
     pub(crate) fn new(
         pool: SqlitePool,
+        reader: Option<Arc<SharedReaderPool>>,
         live: Option<LiveFile>,
         database: DatabaseIdentity,
     ) -> Self {
         Self {
             inner: Arc::new(Inner {
-                pool,
+                pool: Some(pool),
+                reader,
                 _live: live,
                 database,
             }),
+        }
+    }
+
+    /// Whether two handles share the same process-wide WAL read pool.
+    #[must_use]
+    pub fn shares_reader_pool(&self, other: &Self) -> bool {
+        match (&self.inner.reader, &other.inner.reader) {
+            (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+            _ => false,
         }
     }
 
@@ -83,7 +201,7 @@ impl EmbeddedPool {
     /// Start a deferred transaction.
     pub async fn begin(&self) -> Result<EmbeddedTransaction, sqlx::Error> {
         let hold = ClockHold::take();
-        let transaction = self.inner.pool.begin().await?;
+        let transaction = self.inner.writer_pool().begin().await?;
         Ok(EmbeddedTransaction {
             transaction,
             _hold: hold,
@@ -103,7 +221,7 @@ impl EmbeddedPool {
         statement: impl SqlSafeStr,
     ) -> Result<EmbeddedTransaction, sqlx::Error> {
         let hold = ClockHold::take();
-        let transaction = self.inner.pool.begin_with(statement).await?;
+        let transaction = self.inner.writer_pool().begin_with(statement).await?;
         Ok(EmbeddedTransaction {
             transaction,
             _hold: hold,
@@ -113,23 +231,86 @@ impl EmbeddedPool {
     /// Hold the one connection for several statements.
     pub async fn acquire(&self) -> Result<EmbeddedConnection, sqlx::Error> {
         let hold = ClockHold::take();
-        let connection = self.inner.pool.acquire().await?;
+        let connection = self.inner.writer_pool().acquire().await?;
         Ok(EmbeddedConnection {
             connection,
             _hold: hold,
         })
     }
 
-    /// Close the connection and wait until SQLite has closed it.
+    /// Start a deferred read-only transaction on the WAL read pool when
+    /// available, falling back to the primary pool for in-memory or read-only
+    /// handles. Never blocks behind an active writer in WAL mode.
+    pub async fn begin_read(&self) -> Result<EmbeddedTransaction, sqlx::Error> {
+        let hold = ClockHold::take();
+        let target = self
+            .inner
+            .reader
+            .as_ref()
+            .map_or_else(|| self.inner.writer_pool(), |reader| &reader.pool);
+        let transaction = target.begin().await?;
+        Ok(EmbeddedTransaction {
+            transaction,
+            _hold: hold,
+        })
+    }
+
+    /// Close this handle's primary write pool, and close the shared WAL read
+    /// pool when this handle is its last remaining owner.
     pub async fn close(&self) {
-        held(self.inner.pool.close()).await;
+        if let Some(reader) = &self.inner.reader
+            && Arc::strong_count(reader) == 1
+        {
+            held(reader.pool.close()).await;
+        }
+        held(self.inner.writer_pool().close()).await;
     }
 
     /// The underlying pool, for APIs that take an sqlx pool, such as the schema
     /// migration runner. Run work on it inside [`crate::held`].
     #[must_use]
     pub fn sqlx(&self) -> &SqlitePool {
-        &self.inner.pool
+        self.inner.writer_pool()
+    }
+}
+
+struct RoutedQuery {
+    sql: SqlStr,
+    statement: Option<SqliteStatement>,
+    arguments: Result<Option<SqliteArguments>, BoxDynError>,
+    persistent: bool,
+}
+
+impl RoutedQuery {
+    fn from_execute<'q, E: 'q + Execute<'q, Sqlite>>(mut query: E) -> Self {
+        let statement = query.statement().cloned();
+        let arguments = query.take_arguments();
+        let persistent = query.persistent();
+        let sql = query.sql();
+        Self {
+            sql,
+            statement,
+            arguments,
+            persistent,
+        }
+    }
+}
+
+impl<'q> Execute<'q, Sqlite> for RoutedQuery {
+    fn sql(self) -> SqlStr {
+        self.sql
+    }
+
+    fn statement(&self) -> Option<&SqliteStatement> {
+        self.statement.as_ref()
+    }
+
+    fn take_arguments(&mut self) -> Result<Option<SqliteArguments>, BoxDynError> {
+        std::mem::replace(&mut self.arguments, Ok(None))
+    }
+
+    fn persistent(&self) -> bool {
+        self.persistent
     }
 }
 
@@ -145,7 +326,19 @@ impl<'c> Executor<'c> for &'c EmbeddedPool {
         E: 'q + Execute<'q, Sqlite>,
     {
         let hold = ClockHold::take();
-        Box::pin(self.inner.pool.fetch_many(query).map(move |item| {
+        if let Some(reader) = &self.inner.reader {
+            let routed = RoutedQuery::from_execute(query);
+            let target = if is_pure_read_select(routed.sql.as_str()) {
+                &reader.pool
+            } else {
+                self.inner.writer_pool()
+            };
+            return Box::pin(target.fetch_many(routed).map(move |item| {
+                let _held = &hold;
+                item
+            }));
+        }
+        Box::pin(self.inner.writer_pool().fetch_many(query).map(move |item| {
             let _held = &hold;
             item
         }))
@@ -160,7 +353,20 @@ impl<'c> Executor<'c> for &'c EmbeddedPool {
         E: 'q + Execute<'q, Sqlite>,
     {
         let hold = ClockHold::take();
-        let fetch = self.inner.pool.fetch_optional(query);
+        if let Some(reader) = &self.inner.reader {
+            let routed = RoutedQuery::from_execute(query);
+            let target = if is_pure_read_select(routed.sql.as_str()) {
+                &reader.pool
+            } else {
+                self.inner.writer_pool()
+            };
+            let fetch = target.fetch_optional(routed);
+            return Box::pin(async move {
+                let _held = hold;
+                fetch.await
+            });
+        }
+        let fetch = self.inner.writer_pool().fetch_optional(query);
         Box::pin(async move {
             let _held = hold;
             fetch.await
@@ -176,7 +382,7 @@ impl<'c> Executor<'c> for &'c EmbeddedPool {
         'c: 'e,
     {
         let hold = ClockHold::take();
-        let prepare = self.inner.pool.prepare_with(sql, parameters);
+        let prepare = self.inner.writer_pool().prepare_with(sql, parameters);
         Box::pin(async move {
             let _held = hold;
             prepare.await
@@ -188,7 +394,7 @@ impl<'c> Executor<'c> for &'c EmbeddedPool {
         'c: 'e,
     {
         let hold = ClockHold::take();
-        let describe = self.inner.pool.describe(sql);
+        let describe = self.inner.writer_pool().describe(sql);
         Box::pin(async move {
             let _held = hold;
             describe.await

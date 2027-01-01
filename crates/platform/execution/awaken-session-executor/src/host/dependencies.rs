@@ -37,6 +37,8 @@ pub struct SessionExecutionDependencies {
     >,
     pub(crate) mcp_realizer:
         Option<Arc<dyn awaken_session_execution_contract::McpAttachmentRealizer>>,
+    pub(crate) auto_permission_resolver:
+        Option<Arc<dyn awaken_ext_permission::AutoPermissionEvaluatorResolver>>,
 }
 
 /// Test-only construction seam, consumed before component binding.
@@ -741,6 +743,16 @@ impl SessionExecutorBuilder {
 }
 
 impl SessionExecutionDependencies {
+    /// Install the live Workspace + Session `auto` permission evaluator
+    /// resolver (System One / LLM / Hybrid + Session narrowing checks).
+    #[must_use]
+    pub fn with_auto_permission_evaluator_resolver(
+        mut self,
+        resolver: Arc<dyn awaken_ext_permission::AutoPermissionEvaluatorResolver>,
+    ) -> Self {
+        self.auto_permission_resolver = Some(resolver);
+        self
+    }
     /// Wire the live resource-invariant port used at activation and Memory use.
     /// Configuration was already selected by the Session control plane; this port
     /// only validates trusted Workspace ownership, lifecycle state, and the frozen

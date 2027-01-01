@@ -1283,3 +1283,161 @@ async fn delayed_realization_renewal_cannot_replace_or_revoke_new_projection() {
         "delayed renewal violated projection ownership: {violations:?}"
     );
 }
+
+#[tokio::test]
+async fn worker_revokes_zombie_terminal_projection_and_piggybacks_fresh_proofs() {
+    // Test design methods:
+    // 1. Cause-Effect & Fault-Injection (Part A): Control returns `Terminal`
+    //    => Worker immediately revokes local projection; later sweeps send 0 RPCs.
+    // 2. Boundary Value Analysis (Part B): Worker's local consecutive terminal
+    //    renewal budget stops sending RPCs at `MAX_TERMINAL_CLEANUP_RENEWALS_PER_GENERATION`.
+    // 3. Proof Piggybacking Invariant (Part C): `install_lease` upgrades an equal-expiry
+    //    same-generation proof only when `remaining_at(now)` strictly increases.
+    use awaken_session_contract::MAX_TERMINAL_CLEANUP_RENEWALS_PER_GENERATION;
+    use awaken_session_execution_contract::{
+        SessionRealizationControlFailure, SessionRealizationLeaseReceipt,
+    };
+
+    // Part A: Control returns Terminal -> Worker revokes projection immediately.
+    let control = Arc::new(RemoteTerminalCleanupControl::default());
+    *control.renewal_failure.lock().unwrap() = Some(SessionRealizationControlFailure::Terminal);
+    let host = (crate::SessionExecutorBuilder::ephemeral(Arc::new(OkModel), "stub")
+        .await
+        .with_session_realization_control(control.clone())
+        .with_authority(
+            crate::UpstreamAuthority::default().with_terminal_cleanup_control(control.clone()),
+        ))
+    .build()
+    .expect("validated Host dependencies");
+    let now = awaken_session_realization::test_support::wall_clock_now_ms();
+    let lease = crate::session_resource::SessionRealizationLease {
+        owner: "worker-z".into(),
+        runtime_incarnation: "worker-z:boot".into(),
+        epoch: 1,
+        expires_at_unix_ms: now + 5_000,
+    };
+    install_test_renewal_authority(&host, &control, "zombie-revoked", lease);
+    let timing = awaken_lease_contract::authority::AuthorityLeaseTiming::from_ttl_ms(60_000);
+    assert_eq!(
+        host.run_assembly
+            .renew_due_session_realizations(timing)
+            .await
+            .unwrap(),
+        0,
+        "Part A: Terminal failure revokes without counting as renewed"
+    );
+    assert_eq!(control.renewal_sessions.lock().unwrap().len(), 1);
+    // Subsequent sweeps issue zero Control RPCs because projection is closed/revoked.
+    assert_eq!(
+        host.run_assembly
+            .renew_due_session_realizations(timing)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        control.renewal_sessions.lock().unwrap().len(),
+        1,
+        "Part A: zero further renewal RPCs after Terminal revocation"
+    );
+
+    // Part B: Local consecutive terminal renewal budget bounds a stuck terminal projection.
+    let control_b = Arc::new(RemoteTerminalCleanupControl::default());
+    let host_b = (crate::SessionExecutorBuilder::ephemeral(Arc::new(OkModel), "stub")
+        .await
+        .with_session_realization_control(control_b.clone())
+        .with_authority(
+            crate::UpstreamAuthority::default().with_terminal_cleanup_control(control_b.clone()),
+        ))
+    .build()
+    .expect("validated Host dependencies");
+    let stuck_lease = crate::session_resource::SessionRealizationLease {
+        owner: "worker-b".into(),
+        runtime_incarnation: "worker-b:boot".into(),
+        epoch: 2,
+        expires_at_unix_ms: now + 5_000,
+    };
+    install_test_renewal_authority(&host_b, &control_b, "zombie-local-cap", stuck_lease.clone());
+    // Mark as terminal cleanup projection with renewal count already at MAX - 1.
+    host_b
+        .run_assembly
+        .installed_sessions
+        .realizations()
+        .modify_realization("zombie-local-cap", |state| {
+            let assignment = awaken_session_execution_contract::SessionTerminalCleanupAssignment {
+                environment_creation_not_attempted: false,
+                session_id: "zombie-local-cap".into(),
+                projection: remote_terminal_cleanup_projection(),
+                authority: awaken_session_realization::test_support::test_lease_receipt(
+                    stuck_lease.clone(),
+                ),
+            };
+            state.assign_terminal_cleanup(assignment);
+            for _ in 0..(MAX_TERMINAL_CLEANUP_RENEWALS_PER_GENERATION - 1) {
+                state.note_terminal_renewal();
+            }
+        })
+        .unwrap();
+    // Renewal #MAX succeeds (boundary MAX - 1 -> MAX).
+    assert_eq!(
+        host_b
+            .run_assembly
+            .renew_due_session_realizations(timing)
+            .await
+            .unwrap(),
+        1,
+        "Part B: final budgeted terminal renewal succeeds"
+    );
+    assert_eq!(control_b.renewal_sessions.lock().unwrap().len(), 1);
+    // Renewal #(MAX + 1) is suppressed locally (0 RPCs emitted!).
+    assert_eq!(
+        host_b
+            .run_assembly
+            .renew_due_session_realizations(timing)
+            .await
+            .unwrap(),
+        0,
+        "Part B: budget-exhausted terminal projection stops renewing locally"
+    );
+    assert_eq!(
+        control_b.renewal_sessions.lock().unwrap().len(),
+        1,
+        "Part B: zero additional Control RPCs after local budget exhaustion"
+    );
+
+    // Part C: Fresh-proof piggybacking in SessionRealization::install_lease.
+    let mut state = crate::realization_state::SessionRealization::default();
+    let sample_now = awaken_authority_clock::authority_proof_started().unwrap();
+    let same_lease = crate::session_resource::SessionRealizationLease {
+        owner: "worker-p".into(),
+        runtime_incarnation: "worker-p:boot".into(),
+        epoch: 4,
+        expires_at_unix_ms: now + 60_000,
+    };
+    let shorter_proof = SessionRealizationLeaseReceipt {
+        lease: same_lease.clone(),
+        remaining_ms: std::num::NonZeroU64::new(15_000).unwrap(),
+    }
+    .observed(sample_now);
+    let fresher_proof = SessionRealizationLeaseReceipt {
+        lease: same_lease.clone(),
+        remaining_ms: std::num::NonZeroU64::new(45_000).unwrap(),
+    }
+    .observed(sample_now);
+    assert!(state.install_lease(shorter_proof.clone()));
+    let before_rem = state.execution().authority.remaining().unwrap();
+    // Installing a strictly fresher same-expiry proof upgrades the proof timer.
+    assert!(state.install_lease(fresher_proof));
+    let after_rem = state.execution().authority.remaining().unwrap();
+    assert!(
+        after_rem > before_rem,
+        "Part C: fresher same-expiry proof must piggyback onto local proof timer"
+    );
+    // Installing an older/shorter proof never regresses the stronger proof.
+    assert!(state.install_lease(shorter_proof));
+    let final_rem = state.execution().authority.remaining().unwrap();
+    assert!(
+        final_rem >= before_rem + std::time::Duration::from_secs(10),
+        "Part C: stale shorter proof cannot regress a stronger proof"
+    );
+}

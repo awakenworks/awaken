@@ -188,6 +188,7 @@ fn admin_assistant_prompt_and_tool_surface_stay_aligned_with_eval_contract() {
         "admin_validate_agent",
         "admin_explain_console",
         "admin_draft_environment",
+        "admin_preview_deployment",
     ] {
         assert!(
             tool_ids.contains(required),
@@ -248,4 +249,167 @@ fn production_prompts_stay_within_char_budgets() {
             "prompt bloat detected: {name} is {len} chars (budget <= {max_chars})"
         );
     }
+}
+
+#[test]
+fn multiagent_and_background_task_tool_prompts_stay_consistent_and_safe() {
+    use awaken_ext_background_task::{
+        BackgroundTaskConfig, BackgroundTaskPlugin, BackgroundTaskSupervisor,
+    };
+    use awaken_ext_builtin_tools::{
+        AGENT_RUN, LIST_AGENTS, SEND_MESSAGE, builtin_tools, web_fetch_descriptor,
+        web_search_descriptor,
+    };
+    use awaken_runtime_contract::plugin::Plugin as _;
+    use awaken_runtime_contract::resolved::ToolResultTrust;
+    use std::collections::BTreeSet;
+
+    let builtins = builtin_tools();
+    let desc_of = |id: &str| {
+        builtins
+            .iter()
+            .find(|tool| tool.descriptor().id == id)
+            .unwrap_or_else(|| panic!("missing builtin descriptor {id}"))
+            .descriptor()
+            .description
+            .clone()
+    };
+
+    // G-MA-01: Cross-mode tool surface consistency.
+    // Native `agent_run` must NEVER reference `list_agents` (absent in Native mode).
+    let agent_run_desc = desc_of(AGENT_RUN);
+    assert!(
+        !agent_run_desc.contains(LIST_AGENTS),
+        "agent_run description must not reference Managed-only `list_agents`: {agent_run_desc}"
+    );
+    assert!(
+        agent_run_desc.chars().count() <= 450,
+        "agent_run description exceeds budget"
+    );
+
+    // Managed `list_agents` must NEVER reference `agent_run` (stripped in Managed mode).
+    let list_agents_desc = desc_of(LIST_AGENTS);
+    assert!(
+        !list_agents_desc.contains(AGENT_RUN),
+        "list_agents description must not reference Native-only `agent_run`: {list_agents_desc}"
+    );
+    assert!(
+        list_agents_desc.chars().count() <= 320,
+        "list_agents description exceeds budget"
+    );
+
+    // Managed `send_message` must state async receipt semantics, mutual exclusion,
+    // self-contained context, and non-expansion of permissions.
+    let send_message_desc = desc_of(SEND_MESSAGE);
+    for required in ["receipt", "agent_id", "session_thread_id", "permissions"] {
+        assert!(
+            send_message_desc.to_lowercase().contains(required),
+            "send_message description must document `{required}`: {send_message_desc}"
+        );
+    }
+    assert!(
+        send_message_desc.chars().count() <= 600,
+        "send_message description exceeds budget"
+    );
+
+    // G-BG-01: BackgroundTask tool descriptions & UntrustedExternal trust boundary.
+    let supervisor = Arc::new(BackgroundTaskSupervisor::new(
+        "guard-worker",
+        awaken_time::system_clock(),
+    ));
+    let mut allowed = BTreeSet::new();
+    allowed.insert("bash".to_string());
+    let plugin = BackgroundTaskPlugin::with_supervisor(
+        BackgroundTaskConfig {
+            tools: allowed,
+            ..Default::default()
+        },
+        supervisor,
+    );
+    let contributions = plugin.resolve();
+    let bg_tools: std::collections::BTreeMap<_, _> = contributions
+        .dynamic_tools
+        .into_iter()
+        .map(|tool| {
+            let desc = tool.descriptor().clone();
+            (desc.id.clone(), desc)
+        })
+        .collect();
+    let run_bg = &bg_tools["run_in_background"];
+    assert!(
+        run_bg.description.to_lowercase().contains("asynchronous")
+            && run_bg.description.to_lowercase().contains("busy-poll"),
+        "run_in_background must state async semantics and warn against busy-polling: {}",
+        run_bg.description
+    );
+    for query_tool in ["get_background_task", "list_background_tasks"] {
+        assert_eq!(
+            bg_tools[query_tool].result_trust,
+            ToolResultTrust::UntrustedExternal,
+            "{query_tool} must carry UntrustedExternal so results enter `<untrusted_external_data>`"
+        );
+    }
+    assert!(
+        bg_tools["get_background_task"]
+            .description
+            .contains("indeterminate"),
+        "get_background_task must document `indeterminate` handling"
+    );
+
+    // G-WEB-01: Both web tools carry UntrustedExternal trust.
+    assert_eq!(
+        web_search_descriptor().result_trust,
+        ToolResultTrust::UntrustedExternal
+    );
+    assert_eq!(
+        web_fetch_descriptor().result_trust,
+        ToolResultTrust::UntrustedExternal
+    );
+
+    // G-MA-04: Compiled Native `agent_run` injects `enum` of allowed delegate ids.
+    let primary_binding =
+        awaken_runtime_contract::resolved::ModelBinding::parse("default", "stub", "genai")
+            .expect("valid stub binding");
+    let primary_candidate =
+        awaken_runtime_contract::resolved::ResolvedModelCandidate::host(primary_binding.clone());
+    let mut cfg = awaken_agent_config::AgentConfig {
+        id: "coordinator".into(),
+        model_binding: awaken_agent_config::ModelSelection::Pinned(primary_binding),
+        multiagent: Some(awaken_agent_config::MultiagentConfig {
+            agents: vec![
+                awaken_agent_config::MultiagentTarget::Agent {
+                    id: "researcher".into(),
+                    version: None,
+                },
+                awaken_agent_config::MultiagentTarget::Agent {
+                    id: "reviewer".into(),
+                    version: None,
+                },
+            ],
+        }),
+        ..Default::default()
+    };
+    let catalog: Vec<_> = builtins.into_iter().map(|b| b.into_descriptor()).collect();
+    cfg.tool_ids = vec!["read".into()];
+    let snapshot = awaken_agent_config::compile_published(
+        &cfg,
+        &catalog,
+        Default::default(),
+        primary_candidate,
+        Vec::new(),
+        None,
+        |_| true,
+    )
+    .expect("compile coordinator");
+    let compiled_agent_run = snapshot
+        .resolved_spec
+        .tool_descriptors
+        .iter()
+        .find(|d| d.id == AGENT_RUN)
+        .expect("compiled agent_run descriptor");
+    assert_eq!(
+        compiled_agent_run.parameters["properties"]["agent_id"]["enum"],
+        json!(["researcher", "reviewer"]),
+        "compiled Native agent_run must expose target enum"
+    );
 }

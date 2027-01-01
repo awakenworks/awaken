@@ -102,6 +102,25 @@ commit-checks:
             tags: [read-only]
             run: python3 scripts/ci/parallel_check.py --hook-label file-limits --timeout 600 --read-only --shell 'python3 scripts/ci/check_file_limits.py --staged' --
 
+    - name: read-only-phase-1b
+      group:
+        parallel: true
+        jobs:
+          # 4. Monorepo git-hosted dependency pins & pnpm allowBuilds consistency.
+          - name: git-dep-pins
+            # >>> generated glob from check_git_dep_pins.py INPUT_GLOBS — do not edit
+            glob: "{Cargo.toml,examples/*/package.json,package.json,packages/*/package.json,pnpm-lock.yaml,pnpm-workspace.yaml,scripts/ci/check_git_dep_pins.py,web/package.json}"
+            # <<< generated glob
+            tags: [read-only]
+            run: python3 scripts/ci/parallel_check.py --hook-label git-dep-pins --timeout 600 --read-only --shell 'python3 scripts/ci/check_git_dep_pins.py' --
+          # 5. Ban PID-only temp_dir paths that collide across restarts / Windows PID reuse.
+          - name: tempdir-hygiene
+            # >>> generated glob from check_tempdir_hygiene.py INPUT_GLOBS — do not edit
+            glob: "{crates/**/*.rs,scripts/ci/check_tempdir_hygiene.py}"
+            # <<< generated glob
+            tags: [read-only]
+            run: python3 scripts/ci/parallel_check.py --hook-label tempdir-hygiene --timeout 600 --read-only --shell 'python3 scripts/ci/check_tempdir_hygiene.py' --
+
     # The required-run reader judges nextest's own list JSON and JUnit report;
     # its self-tests use small fixture reports and build nothing.
     - name: nextest-evidence
@@ -365,7 +384,7 @@ commit-checks:
                 #    a requirement. Every executable is selected or registered with a reason.
                 - name: lane-reachability
                   # >>> generated glob from check_lane_reachability.py INPUT_GLOBS — do not edit
-                  glob: "{.github/workflows/*.yml,contracts/**,crates/**/*.rs,crates/**/Cargo.toml,deploy/**/*,e2e/**/*,formal/coverage.toml,formal/obligations/**/*,lefthook.yml,package.json,packages/**,scripts/**/*,web/scripts/**,web/src/**/*}"
+                  glob: "{.github/workflows/*.yml,contracts/**,crates/**/*.rs,crates/**/Cargo.toml,deploy/**/*,e2e/**/*,formal/coverage.toml,formal/obligations/**/*,lefthook.yml,package.json,packages/**,scripts/**/*,web/e2e/**,web/scripts/**,web/src/**/*}"
                   # <<< generated glob
                   tags: [read-only]
                   run: python3 scripts/ci/parallel_check.py --hook-label lane-reachability --timeout 600 --read-only --shell 'python3 scripts/ci/check_lane_reachability.py' --
@@ -675,7 +694,7 @@ commit-checks:
       glob: "{Cargo.toml,Cargo.lock,deny.toml,crates/**/Cargo.toml}"
       # Fold to one shell command: Windows' hook launcher cannot carry the
       # nested double-quoted, multiline `sh -c` body intact.
-      run: python3 scripts/ci/parallel_check.py --hook-label check-dep-direction --timeout 14400 --shell 'if command -v cargo-deny >/dev/null 2>&1; then cargo-deny --exclude-dev --log-level error check --disable-fetch -D unused-wrapper bans sources; else echo '"'"'cargo-deny not installed; skipping dependency-direction check (cargo install cargo-deny)'"'"'; fi' --
+      run: python3 scripts/ci/parallel_check.py --hook-label check-dep-direction --timeout 14400 --shell 'if command -v cargo-deny >/dev/null 2>&1; then cargo-deny --exclude-dev --log-level error check --disable-fetch -D unused-wrapper bans sources && cargo-deny --log-level error check --disable-fetch licenses; else echo '"'"'cargo-deny not installed; skipping dependency-direction check (cargo install cargo-deny)'"'"'; fi' --
 
 
 commit-msg:

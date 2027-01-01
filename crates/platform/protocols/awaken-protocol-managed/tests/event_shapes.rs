@@ -57,7 +57,15 @@ fn unreachable_variants() -> BTreeMap<&'static str, &'static str> {
          variant requires, and a repository fault fails sandbox provisioning \
          before a Run can commit a `session.error`; reaching it is a projection \
          that does not exist yet, not a missing match arm.";
+    let media = "No neutral runtime fault code produces a structured media/file \
+         session error with `content_index`/`event_id` yet, so `SessionError::classify` \
+         never selects this variant.";
     BTreeMap::from([
+        ("error[file_not_found_error]", media),
+        ("error[image_dimensions_too_large_error]", media),
+        ("error[media_download_failed_error]", media),
+        ("error[media_processing_failed_error]", media),
+        ("error[media_rejected_error]", media),
         (
             "stop_details[refusal]",
             "`StopDetails` is uninhabited because no Runtime transition claims a \
@@ -343,6 +351,8 @@ fn samples() -> Vec<Event> {
         event(OutboundKind::AgentCustomToolUse {
             name: "lookup".into(),
             input: json!({}),
+            evaluated_permission: None,
+            evaluation: None,
             session_thread_id: None,
         }),
         event(OutboundKind::AgentMcpToolUse {

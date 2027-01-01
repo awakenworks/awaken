@@ -161,10 +161,10 @@ SILENT_SKIP_EXEMPTIONS: dict[str, str] = {
         "awaken-environment-image-build."
     ),
     "e2e/trace_backends_e2e.mjs": (
-        "Requires the Jaeger/Phoenix stack in e2e/phoenix/docker-compose.yml, "
+        "Requires the GreptimeDB/Phoenix stack in e2e/phoenix/docker-compose.yml, "
         "which no lane brings up. OTLP export is covered hermetically by "
-        "e2e/trace_capture_e2e.mjs against a collector fixture; what is "
-        "uncovered is the real backends' ingestion."
+        "e2e/trace_capture_e2e.mjs and e2e/metrics_export_e2e.mjs; pass "
+        "AWAKEN_TRACE_BACKENDS_REQUIRE=1 to enforce real GreptimeDB+Phoenix ingestion."
     ),
     "e2e/k3d/harness.sh": (
         "The admission helper exits zero when k3d/kubectl/docker are absent, "

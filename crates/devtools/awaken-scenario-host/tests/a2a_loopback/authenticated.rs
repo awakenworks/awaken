@@ -1,4 +1,6 @@
 //! One authenticated TCP peer for execution and durable cancellation composition.
+#![allow(unreachable_pub)]
+
 use super::*;
 use std::sync::Mutex;
 

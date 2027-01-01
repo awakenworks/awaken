@@ -15,6 +15,37 @@ use awaken_runtime_examples::coding_agent::{
     Approval, CodingSession, ScriptedCoder, build_runtime, coding_config,
 };
 
+struct TestTempDir(std::path::PathBuf);
+
+impl TestTempDir {
+    fn new(prefix: &str) -> Self {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let pid = std::process::id();
+        let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let rand = std::hash::BuildHasher::hash_one(
+            &std::collections::hash_map::RandomState::new(),
+            (pid, seq, nanos),
+        );
+        let path = std::env::temp_dir().join(format!("{prefix}_{pid}_{nanos}_{seq}_{rand:08x}"));
+        std::fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for TestTempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 #[tokio::test]
 async fn agent_reads_then_edits_a_file_after_approval() {
     // Cause/effect graph: C1 the scripted turn requests one Sandbox-target edit,
@@ -24,8 +55,8 @@ async fn agent_reads_then_edits_a_file_after_approval() {
     // C1,C2,C3 -> E1,E2,E3. (Missing C2 is covered by the runtime's
     // Sandbox-without-executor fail-closed rule; CodingSession guarantees C2.)
     // A real file in a temp dir, containing the text the agent will replace.
-    let dir = std::env::temp_dir().join(format!("awaken_coding_{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let temp = TestTempDir::new("awaken_coding");
+    let dir = temp.path();
     let file = dir.join("notes.txt");
     std::fs::write(&file, "status: TODO\n").unwrap();
     let path = file.to_str().unwrap().to_string();
@@ -36,7 +67,7 @@ async fn agent_reads_then_edits_a_file_after_approval() {
     let session = CodingSession::new_with_hand_context(
         runtime,
         coding_config("scripted-model").expect("model reference is an executable binding"),
-        HandToolContext::new(&dir),
+        HandToolContext::new(dir),
         awaken_time::system_clock(),
     );
 
@@ -90,8 +121,6 @@ async fn agent_reads_then_edits_a_file_after_approval() {
             .any(|m| m.role == Role::Assistant && m.text_content().contains("DONE")),
         "the assistant reported the edit"
     );
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -99,8 +128,8 @@ async fn a_denied_edit_does_not_mutate_the_file() {
     // Same graph as R1 above; decision-table R2: C1,C2,!C3 -> the read may run,
     // exactly one permission decision is committed, and the edit has zero file
     // side effects. This distinguishes denial from an unavailable Hand.
-    let dir = std::env::temp_dir().join(format!("awaken_coding_deny_{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let temp = TestTempDir::new("awaken_coding_deny");
+    let dir = temp.path();
     let file = dir.join("notes.txt");
     std::fs::write(&file, "status: TODO\n").unwrap();
     let path = file.to_str().unwrap().to_string();
@@ -110,7 +139,7 @@ async fn a_denied_edit_does_not_mutate_the_file() {
     let session = CodingSession::new_with_hand_context(
         runtime,
         coding_config("scripted-model").expect("model reference is an executable binding"),
-        HandToolContext::new(&dir),
+        HandToolContext::new(dir),
         awaken_time::system_clock(),
     );
 
@@ -146,6 +175,4 @@ async fn a_denied_edit_does_not_mutate_the_file() {
         }),
         "a denied resumed edit stays model-visible as an error"
     );
-
-    let _ = std::fs::remove_dir_all(&dir);
 }

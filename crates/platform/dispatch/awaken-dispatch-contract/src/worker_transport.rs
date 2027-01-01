@@ -171,6 +171,8 @@ pub struct DeliverAndClaimRequest {
 pub struct ClaimWorkerRequest {
     #[serde(default)]
     pub identity: Option<WorkerIdentity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

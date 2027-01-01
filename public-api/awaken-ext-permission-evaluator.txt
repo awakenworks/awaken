@@ -1,0 +1,32 @@
+pub mod awaken_ext_permission_evaluator
+pub struct awaken_ext_permission_evaluator::ConfigurableAutoEvaluator
+impl awaken_ext_permission_evaluator::ConfigurableAutoEvaluator
+pub fn awaken_ext_permission_evaluator::ConfigurableAutoEvaluator::build(awaken_runtime_contract::permission_evaluation::AutoEvaluationConfig, impl core::iter::traits::collect::IntoIterator<Item = alloc::string::String>, awaken_ext_permission_evaluator::EvaluatorRuntimeBackends) -> Self
+pub async fn awaken_ext_permission_evaluator::ConfigurableAutoEvaluator::evaluate_detailed(&self, &awaken_tool_contract::tool::ToolCall, &awaken_runtime_contract::permission_evaluation::AutoEvaluationContext) -> (awaken_ext_permission::AutoDecision, awaken_runtime_contract::permission_evaluation::AutoEvaluationReport)
+impl awaken_ext_permission::AsyncAutoPermissionEvaluator for awaken_ext_permission_evaluator::ConfigurableAutoEvaluator
+pub fn awaken_ext_permission_evaluator::ConfigurableAutoEvaluator::evaluate_allowed_narrowing<'life0, 'life1, 'life2, 'async_trait>(&'life0 self, &'life1 awaken_tool_contract::tool::ToolCall, &'life2 awaken_runtime_contract::permission_evaluation::AutoEvaluationContext) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::option::Option<awaken_ext_permission::AutoDecision>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait
+pub fn awaken_ext_permission_evaluator::ConfigurableAutoEvaluator::evaluate_auto<'life0, 'life1, 'life2, 'async_trait>(&'life0 self, &'life1 awaken_tool_contract::tool::ToolCall, &'life2 awaken_runtime_contract::permission_evaluation::AutoEvaluationContext) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = awaken_ext_permission::AutoDecision> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait
+pub fn awaken_ext_permission_evaluator::ConfigurableAutoEvaluator::process_bound(&self) -> bool
+pub struct awaken_ext_permission_evaluator::EvaluatorRuntimeBackends
+pub awaken_ext_permission_evaluator::EvaluatorRuntimeBackends::escalation_llm: core::option::Option<(alloc::sync::Arc<dyn awaken_runtime_contract::llm::LlmExecutor>, awaken_runtime_contract::resolved::model_binding::ModelBinding)>
+pub awaken_ext_permission_evaluator::EvaluatorRuntimeBackends::escalation_system_one: core::option::Option<alloc::sync::Arc<dyn awaken_provider_systemone::DecisionExecutor>>
+pub awaken_ext_permission_evaluator::EvaluatorRuntimeBackends::escalation_system_one_model: core::option::Option<alloc::string::String>
+pub awaken_ext_permission_evaluator::EvaluatorRuntimeBackends::primary_llm: core::option::Option<(alloc::sync::Arc<dyn awaken_runtime_contract::llm::LlmExecutor>, awaken_runtime_contract::resolved::model_binding::ModelBinding)>
+pub awaken_ext_permission_evaluator::EvaluatorRuntimeBackends::primary_system_one: core::option::Option<alloc::sync::Arc<dyn awaken_provider_systemone::DecisionExecutor>>
+pub awaken_ext_permission_evaluator::EvaluatorRuntimeBackends::primary_system_one_model: core::option::Option<alloc::string::String>
+impl core::fmt::Debug for awaken_ext_permission_evaluator::EvaluatorRuntimeBackends
+pub fn awaken_ext_permission_evaluator::EvaluatorRuntimeBackends::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub struct awaken_ext_permission_evaluator::LlmAutoEvaluator
+impl awaken_ext_permission_evaluator::LlmAutoEvaluator
+pub async fn awaken_ext_permission_evaluator::LlmAutoEvaluator::evaluate_checks_only(&self, &awaken_tool_contract::tool::ToolCall, &awaken_runtime_contract::permission_evaluation::AutoEvaluationContext, &[&awaken_runtime_contract::permission_evaluation::PermissionCheckRule]) -> core::option::Option<awaken_ext_permission::AutoDecision>
+pub async fn awaken_ext_permission_evaluator::LlmAutoEvaluator::evaluate_detailed(&self, &awaken_tool_contract::tool::ToolCall, &awaken_runtime_contract::permission_evaluation::AutoEvaluationContext, &[&awaken_runtime_contract::permission_evaluation::PermissionCheckRule], &str) -> (awaken_ext_permission::AutoDecision, awaken_runtime_contract::permission_evaluation::AutoEvaluationReport)
+pub fn awaken_ext_permission_evaluator::LlmAutoEvaluator::new(alloc::sync::Arc<dyn awaken_runtime_contract::llm::LlmExecutor>, awaken_runtime_contract::resolved::model_binding::ModelBinding, awaken_runtime_contract::permission_evaluation::EvaluatorBackendConfig, awaken_runtime_contract::permission_evaluation::AutoContextLimits, awaken_runtime_contract::permission_evaluation::AutoErrorFallback, core::option::Option<alloc::string::String>) -> Self
+impl core::fmt::Debug for awaken_ext_permission_evaluator::LlmAutoEvaluator
+pub fn awaken_ext_permission_evaluator::LlmAutoEvaluator::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub struct awaken_ext_permission_evaluator::SystemOneAutoEvaluator
+impl awaken_ext_permission_evaluator::SystemOneAutoEvaluator
+pub async fn awaken_ext_permission_evaluator::SystemOneAutoEvaluator::evaluate_checks_only(&self, &awaken_tool_contract::tool::ToolCall, &awaken_runtime_contract::permission_evaluation::AutoEvaluationContext, &[&awaken_runtime_contract::permission_evaluation::PermissionCheckRule]) -> core::option::Option<awaken_ext_permission::AutoDecision>
+pub async fn awaken_ext_permission_evaluator::SystemOneAutoEvaluator::evaluate_detailed(&self, &awaken_tool_contract::tool::ToolCall, &awaken_runtime_contract::permission_evaluation::AutoEvaluationContext, &[&awaken_runtime_contract::permission_evaluation::PermissionCheckRule], &str) -> (awaken_ext_permission::AutoDecision, awaken_runtime_contract::permission_evaluation::AutoEvaluationReport)
+pub fn awaken_ext_permission_evaluator::SystemOneAutoEvaluator::new(alloc::sync::Arc<dyn awaken_provider_systemone::DecisionExecutor>, awaken_runtime_contract::permission_evaluation::EvaluatorBackendConfig, awaken_runtime_contract::permission_evaluation::AutoContextLimits, awaken_runtime_contract::permission_evaluation::AutoErrorFallback, core::option::Option<alloc::string::String>) -> Self
+pub fn awaken_ext_permission_evaluator::SystemOneAutoEvaluator::with_resolved_model(self, core::option::Option<alloc::string::String>) -> Self
+pub const fn awaken_ext_permission_evaluator::fallback_decision(awaken_runtime_contract::permission_evaluation::AutoErrorFallback) -> awaken_ext_permission::AutoDecision

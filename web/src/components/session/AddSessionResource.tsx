@@ -2,7 +2,7 @@
 // @formal reason: Session resource attachment selects and submits resource inputs for a Session.
 import { useRef, useState } from "react";
 import { useQueries, useQuery } from "@tanstack/react-query";
-import { Button } from "@awaken/ui";
+import { Button } from "@awaken/ui/core";
 import { text as uiText, useTranslationUpdates } from "../../i18n";
 import { api, fileMetadataQuery, IdempotencyScope, memoryStoresQuery } from "../../lib/api/client";
 import { addSessionResource, InputChangeUnapplied, resourceInput, resourceManifestPath, sessionInputName, type SessionResourceObservation } from "../../lib/session-resources";

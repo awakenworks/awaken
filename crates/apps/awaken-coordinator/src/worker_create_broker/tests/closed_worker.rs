@@ -435,3 +435,169 @@ async fn exited_worker_closes_its_original_create_ledger_before_releasing_eviden
         assert_eq!(store.load_physical_attempt(&run).await.unwrap(), original);
     }
 }
+
+#[tokio::test]
+async fn seal_predecessor_preserves_isolation_backend_error_detail() {
+    let f = fixture::broker_fixture(|_| {}).await;
+    fixture::quiesce_worker(f.directory.as_ref(), &f.identity).await;
+    // Inject a ticket whose isolation is pending, then corrupt the ledger UID
+    // or force a forbidden/backend error on policy attestation to verify the
+    // broker surfaces the underlying RuntimeError diagnostic instead of
+    // swallowing it into an opaque 503 string.
+    {
+        let mut stored = f.stored.lock().unwrap();
+        let cm = stored.as_mut().unwrap();
+        let raw = cm["data"]["ledger"].as_str().unwrap().to_owned();
+        let mut state: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let group = group_for(&f.identity);
+        let ticket_req = CreateTicketRequest::new(
+            group.clone(),
+            "pods",
+            "sandbox-ns",
+            "awaken-scope",
+            "a".repeat(64),
+        )
+        .unwrap();
+        state["worker_sealed"] = serde_json::json!(true);
+        state["groups"] = serde_json::json!({ group: "sealed" });
+        state["tickets"] = serde_json::json!({
+            ticket_req.key(): {
+                "request": ticket_req,
+                "status": "in_flight",
+                "origin": "worker",
+                "isolation_id": "0123456789abcdef0123456789abcdef",
+                "isolation_pending": true
+            }
+        });
+        cm["data"]["ledger"] = serde_json::json!(state.to_string());
+    }
+    // Point isolation policy read at a failing backend by breaking the ConfigMap UID
+    // after seal_worker_requests? Even simpler: mutate the ledger ConfigMap to fail
+    // isolation with a forbidden status via the test fixture's policy_forbidden hook
+    // if available, or verify `seal_worker_requests` / `seal_predecessor` error detail.
+    // Here we remove `policy`? No, missing policy returns Unknown. Instead test
+    // directly with a mock `K8sCreateBrokerEffects` that returns a 403 Forbidden error.
+    let failing_ledger = Arc::new(FailingIsolationLedger {
+        inner: f.ledger.clone(),
+    });
+    let broker = K8sCreateBroker::new(
+        failing_ledger,
+        &f.broker.worker_namespace,
+        &f.broker.sandbox_namespace,
+        &f.broker.provider_id,
+    );
+    let predecessor = SandboxEffectFence::new(
+        "old-effect",
+        &f.identity.worker_id,
+        f.identity.lease_owner(),
+        1,
+        u64::MAX,
+    )
+    .unwrap();
+    let err = broker
+        .seal_predecessor(f.directory.clone(), "scope", &predecessor, "awaken-scope")
+        .await
+        .expect_err("backend RBAC 403 during isolation must fail closed as Unavailable");
+    assert_eq!(
+        err.kind,
+        awaken_session_execution_contract::ApplicationErrorKind::Unavailable
+    );
+    assert!(
+        err.message
+            .contains("old Worker Create isolation is unverified"),
+        "base error context must remain: {}",
+        err.message
+    );
+    assert!(
+        err.message.contains("validatingadmissionpolicies") && err.message.contains("Forbidden"),
+        "underlying RBAC diagnostic must be preserved (anti-swallow): {}",
+        err.message
+    );
+}
+
+struct FailingIsolationLedger {
+    inner: Arc<K8sWorkerCreateLedger>,
+}
+
+#[async_trait::async_trait]
+impl awaken_container_contract::K8sCreateBrokerEffects for FailingIsolationLedger {
+    fn control_namespace(&self) -> &str {
+        self.inner.control_namespace()
+    }
+    fn configuration_fingerprint(&self) -> &str {
+        self.inner.configuration_fingerprint()
+    }
+    async fn admit_request(
+        &self,
+        binding: K8sLedgerBinding<'_>,
+        request: &CreateTicketRequest,
+    ) -> Result<
+        (
+            TicketAdmission,
+            awaken_container_contract::CreateReplyProfile,
+        ),
+        awaken_container_contract::RuntimeError,
+    > {
+        self.inner.admit_request(binding, request).await
+    }
+    async fn ticket_for(
+        &self,
+        binding: K8sLedgerBinding<'_>,
+        request: &CreateTicketRequest,
+    ) -> Result<
+        Option<awaken_container_contract::CreateTicket>,
+        awaken_container_contract::RuntimeError,
+    > {
+        self.inner.ticket_for(binding, request).await
+    }
+    async fn finish_request(
+        &self,
+        binding: K8sLedgerBinding<'_>,
+        request: &CreateTicketRequest,
+        result: &TicketResult,
+    ) -> Result<(), awaken_container_contract::RuntimeError> {
+        self.inner.finish_request(binding, request, result).await
+    }
+    async fn seal_group_and_join(
+        &self,
+        binding: K8sLedgerBinding<'_>,
+        group: &str,
+    ) -> Result<RequestJoin, awaken_container_contract::RuntimeError> {
+        self.inner.seal_group_and_join(binding, group).await
+    }
+    async fn reserve_terminal_claim_pod_and_join(
+        &self,
+        _binding: K8sLedgerBinding<'_>,
+        _group: &str,
+        _scope: &str,
+        _expected_pod_name: &str,
+    ) -> Result<RequestJoin, awaken_container_contract::RuntimeError> {
+        Err(awaken_container_contract::RuntimeError::Backend(
+            "ApiError: validatingadmissionpolicies.admissionregistration.k8s.io \"awaken-create-isolation\" is forbidden: Forbidden (403)".into(),
+        ))
+    }
+    async fn seal_worker(
+        &self,
+        binding: K8sLedgerBinding<'_>,
+    ) -> Result<(), awaken_container_contract::RuntimeError> {
+        self.inner.seal_worker(binding).await
+    }
+    async fn read_original(
+        &self,
+        path: &str,
+        profile: awaken_container_contract::CreateReplyProfile,
+    ) -> Result<
+        awaken_container_contract::OriginalReadback,
+        awaken_container_contract::RawCreateFailurePhase,
+    > {
+        self.inner.read_original(path, profile).await
+    }
+    async fn post_create(
+        &self,
+        path: &str,
+        body: Vec<u8>,
+        profile: awaken_container_contract::CreateReplyProfile,
+    ) -> Result<(u16, Vec<u8>), awaken_container_contract::RawCreateFailurePhase> {
+        self.inner.post_create(path, body, profile).await
+    }
+}

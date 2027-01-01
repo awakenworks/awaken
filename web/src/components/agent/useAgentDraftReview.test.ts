@@ -63,7 +63,7 @@ function mountReview(overrides: Partial<Parameters<typeof useAgentDraftReview>[0
   const onChecked = vi.fn();
   const onIssues = vi.fn();
   const onError = vi.fn();
-  const saveConfig = vi.fn(async () => {});
+  const saveConfig = vi.fn(async () => 1 as number | undefined);
   const saveResources = vi.fn(async () => {});
 
   const opts: Parameters<typeof useAgentDraftReview>[0] = {
@@ -90,6 +90,7 @@ function mountReview(overrides: Partial<Parameters<typeof useAgentDraftReview>[0
     nextOpts: Parameters<typeof useAgentDraftReview>[0],
     { commit = true }: { commit?: boolean } = {},
   ) {
+    harness.fetchQuery.mockResolvedValue({ ...nextOpts.config, generation: nextOpts.config.generation ?? 1 });
     harness.refIndex = 0;
     harness.effects = [];
     harness.layoutEffects = [];

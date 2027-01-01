@@ -22,8 +22,10 @@ mod outbox;
 mod replay;
 use replay::insert_session_revision;
 pub use replay::{
-    REPLAY_COMPATIBLE_VERSIONS, REPLAY_MIGRATION_TARGET, lock_session_for_run_archive,
-    replay_bundle, session_activity_revision, session_revision_at,
+    REPLAY_COMPATIBLE_VERSIONS, REPLAY_MIGRATION_TARGET, SessionArchiveLockInput,
+    lock_session_and_activity_revision, lock_session_for_run_archive,
+    lock_sessions_and_activity_revisions_batch, replay_bundle, session_activity_revision,
+    session_revision_at,
 };
 mod operations;
 mod participation;
@@ -358,12 +360,13 @@ impl PostgresManagedSessionRepository {
             .map_err(storage)?;
         // Pre-convergence only runs before the PostgreSQL replay bundle exists.
         let query = if sync_indexes {
-            "SELECT session_id, scope_id, revision,
+            "SELECT session_id, scope_id, revision, environment_phase,
                     managed_session_expand(session_id, revision, aggregate_json) AS aggregate_json,
                     managed_session_is_compact(aggregate_json) AS compact
              FROM managed_session ORDER BY session_id"
         } else {
-            "SELECT session_id, scope_id, aggregate_json, revision, FALSE AS compact
+            "SELECT session_id, scope_id, aggregate_json, revision,
+                    'unmaterialized'::text AS environment_phase, FALSE AS compact
              FROM managed_session ORDER BY session_id"
         };
         let rows = sqlx::query(query)
@@ -374,6 +377,7 @@ impl PostgresManagedSessionRepository {
             let stored_session_id: String = row.try_get("session_id").map_err(storage)?;
             let scope_id: String = row.try_get("scope_id").map_err(storage)?;
             let aggregate_json: Option<String> = row.try_get("aggregate_json").map_err(storage)?;
+            let stored_phase: String = row.try_get("environment_phase").map_err(storage)?;
             let compact: bool = row.try_get("compact").map_err(storage)?;
             let (session, canonical) = normalize_published_row(
                 &stored_session_id,
@@ -381,6 +385,7 @@ impl PostgresManagedSessionRepository {
                 row.try_get("revision").map_err(storage)?,
             )
             .map_err(corrupt)?;
+            let expected_phase = environment_phase_str(session.environment.step().phase());
             if compact {
                 let document = aggregate_json
                     .as_deref()
@@ -390,16 +395,46 @@ impl PostgresManagedSessionRepository {
                         "compact Session root requires a versioned normalization",
                     ));
                 }
+                if sync_indexes && stored_phase != expected_phase {
+                    sqlx::query(
+                        "UPDATE managed_session SET environment_phase=$2 WHERE session_id=$1",
+                    )
+                    .bind(&stored_session_id)
+                    .bind(expected_phase)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(storage)?;
+                }
             } else if let Some(canonical) = canonical {
-                sqlx::query(
-                    "UPDATE managed_session SET aggregate_json=$2, revision=$3 WHERE session_id=$1",
-                )
-                .bind(stored_session_id)
-                .bind(canonical)
-                .bind(i64::try_from(session.revision.0).map_err(corrupt)?)
-                .execute(&mut *tx)
-                .await
-                .map_err(storage)?;
+                if sync_indexes {
+                    sqlx::query(
+                        "UPDATE managed_session SET aggregate_json=$2, revision=$3, environment_phase=$4 WHERE session_id=$1",
+                    )
+                    .bind(&stored_session_id)
+                    .bind(canonical)
+                    .bind(i64::try_from(session.revision.0).map_err(corrupt)?)
+                    .bind(expected_phase)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(storage)?;
+                } else {
+                    sqlx::query(
+                        "UPDATE managed_session SET aggregate_json=$2, revision=$3 WHERE session_id=$1",
+                    )
+                    .bind(&stored_session_id)
+                    .bind(canonical)
+                    .bind(i64::try_from(session.revision.0).map_err(corrupt)?)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(storage)?;
+                }
+            } else if sync_indexes && stored_phase != expected_phase {
+                sqlx::query("UPDATE managed_session SET environment_phase=$2 WHERE session_id=$1")
+                    .bind(&stored_session_id)
+                    .bind(expected_phase)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(storage)?;
             }
             if sync_indexes {
                 Self::sync_session_indexes(&mut tx, &scope_id, &session).await?;
@@ -517,7 +552,7 @@ impl PostgresManagedSessionRepository {
             let cursor = keyset_predicate("root.session_id", "$1::text", after.is_some());
             let limit = RECOVERY_BATCH_SIZE;
             let sql = format!(
-                "SELECT root.session_id, root.scope_id, root.revision,
+                "SELECT root.session_id, root.scope_id, root.revision, root.environment_phase,
                         managed_session_expand(root.session_id, root.revision, root.aggregate_json) AS aggregate_json,
                         managed_session_is_compact(root.aggregate_json) AS compact, \
                         work.observed_revision, work.worker_owner, \
@@ -537,13 +572,16 @@ impl PostgresManagedSessionRepository {
                               ORDER BY ref.memory_store_id) AS memory_stores, \
                         catalog.scope_id AS catalog_scope_id, \
                         catalog.sort_created_at_ms AS catalog_sort_created_at_ms, \
+                        catalog.sort_updated_at_ms AS catalog_sort_updated_at_ms, \
                         catalog.created_at_known::bigint AS catalog_created_at_known, \
                         catalog.is_archived::bigint AS catalog_is_archived, \
                         catalog.status AS catalog_status, \
                         catalog.agent_id AS catalog_agent_id, \
                         catalog.agent_version AS catalog_agent_version, \
                         catalog.deployment_id AS catalog_deployment_id, \
-                        catalog.private_binding_key AS catalog_private_binding_key \
+                        catalog.private_binding_key AS catalog_private_binding_key, \
+                        catalog.owner_user_id AS catalog_owner_user_id, \
+                        catalog.owner_tenant_id AS catalog_owner_tenant_id \
                  FROM managed_session root \
                  LEFT JOIN managed_session_reconciliation_work work \
                    ON work.session_id = root.session_id \
@@ -587,6 +625,12 @@ impl PostgresManagedSessionRepository {
                 if !stored_document_matches(&aggregate_json, &canonical, compact)? {
                     return Err(corrupt(
                         "managed Session aggregate requires operational migration normalization",
+                    ));
+                }
+                let actual_phase: String = row.try_get("environment_phase").map_err(storage)?;
+                if actual_phase != environment_phase_str(session.environment.step().phase()) {
+                    return Err(corrupt(
+                        "managed Session environment_phase index requires operational migration rebuild",
                     ));
                 }
                 let actual_revision: Option<i64> =
@@ -675,6 +719,10 @@ impl PostgresManagedSessionRepository {
                                 .map_err(storage)?
                                 == Some(expected.sort_created_at_ms)
                             && row
+                                .try_get::<Option<i64>, _>("catalog_sort_updated_at_ms")
+                                .map_err(storage)?
+                                == Some(expected.sort_updated_at_ms)
+                            && row
                                 .try_get::<Option<i64>, _>("catalog_created_at_known")
                                 .map_err(storage)?
                                 == Some(expected.created_at_known)
@@ -705,6 +753,16 @@ impl PostgresManagedSessionRepository {
                                 .try_get::<Option<String>, _>("catalog_private_binding_key")
                                 .map_err(storage)?
                                 == expected.private_binding_key
+                            && row
+                                .try_get::<Option<String>, _>("catalog_owner_user_id")
+                                .map_err(storage)?
+                                .as_deref()
+                                == expected.owner_user_id
+                            && row
+                                .try_get::<Option<String>, _>("catalog_owner_tenant_id")
+                                .map_err(storage)?
+                                .as_deref()
+                                == expected.owner_tenant_id
                     }
                     _ => false,
                 };
@@ -1178,14 +1236,15 @@ impl SessionRepository for PostgresManagedSessionRepository {
             session.revision = new_revision;
             let inserted = sqlx::query(
                 r#"INSERT INTO managed_session
-                (session_id, scope_id, revision, aggregate_json)
-             VALUES ($1, $2, $3, $4)
+                (session_id, scope_id, revision, aggregate_json, environment_phase)
+             VALUES ($1, $2, $3, $4, $5)
              ON CONFLICT (session_id) DO NOTHING"#,
             )
             .bind(session.session_id.as_str())
             .bind(owner_scope)
             .bind(db_revision(new_revision)?)
             .bind(aggregate_str(&session)?)
+            .bind(environment_phase_str(session.environment.step().phase()))
             .execute(&mut *tx)
             .await
             .map_err(storage)?
@@ -1311,13 +1370,30 @@ impl SessionRepository for PostgresManagedSessionRepository {
         &self,
         phase: SessionEnvironmentPhase,
     ) -> Result<u64, SessionRepositoryError> {
-        let rows = sqlx::query_as::<_, (String, String, i64)>(
-            "SELECT session_id, managed_session_expand(session_id, revision, aggregate_json), revision
-             FROM managed_session ORDER BY session_id",
+        let mut tx = self.pool.begin().await.map_err(storage)?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            .execute(&mut *tx)
+            .await
+            .map_err(storage)?;
+        let quarantined: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM managed_session_quarantine LIMIT 1)")
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(storage)?;
+        if quarantined {
+            return Err(corrupt(
+                "Session Environment phase count is quarantined by a corrupt canonical root",
+            ));
+        }
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*)::bigint FROM managed_session WHERE environment_phase = $1",
         )
-            .fetch(&self.pool)
-            .map_err(storage);
-        count_environment_phase(rows, phase).await
+        .bind(environment_phase_str(phase))
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(storage)?;
+        tx.commit().await.map_err(storage)?;
+        u64::try_from(count).map_err(corrupt)
     }
 
     async fn idempotency_receipt(
@@ -1419,6 +1495,7 @@ impl PostgresManagedSessionRepository {
             scan.next_cursor =
                 Some(awaken_session_contract::SessionScanCursor::after_session_id(session_id));
         }
+        let mut healthy_quarantine_ids = Vec::new();
         for row in rows {
             let session_id: String = row.try_get("session_id").map_err(storage)?;
             let encoded = EncodedSessionRow {
@@ -1434,11 +1511,7 @@ impl PostgresManagedSessionRepository {
             }
             match decode(encoded) {
                 Ok(session) => {
-                    sqlx::query("DELETE FROM managed_session_quarantine WHERE session_id = $1")
-                        .bind(&session_id)
-                        .execute(&mut *tx)
-                        .await
-                        .map_err(storage)?;
+                    healthy_quarantine_ids.push(session_id.clone());
                     if preparation_only && !session.is_run_free_preparation_candidate() {
                         return Err(corrupt(format!(
                             "Session preparation candidate index disagrees with root {session_id}"
@@ -1470,6 +1543,13 @@ impl PostgresManagedSessionRepository {
                     .map_err(storage)?;
                 }
             }
+        }
+        if !healthy_quarantine_ids.is_empty() {
+            sqlx::query("DELETE FROM managed_session_quarantine WHERE session_id = ANY($1)")
+                .bind(&healthy_quarantine_ids)
+                .execute(&mut *tx)
+                .await
+                .map_err(storage)?;
         }
         for row in sqlx::query(
             "SELECT session_id, reason FROM managed_session_quarantine \

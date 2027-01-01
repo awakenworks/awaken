@@ -4,7 +4,7 @@
 import { text as uiText, useTranslationUpdates } from "../../i18n";
 import ApiProblemNotice from "../app/ApiProblemNotice";
 import { useId } from "react";
-import { CheckPicker } from "@awaken/ui";
+import { CheckPicker } from "@awaken/ui/core";
 import { useQuery } from "@tanstack/react-query";
 import { api, ws } from "../../lib/api/client";
 import type { Page, Vault } from "../../lib/api/types";

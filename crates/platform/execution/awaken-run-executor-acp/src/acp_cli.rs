@@ -360,17 +360,59 @@ impl AcpLaunch {
             });
     }
 
-    /// Apply this CLI's declared unattended permission policy when no explicit
-    /// `session_mode` was selected by the caller.
+    /// Apply this CLI's declared unattended permission policy (`SessionMode` or
+    /// `LaunchArgs`) without duplicating flags or overriding an explicit
+    /// `session_mode` already selected by the caller.
+    ///
+    /// Default launches omit unattended bypasses so interactive Chat and
+    /// approval-guarded runs pass through ACP `session/request_permission`;
+    /// callers opt into unattended mode explicitly through this method.
     pub fn project_unattended_mode(&mut self, cli: &AcpCli) {
-        if self.session_mode.is_some() {
-            return;
+        match cli.unattended_permission_policy {
+            awaken_acp_catalog::StaticUnattendedPermissionPolicy::SessionMode(mode_id) => {
+                if self.session_mode.is_none() {
+                    self.session_mode = Some(mode_id.to_owned());
+                }
+            }
+            awaken_acp_catalog::StaticUnattendedPermissionPolicy::LaunchArgs(args) => {
+                for flag in args {
+                    if !self.argv.iter().any(|existing| existing == flag) {
+                        self.argv.push((*flag).to_owned());
+                    }
+                }
+            }
+            awaken_acp_catalog::StaticUnattendedPermissionPolicy::None => {}
         }
+    }
+
+    /// Apply this CLI's declared unattended permission policy validated against
+    /// a live [`awaken_acp_contract::NegotiatedAcpCapabilities`] profile when
+    /// available.
+    ///
+    /// If the CLI uses `SessionMode` and the negotiated profile does not
+    /// advertise that mode, this fails closed instead of silently falling back
+    /// to an unverified posture.
+    pub fn project_unattended_mode_with_capabilities(
+        &mut self,
+        cli: &AcpCli,
+        negotiated: Option<&awaken_acp_contract::NegotiatedAcpCapabilities>,
+    ) -> Result<(), OpenError> {
         if let awaken_acp_catalog::StaticUnattendedPermissionPolicy::SessionMode(mode_id) =
             cli.unattended_permission_policy
+            && self.session_mode.is_none()
+            && let Some(capabilities) = negotiated
+            && !capabilities
+                .modes
+                .iter()
+                .any(|mode| mode.native_id == mode_id)
         {
-            self.session_mode = Some(mode_id.to_owned());
+            return Err(OpenError(format!(
+                "unattended_session_mode_unsupported: `{}` does not advertise mode `{mode_id}`",
+                cli.id
+            )));
         }
+        self.project_unattended_mode(cli);
+        Ok(())
     }
 }
 

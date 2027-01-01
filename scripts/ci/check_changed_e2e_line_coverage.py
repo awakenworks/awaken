@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import argparse
 import collections
+import json
+import os
 import pathlib
 import re
 import subprocess
@@ -262,21 +264,111 @@ def unreachable_lines(manifest: str | None) -> tuple[dict[str, set[int]], list[d
     return dict(by_path), normalized
 
 
-def coverage_exclusions(manifest: str = "scripts/ci/e2e_unreachable.toml") -> str:
-    """The served-process denominator has one owner, shared by both reports."""
+def coverage_exclusions(
+    manifest: str = "scripts/ci/e2e_unreachable.toml",
+    *,
+    key: str = "ignore_filename_regex",
+) -> str:
+    """The coverage denominator has one audited TOML owner."""
     document = tomllib.loads((ROOT / manifest).read_text(encoding="utf-8"))
-    pattern = document.get("ignore_filename_regex")
+    pattern = document.get(key)
     if document.get("version") != 1 or not isinstance(pattern, str) or not pattern:
-        raise ValueError(f"{manifest}: expected version 1 and ignore_filename_regex")
+        raise ValueError(f"{manifest}: expected version 1 and {key}")
     re.compile(pattern)
     return pattern
+
+
+def _map_paths_to_packages(paths: list[str] | set[str]) -> list[str]:
+    """Map repository-relative Rust paths to their owning Cargo workspace packages."""
+    if not paths:
+        return []
+    metadata = json.loads(
+        run("cargo", "metadata", "--no-deps", "--locked", "--format-version", "1")
+    )
+    resolved_root = ROOT.resolve()
+    owners: list[tuple[str, str]] = []
+    for package in metadata.get("packages", []):
+        manifest_dir = pathlib.Path(package["manifest_path"]).resolve().parent
+        try:
+            rel_dir = manifest_dir.relative_to(resolved_root).as_posix()
+        except ValueError:
+            continue
+        owners.append((rel_dir, str(package["name"])))
+    owners.sort(key=lambda item: len(item[0]), reverse=True)
+    selected: set[str] = set()
+    for relative in paths:
+        for rel_dir, name in owners:
+            if relative.startswith(rel_dir + "/"):
+                selected.add(name)
+                break
+    return sorted(selected)
+
+
+def changed_owner_packages(
+    base: str,
+    ignore: re.Pattern[str] | None,
+) -> list[str]:
+    """Map changed production Rust lines to their owning Cargo workspace packages."""
+    changed, _ = changed_lines(base, ignore)
+    return _map_paths_to_packages(set(changed))
+
+
+def changed_test_packages(base: str) -> list[str]:
+    """Map any changed Rust source/test files under crates/ to owning Cargo packages."""
+    baseline = diff_base(base)
+    names = run(
+        "git",
+        "-c",
+        "core.quotePath=false",
+        "diff",
+        "--name-only",
+        "--diff-filter=ACMRT",
+        baseline,
+        "--",
+        "crates",
+    ).splitlines()
+    rust_paths = {
+        path.strip()
+        for path in names
+        if path.strip().startswith("crates/") and path.strip().endswith(".rs")
+    }
+    return _map_paths_to_packages(rust_paths)
+
+
+def emit_warning(title: str, message: str) -> None:
+    """Print a soft threshold warning and surface it to GitHub Actions when present."""
+
+    print(f"WARNING: {message}")
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        print(f"::warning title={title}::{message}")
+    summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary_path:
+        with pathlib.Path(summary_path).open("a", encoding="utf-8") as handle:
+            handle.write(f"> [!WARNING]\n> **{title}**: {message}\n\n")
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(allow_abbrev=False)
     parser.add_argument("--print-ignore-filename-regex", action="store_true")
+    parser.add_argument("--print-rust-ignore-filename-regex", action="store_true")
+    parser.add_argument(
+        "--list-changed-packages",
+        action="store_true",
+        help="print sorted Cargo package names owning changed production Rust lines and exit",
+    )
+    parser.add_argument(
+        "--list-changed-test-packages",
+        action="store_true",
+        help="print sorted Cargo package names owning any changed Rust file (including tests) and exit",
+    )
     parser.add_argument("--base", default="origin/main")
     parser.add_argument("--minimum", type=float, default=0.95)
+    parser.add_argument(
+        "--warn-below",
+        type=float,
+        default=None,
+        help="emit a soft warning when coverage passes --minimum but is below this target",
+    )
     parser.add_argument(
         "--ignore-filename-regex",
         help="apply the production reachability exclusions used by the coverage report",
@@ -294,10 +386,22 @@ def main() -> None:
         help="audited changed lines that cannot be selected through a served API",
     )
     parser.add_argument(
+        "--warn-unreachable-fraction",
+        type=float,
+        default=None,
+        help="emit a soft warning if audited non-API lines exceed this share",
+    )
+    parser.add_argument(
         "--maximum-unreachable-fraction",
         type=float,
         default=0.15,
         help="fail if audited non-API lines exceed this share of changed executable lines",
+    )
+    parser.add_argument(
+        "--min-changed-lines",
+        type=int,
+        default=0,
+        help="only hard-fail on --minimum when at least this many executable lines changed; smaller diffs warn instead",
     )
     parser.add_argument(
         "--label",
@@ -308,11 +412,9 @@ def main() -> None:
     if args.print_ignore_filename_regex:
         print(coverage_exclusions())
         return
-    if not 0.0 < args.minimum < 1.0:
-        parser.error("--minimum must be between zero and one")
-    if not 0.0 <= args.maximum_unreachable_fraction < 1.0:
-        parser.error("--maximum-unreachable-fraction must be between zero and one")
-
+    if args.print_rust_ignore_filename_regex:
+        print(coverage_exclusions(key="rust_ignore_filename_regex"))
+        return
     try:
         ignore = (
             re.compile(args.ignore_filename_regex)
@@ -321,6 +423,34 @@ def main() -> None:
         )
     except re.error as error:
         parser.error(f"invalid --ignore-filename-regex: {error}")
+    if args.list_changed_packages:
+        for package in changed_owner_packages(args.base, ignore):
+            print(package)
+        return
+    if args.list_changed_test_packages:
+        for package in changed_test_packages(args.base):
+            print(package)
+        return
+    if args.min_changed_lines < 0:
+        parser.error("--min-changed-lines must be non-negative")
+    if not 0.0 < args.minimum < 1.0:
+        parser.error("--minimum must be between zero and one")
+    if args.warn_below is not None:
+        if not 0.0 < args.warn_below < 1.0:
+            parser.error("--warn-below must be between zero and one")
+        if args.warn_below < args.minimum:
+            parser.error("--warn-below must be greater than or equal to --minimum")
+    if not 0.0 <= args.maximum_unreachable_fraction < 1.0:
+        parser.error("--maximum-unreachable-fraction must be between zero and one")
+    if args.warn_unreachable_fraction is not None:
+        if not 0.0 <= args.warn_unreachable_fraction < 1.0:
+            parser.error("--warn-unreachable-fraction must be between zero and one")
+        if args.warn_unreachable_fraction > args.maximum_unreachable_fraction:
+            parser.error(
+                "--warn-unreachable-fraction must be less than or equal to "
+                "--maximum-unreachable-fraction"
+            )
+
     changed, moved_excluded = changed_lines(args.base, ignore)
     coverage = lcov_lines(args.ignore_filename_regex, args.lcov_path)
     try:
@@ -357,15 +487,19 @@ def main() -> None:
     ]
     reachable_total = len(covered) + len(missing)
     ratio = len(covered) / reachable_total
+    threshold_summary = f"required > {args.minimum:.0%}"
+    if args.warn_below is not None:
+        threshold_summary += f", warn < {args.warn_below:.0%}"
     print(
         f"{args.label}: {len(covered)}/{reachable_total} = {ratio:.2%} "
-        f"(required > {args.minimum:.0%}, base {args.base})"
+        f"({threshold_summary}, base {args.base})"
     )
     print(
         "  changed source lines without an executable LCOV region: "
         f"{non_executable_changed}"
     )
     print(f"  mechanically moved production lines excluded: {moved_excluded}")
+    warnings: list[tuple[str, str]] = []
     if waived:
         waived_fraction = len(waived) / len(executable)
         print(
@@ -376,6 +510,19 @@ def main() -> None:
             raise SystemExit(
                 "audited non-API-reachable share exceeds its ceiling: "
                 f"{waived_fraction:.2%} > {args.maximum_unreachable_fraction:.2%}"
+            )
+        if (
+            args.warn_unreachable_fraction is not None
+            and waived_fraction > args.warn_unreachable_fraction
+        ):
+            warnings.append(
+                (
+                    "Audited E2E waiver share approaching ceiling",
+                    f"audited non-API-reachable share is {waived_fraction:.2%} "
+                    f"({len(waived)}/{len(executable)}), above warning threshold "
+                    f"{args.warn_unreachable_fraction:.0%} "
+                    f"(hard ceiling {args.maximum_unreachable_fraction:.0%})",
+                )
             )
     stale = []
     for entry in waiver_entries:
@@ -414,7 +561,29 @@ def main() -> None:
     if len(missing) > args.show_missing:
         print(f"  ... and {len(missing) - args.show_missing} more")
     if ratio <= args.minimum:
-        raise SystemExit(f"{args.label} is below the strict threshold")
+        if reachable_total < args.min_changed_lines:
+            warnings.append(
+                (
+                    f"{args.label} below target (small diff)",
+                    f"{args.label} is {ratio:.2%} ({len(covered)}/{reachable_total}), "
+                    f"below {args.minimum:.0%} (advisory only: fewer than "
+                    f"{args.min_changed_lines} changed executable lines); "
+                    "add test coverage or review uncovered lines above",
+                )
+            )
+        else:
+            raise SystemExit(f"{args.label} is below the strict threshold")
+    elif args.warn_below is not None and ratio < args.warn_below:
+        warnings.append(
+            (
+                f"{args.label} below target",
+                f"{args.label} is {ratio:.2%} ({len(covered)}/{reachable_total}), "
+                f"above hard gate {args.minimum:.0%} but below warning target "
+                f"{args.warn_below:.0%}; add test coverage or review uncovered lines above",
+            )
+        )
+    for title, message in warnings:
+        emit_warning(title, message)
 
 
 if __name__ == "__main__":

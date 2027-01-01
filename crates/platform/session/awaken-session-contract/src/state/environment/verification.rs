@@ -27,6 +27,53 @@ fn quiescence_receipt_requires_exact_operation_epoch_mcp_set_and_zero_live_effec
     );
 }
 
+#[cfg(kani)]
+/// @obligation session_environment.terminal_fence_admits_only_inflight_binding_receipts
+#[kani::proof]
+fn terminal_cleanup_affinity_admitted_pending_create_never_strands_terminal_session() {
+    use crate::state::archive_intent::{
+        SessionTerminalCleanupAffinity, TerminalCleanupAffinityFacts,
+        classify_terminal_cleanup_affinity,
+    };
+
+    let facts = TerminalCleanupAffinityFacts {
+        verified_cleanup: kani::any::<bool>(),
+        has_realization: kani::any::<bool>(),
+        same_incarnation: kani::any::<bool>(),
+        expired: kani::any::<bool>(),
+        is_terminal: kani::any::<bool>(),
+        hibernated_or_target_not_admitted: kani::any::<bool>(),
+        has_binding_or_materializing_fence: kani::any::<bool>(),
+        has_frozen_threads: kani::any::<bool>(),
+        unmaterialized: kani::any::<bool>(),
+        has_unprepared_root_only_request: kani::any::<bool>(),
+    };
+    let affinity = classify_terminal_cleanup_affinity(facts);
+
+    if !facts.verified_cleanup {
+        assert_eq!(affinity, SessionTerminalCleanupAffinity::Retained);
+    } else if !facts.has_realization || facts.same_incarnation {
+        assert_eq!(affinity, SessionTerminalCleanupAffinity::Unchanged);
+    } else if facts.expired
+        && facts.is_terminal
+        && facts.has_binding_or_materializing_fence
+        && facts.has_frozen_threads
+    {
+        // An expired terminal session with either a resident binding OR an
+        // admitted in-flight Create/Rebuild fence MUST take RequiresPredecessorExit
+        // rather than stranding in RequiresUnattemptedArchiveReceipt or Retained.
+        assert_eq!(
+            affinity,
+            SessionTerminalCleanupAffinity::RequiresPredecessorExit
+        );
+    }
+    if !facts.expired && facts.verified_cleanup && facts.has_realization && !facts.same_incarnation
+    {
+        // A live realization lease is NEVER stolen by another Worker incarnation.
+        assert_eq!(affinity, SessionTerminalCleanupAffinity::Retained);
+    }
+}
+
 #[cfg(test)]
 mod exhaustive {
     use super::super::*;

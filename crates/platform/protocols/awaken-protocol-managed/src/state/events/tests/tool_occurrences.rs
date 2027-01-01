@@ -263,6 +263,8 @@ async fn client_result_index_is_occurrence_exact_when_runtime_call_ids_repeat() 
                 kind: OutboundKind::AgentCustomToolUse {
                     name: "client_tool".into(),
                     input: serde_json::json!({}),
+                    evaluated_permission: None,
+                    evaluation: None,
                     session_thread_id: None,
                 },
                 processed_at: Some(LEGACY_UNRECORDED_AT.into()),

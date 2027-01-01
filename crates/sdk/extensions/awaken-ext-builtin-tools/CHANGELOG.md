@@ -2,6 +2,12 @@
 
 Notable changes to `awaken-ext-builtin-tools`. Versions follow the [SDK versioning policy](../../../../docs/design/sdk-versioning.md); the first entry is compared with the SDK baseline `50b3f3e22d` (`1.0.0`).
 
+## [2.0.0] - Unreleased
+
+### Breaking
+
+- Added `WebSearchCredentialRequirement` variant and `WebSearchRequest` field for web_search/web_fetch auto-routing.
+
 ## [1.0.1] - 2026-12-27
 
 - Align workspace version for the Awaken 1.0.1 patch release (no public API changes).

@@ -22,14 +22,38 @@ pub struct WebhookEventData {
     #[serde(rename = "type")]
     pub event_type: String,
     /// The id of the object the event is about (session id, agent id, …).
+    /// Deprecated in SDK 1.21.0 in favor of the resource-specific `*_id` field
+    /// below, which always carries the same value.
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deployment_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deployment_run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_key_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_storage_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_store_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
     /// Required by the three `session.thread_*` catalog entries and absent from
     /// every other event kind.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_profile_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault_credential_id: Option<String>,
     /// The owning organization — present only in a cloud deployment with a real
     /// Org (ADR-0048 D4); omitted self-hosted, where the chain roots at workspace.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub organization_id: Option<String>,
     /// The owning workspace — resolved at the edge and stamped here (the core
     /// session record is tenancy-agnostic).
@@ -61,17 +85,45 @@ impl WebhookEvent {
         workspace_id: impl Into<String>,
         organization_id: Option<String>,
     ) -> Self {
+        let event_type = event_type.into();
+        let object_id = object_id.into();
+        let mut data = WebhookEventData {
+            event_type,
+            id: object_id.clone(),
+            agent_id: None,
+            deployment_id: None,
+            deployment_run_id: None,
+            environment_id: None,
+            external_key_id: None,
+            external_storage_id: None,
+            memory_store_id: None,
+            session_id: None,
+            session_thread_id: None,
+            user_profile_id: None,
+            vault_id: None,
+            vault_credential_id: None,
+            organization_id,
+            workspace_id: workspace_id.into(),
+        };
+        match data.event_type.split('.').next() {
+            Some("agent") => data.agent_id = Some(object_id),
+            Some("deployment") => data.deployment_id = Some(object_id),
+            Some("deployment_run") => data.deployment_run_id = Some(object_id),
+            Some("environment") => data.environment_id = Some(object_id),
+            Some("external_key") => data.external_key_id = Some(object_id),
+            Some("external_storage") => data.external_storage_id = Some(object_id),
+            Some("memory_store") => data.memory_store_id = Some(object_id),
+            Some("session") => data.session_id = Some(object_id),
+            Some("user_profile") => data.user_profile_id = Some(object_id),
+            Some("vault") => data.vault_id = Some(object_id),
+            Some("vault_credential") => data.vault_credential_id = Some(object_id),
+            _ => {}
+        }
         Self {
             kind: "event".to_string(),
             id: id.into(),
             created_at: created_at.into(),
-            data: WebhookEventData {
-                event_type: event_type.into(),
-                id: object_id.into(),
-                session_thread_id: None,
-                organization_id,
-                workspace_id: workspace_id.into(),
-            },
+            data,
         }
     }
 
@@ -122,6 +174,8 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&ev.to_body()).unwrap();
         assert_eq!(v["type"], "event");
         assert_eq!(v["data"]["type"], "session.status_idled");
+        assert_eq!(v["data"]["id"], "sesn_1");
+        assert_eq!(v["data"]["session_id"], "sesn_1");
         assert_eq!(v["data"]["workspace_id"], "wrkspc_acme");
         assert!(
             v["data"].get("organization_id").is_none(),
@@ -140,6 +194,7 @@ mod tests {
             Some("org_root".to_string()),
         );
         let v: serde_json::Value = serde_json::from_str(&ev.to_body()).unwrap();
+        assert_eq!(v["data"]["agent_id"], "agent_1");
         assert_eq!(v["data"]["organization_id"], "org_root");
         assert_eq!(v["data"]["workspace_id"], "wrkspc_acme");
     }

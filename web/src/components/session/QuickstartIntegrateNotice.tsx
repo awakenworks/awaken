@@ -8,7 +8,7 @@ import { text as uiText, useTranslationUpdates } from "../../i18n";
 // finished. Dismissing the notice changes no Session fact.
 
 import { ArrowRight, Info, X } from "@awaken/ui/icons";
-import { InlineNotice, Button, CopyButton } from "@awaken/ui";
+import { Button, CopyButton, InlineNotice } from "@awaken/ui/core";
 import { Link } from "react-router";
 import QuickstartProgress from "../agent/QuickstartProgress";
 import { protocolHelpPath } from "../../lib/navigation/paths";

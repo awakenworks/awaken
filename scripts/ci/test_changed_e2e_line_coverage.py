@@ -547,6 +547,318 @@ evidence = "test"
             )
         )
 
+    def test_dual_threshold_coverage_gate_distinguishes_block_warn_and_pass(self) -> None:
+        # Causes: C1 ratio <= minimum (90%); C2 minimum < ratio < warn_below (95%);
+        # C3 ratio >= warn_below; C4 GITHUB_ACTIONS=true + GITHUB_STEP_SUMMARY set.
+        # Effects: E1 hard SystemExit; E2 exit 0 + WARNING line; E3 GitHub ::warning
+        # annotation + step summary markdown; E4 clean exit 0 with no warning.
+        #
+        # | Rule | ratio | GITHUB_ACTIONS | Outcome |
+        # |---|---:|---:|---|
+        # | D1 | 90% | T | E1 (hard block, no soft warning) |
+        # | D2 | 92% | T | E2 + E3 |
+        # | D3 | 92% | F | E2 only (no ::warning) |
+        # | D4 | 95% | T | E4 (clean pass) |
+        path = "crates/example/src/lib.rs"
+        lines = set(range(1, 101))
+
+        def counters_for(hit_count: int) -> dict[str, dict[int, int]]:
+            return {path: {line: (1 if line <= hit_count else 0) for line in lines}}
+
+        summary_file = self.root / "step_summary.md"
+        base_argv = [
+            "coverage",
+            "--minimum",
+            "0.90",
+            "--warn-below",
+            "0.95",
+            "--show-missing",
+            "0",
+            "--show-files",
+            "0",
+        ]
+
+        # D1: hard block at <= minimum
+        printed: list[str] = []
+        with (
+            mock.patch.dict(
+                os.environ,
+                {"GITHUB_ACTIONS": "true", "GITHUB_STEP_SUMMARY": str(summary_file)},
+                clear=False,
+            ),
+            mock.patch.object(MODULE, "changed_lines", return_value=({path: lines}, 0)),
+            mock.patch.object(MODULE, "lcov_lines", return_value=counters_for(90)),
+            mock.patch.object(MODULE, "unreachable_lines", return_value=({}, [])),
+            mock.patch.object(sys, "argv", base_argv),
+            mock.patch("builtins.print", side_effect=lambda *a, **kw: printed.append(" ".join(map(str, a)))),
+        ):
+            with self.assertRaisesRegex(SystemExit, "below the strict threshold"):
+                MODULE.main()
+        self.assertTrue(any("required > 90%, warn < 95%" in line for line in printed))
+        self.assertFalse(any(line.startswith("WARNING:") or line.startswith("::warning") for line in printed))
+        self.assertFalse(summary_file.exists())
+
+        # D2: soft warning with GitHub Actions annotation + step summary
+        printed.clear()
+        with (
+            mock.patch.dict(
+                os.environ,
+                {"GITHUB_ACTIONS": "true", "GITHUB_STEP_SUMMARY": str(summary_file)},
+                clear=False,
+            ),
+            mock.patch.object(MODULE, "changed_lines", return_value=({path: lines}, 0)),
+            mock.patch.object(MODULE, "lcov_lines", return_value=counters_for(92)),
+            mock.patch.object(MODULE, "unreachable_lines", return_value=({}, [])),
+            mock.patch.object(sys, "argv", base_argv),
+            mock.patch("builtins.print", side_effect=lambda *a, **kw: printed.append(" ".join(map(str, a)))),
+        ):
+            MODULE.main()
+        self.assertTrue(any(line.startswith("WARNING:") and "92.00%" in line for line in printed))
+        self.assertTrue(any(line.startswith("::warning title=") and "92.00%" in line for line in printed))
+        summary_text = summary_file.read_text(encoding="utf-8")
+        self.assertIn("[!WARNING]", summary_text)
+        self.assertIn("92.00%", summary_text)
+
+        # D3: soft warning outside GitHub Actions (no ::warning annotation)
+        printed.clear()
+        summary_file.unlink()
+        clean_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in {"GITHUB_ACTIONS", "GITHUB_STEP_SUMMARY"}
+        }
+        with (
+            mock.patch.dict(os.environ, clean_env, clear=True),
+            mock.patch.object(MODULE, "changed_lines", return_value=({path: lines}, 0)),
+            mock.patch.object(MODULE, "lcov_lines", return_value=counters_for(92)),
+            mock.patch.object(MODULE, "unreachable_lines", return_value=({}, [])),
+            mock.patch.object(sys, "argv", base_argv),
+            mock.patch("builtins.print", side_effect=lambda *a, **kw: printed.append(" ".join(map(str, a)))),
+        ):
+            MODULE.main()
+        self.assertTrue(any(line.startswith("WARNING:") and "92.00%" in line for line in printed))
+        self.assertFalse(any(line.startswith("::warning") for line in printed))
+        self.assertFalse(summary_file.exists())
+
+        # D4: clean pass at >= warn_below
+        printed.clear()
+        with (
+            mock.patch.dict(
+                os.environ,
+                {"GITHUB_ACTIONS": "true", "GITHUB_STEP_SUMMARY": str(summary_file)},
+                clear=False,
+            ),
+            mock.patch.object(MODULE, "changed_lines", return_value=({path: lines}, 0)),
+            mock.patch.object(MODULE, "lcov_lines", return_value=counters_for(95)),
+            mock.patch.object(MODULE, "unreachable_lines", return_value=({}, [])),
+            mock.patch.object(sys, "argv", base_argv),
+            mock.patch("builtins.print", side_effect=lambda *a, **kw: printed.append(" ".join(map(str, a)))),
+        ):
+            MODULE.main()
+        self.assertFalse(any(line.startswith("WARNING:") or line.startswith("::warning") for line in printed))
+        self.assertFalse(summary_file.exists())
+
+    def test_dual_threshold_unreachable_fraction_warns_below_hard_ceiling(self) -> None:
+        # Causes: U1 waived <= 12% (clean); U2 12% < waived <= 15% (warn);
+        # U3 waived > 15% (hard block).
+        path = "crates/example/src/lib.rs"
+        lines = set(range(1, 101))
+        base_argv = [
+            "coverage",
+            "--minimum",
+            "0.90",
+            "--warn-below",
+            "0.95",
+            "--warn-unreachable-fraction",
+            "0.12",
+            "--maximum-unreachable-fraction",
+            "0.15",
+            "--show-missing",
+            "0",
+            "--show-files",
+            "0",
+        ]
+
+        for rule, waived_count, expect_error, expect_warn in (
+            ("U1", 12, None, False),
+            ("U2", 13, None, True),
+            ("U3", 16, "exceeds its ceiling", False),
+        ):
+            waived_lines = set(range(1, waived_count + 1))
+            counters = {
+                path: {line: (0 if line in waived_lines else 1) for line in lines}
+            }
+            entry = {"path": path, "lines": waived_lines}
+            printed: list[str] = []
+            clean_env = {
+                k: v for k, v in os.environ.items() if k != "GITHUB_STEP_SUMMARY"
+            }
+            clean_env["GITHUB_ACTIONS"] = "true"
+            with (
+                self.subTest(rule=rule),
+                mock.patch.dict(os.environ, clean_env, clear=True),
+                mock.patch.object(MODULE, "changed_lines", return_value=({path: lines}, 0)),
+                mock.patch.object(MODULE, "lcov_lines", return_value=counters),
+                mock.patch.object(
+                    MODULE,
+                    "unreachable_lines",
+                    return_value=({path: waived_lines}, [entry]),
+                ),
+                mock.patch.object(sys, "argv", base_argv),
+                mock.patch("builtins.print", side_effect=lambda *a, **kw: printed.append(" ".join(map(str, a)))),
+            ):
+                if expect_error:
+                    with self.assertRaisesRegex(SystemExit, expect_error):
+                        MODULE.main()
+                else:
+                    MODULE.main()
+            has_warning = any(
+                line.startswith("WARNING:") and "audited non-API-reachable share" in line
+                for line in printed
+            )
+            has_gh_warning = any(
+                line.startswith("::warning title=Audited E2E waiver share")
+                for line in printed
+            )
+            self.assertEqual(has_warning, expect_warn, rule)
+            self.assertEqual(has_gh_warning, expect_warn, rule)
+
+    def test_dual_threshold_argument_validation_rejects_invalid_thresholds(self) -> None:
+        invalid_invocations = (
+            ["coverage", "--minimum", "0.95", "--warn-below", "0.90"],
+            ["coverage", "--minimum", "0.90", "--warn-below", "1.0"],
+            ["coverage", "--minimum", "0.90", "--warn-below", "0.0"],
+            ["coverage", "--warn-unreachable-fraction", "0.20", "--maximum-unreachable-fraction", "0.15"],
+            ["coverage", "--warn-unreachable-fraction", "-0.01"],
+            ["coverage", "--warn-unreachable-fraction", "1.0"],
+        )
+        for argv in invalid_invocations:
+            with (
+                self.subTest(argv=argv),
+                mock.patch.object(sys, "argv", argv),
+                mock.patch("sys.stderr"),
+            ):
+                with self.assertRaises(SystemExit) as raised:
+                    MODULE.main()
+                self.assertEqual(raised.exception.code, 2)
+
+    def test_changed_owner_packages_maps_production_files_to_sorted_crates(self) -> None:
+        # Causes: P1 empty changed set -> []; P2 changed files across two crates
+        # (including nested directory prefix) -> sorted unique crate names.
+        root = self.root.resolve()
+        metadata = (
+            '{"packages": ['
+            f'{{"name": "awaken-alpha", "manifest_path": "{(root / "crates/alpha/Cargo.toml").as_posix()}"}},'
+            f'{{"name": "awaken-alpha-sub", "manifest_path": "{(root / "crates/alpha/sub/Cargo.toml").as_posix()}"}},'
+            f'{{"name": "awaken-beta", "manifest_path": "{(root / "crates/beta/Cargo.toml").as_posix()}"}}'
+            "]}"
+        )
+        with mock.patch.object(MODULE, "changed_lines", return_value=({}, 0)):
+            self.assertEqual(MODULE.changed_owner_packages("main", None), [], "P1")
+        changed = {
+            "crates/beta/src/lib.rs": {1, 2},
+            "crates/alpha/sub/src/nested.rs": {5},
+            "crates/alpha/src/lib.rs": {3},
+        }
+        with (
+            mock.patch.object(MODULE, "changed_lines", return_value=(changed, 0)),
+            mock.patch.object(MODULE, "run", return_value=metadata),
+        ):
+            self.assertEqual(
+                MODULE.changed_owner_packages("main", None),
+                ["awaken-alpha", "awaken-alpha-sub", "awaken-beta"],
+                "P2",
+            )
+        with (
+            mock.patch.object(MODULE, "diff_base", return_value="base"),
+            mock.patch.object(
+                MODULE,
+                "run",
+                side_effect=[
+                    "crates/alpha/tests/integration.rs\ncrates/beta/src/tests.rs\ndocs/readme.md\n",
+                    metadata,
+                ],
+            ),
+        ):
+            self.assertEqual(
+                MODULE.changed_test_packages("main"),
+                ["awaken-alpha", "awaken-beta"],
+                "P3 test-only files map to owning crates",
+            )
+
+    def test_canonical_rust_exclusions_keep_in_memory_adapters_and_exclude_live_daemons(self) -> None:
+        MODULE.ROOT = pathlib.Path(__file__).resolve().parents[2]
+        pattern = re.compile(
+            MODULE.coverage_exclusions(key="rust_ignore_filename_regex")
+        )
+        # Hermetic Rust tests CAN cover in-memory dispatch and error taxonomies.
+        self.assertIsNone(
+            pattern.search("crates/platform/dispatch/awaken-dispatch/src/memory.rs")
+        )
+        self.assertIsNone(
+            pattern.search("crates/platform/protocols/awaken-protocol-acp/src/error.rs")
+        )
+        # Live Postgres / Kubernetes / test-harness crates stay excluded from hermetic L1.
+        self.assertIsNotNone(
+            pattern.search("crates/platform/committed-truth/awaken-store-postgres/src/lib.rs")
+        )
+        self.assertIsNotNone(
+            pattern.search("crates/platform/dispatch/awaken-dispatch/src/postgres.rs")
+        )
+        self.assertIsNotNone(
+            pattern.search("crates/platform/environment/awaken-sandbox-kubernetes/src/lib.rs")
+        )
+        self.assertIsNotNone(
+            pattern.search("crates/platform/protocols/awaken-protocol-managed/src/test_support.rs")
+        )
+        self.assertIsNotNone(
+            pattern.search("crates/apps/awaken-cli/src/main.rs")
+        )
+
+    def test_min_changed_lines_downgrades_tiny_diffs_to_warning_without_weakening_real_diffs(self) -> None:
+        # Causes: M1 reachable_total < min_changed_lines and ratio <= minimum -> warn & exit 0;
+        # M2 reachable_total >= min_changed_lines and ratio <= minimum -> hard SystemExit.
+        path = "crates/example/src/lib.rs"
+        clean_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in {"GITHUB_ACTIONS", "GITHUB_STEP_SUMMARY"}
+        }
+        small_lines = set(range(1, 11))
+        small_counters = {path: {line: (1 if line <= 5 else 0) for line in small_lines}}
+        printed: list[str] = []
+        with (
+            mock.patch.dict(os.environ, clean_env, clear=True),
+            mock.patch.object(MODULE, "changed_lines", return_value=({path: small_lines}, 0)),
+            mock.patch.object(MODULE, "lcov_lines", return_value=small_counters),
+            mock.patch.object(MODULE, "unreachable_lines", return_value=({}, [])),
+            mock.patch.object(
+                sys,
+                "argv",
+                ["coverage", "--minimum", "0.70", "--min-changed-lines", "30", "--show-missing", "0", "--show-files", "0"],
+            ),
+            mock.patch("builtins.print", side_effect=lambda *a, **kw: printed.append(" ".join(map(str, a)))),
+        ):
+            MODULE.main()
+        self.assertTrue(any(line.startswith("WARNING:") and "fewer than 30" in line for line in printed), "M1")
+
+        large_lines = set(range(1, 31))
+        large_counters = {path: {line: (1 if line <= 15 else 0) for line in large_lines}}
+        with (
+            mock.patch.dict(os.environ, clean_env, clear=True),
+            mock.patch.object(MODULE, "changed_lines", return_value=({path: large_lines}, 0)),
+            mock.patch.object(MODULE, "lcov_lines", return_value=large_counters),
+            mock.patch.object(MODULE, "unreachable_lines", return_value=({}, [])),
+            mock.patch.object(
+                sys,
+                "argv",
+                ["coverage", "--minimum", "0.70", "--min-changed-lines", "30", "--show-missing", "0", "--show-files", "0"],
+            ),
+            mock.patch("builtins.print"),
+        ):
+            with self.assertRaisesRegex(SystemExit, "below the strict threshold"):
+                MODULE.main()
+
 
 if __name__ == "__main__":
     strict_unittest.main()

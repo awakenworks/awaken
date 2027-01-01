@@ -251,16 +251,23 @@ for (const exactSource of [false, true]) test(`published tests execute the selec
   // backend Session v1/system; C3 target/mode navigation -> preserve the old
   // conversation and dirty inputs; C4 no implicit config/publish writes;
   // C5 the same admitted conversation owner focuses the published task input.
-  // C6 a Catalog endpoint target is not representable in the Managed model
-  // string. Configuration history must retain its full selection; neither
-  // publication testing nor comparison may strip the endpoint to make it fit.
+  // C6 a published Catalog endpoint target projects on the Managed wire API
+  // from its frozen publication (ManagedProjectionPolicy::RequiresPublication)
+  // with an explicit canonical `;endpoint=` reference, while configuration
+  // history retains its full authored selection; neither publication testing
+  // nor comparison may strip the endpoint to make it fit.
   const { id, path, v1, v2, selection } = await fixture(request, exactSource);
   if (exactSource) {
     const history = await request.get(`${path}/versions?limit=1`);
     expect(history.ok(), await history.text()).toBe(true);
     expect((await history.json()).data[0].model).toEqual(selection);
     const managed = await request.get(await workspaceApiPath(request, `/v1/agents/${id}/versions`), { headers: MANAGED_HEADERS });
-    expect(managed.status()).toBe(400);
+    expect(managed.ok(), await managed.text()).toBe(true);
+    const managedVersions = await managed.json();
+    expect(managedVersions.data.length).toBeGreaterThanOrEqual(2);
+    const projectedModel = managedVersions.data[0].model;
+    const projectedId = typeof projectedModel === "string" ? projectedModel : projectedModel?.id;
+    expect(projectedId).toContain(";endpoint=");
   }
   let authoringWrites = 0;
   page.on("request", (command) => { if (["PUT", "POST"].includes(command.method())

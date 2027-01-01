@@ -334,7 +334,7 @@ async fn claimed_busy_credential_rotation_reaches_exact_ack_and_blocks_peer_acti
             before,
             "ordinary busy rule is retained"
         );
-        let queue = awaken_dispatch::open_sqlite_dispatch_store_in_memory(clock.clone())
+        let queue = awaken_dispatch_store::open_sqlite_dispatch_store_in_memory(clock.clone())
             .await
             .unwrap();
         let mut request = awaken_dispatch_contract::RunDispatch::new(activation.clone());
@@ -806,7 +806,7 @@ async fn seed_real_vault_and_running_session(
         wakeups_cb.fetch_add(1, Ordering::SeqCst);
     }));
 
-    let queue = awaken_dispatch::open_sqlite_dispatch_store_in_memory(clock.clone())
+    let queue = awaken_dispatch_store::open_sqlite_dispatch_store_in_memory(clock.clone())
         .await
         .unwrap();
 

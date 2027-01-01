@@ -10,7 +10,7 @@
 //! (identity, ordering and projection).
 
 mod updates;
-pub use updates::derive_session_update_events;
+pub use updates::{derive_session_update_events, withheld_session_update_batch_cutoff};
 mod acceptance;
 mod accepted_prefix;
 mod activation;

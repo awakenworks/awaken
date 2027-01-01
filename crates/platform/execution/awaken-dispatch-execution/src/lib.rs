@@ -74,7 +74,7 @@ pub use worker::{DEFAULT_LEASE_MS, DispatchWorker, claim_bound_ownership_verifie
 pub use worker_context::{ClaimedRunContextFactory, InferenceMaterializerFn};
 pub use worker_evidence::{
     PhysicalAttemptReads, PhysicalAttemptRecoveryRead, WorkerEvidenceRelease,
-    WorkerTerminalReconciliation, committed_terminal_ready,
+    WorkerTerminalReconciliation, cancelled_quiescent_terminal_ready, committed_terminal_ready,
 };
 
 pub use awaken_dispatch_erasure::commit_claimed_operation;
@@ -88,6 +88,8 @@ pub use execution_recovery::{
     exact_expired_slot_remains, read_execution_recovery, read_expired_physical_attempt,
     read_source_dispatch_observation,
 };
+mod operator_quarantine;
+pub use operator_quarantine::{OperatorQuarantineAuthority, retire_quarantined_physical_attempt};
 
 pub mod model_capability;
 pub mod placement;

@@ -1,7 +1,7 @@
 // @formal surface requirement=resource.memory.memory_consistency
 // @formal reason: Memory store creation submits the existing memory-store API from the browser.
 import { text as uiText, useTranslationUpdates } from "../../i18n";
-import { Button } from "@awaken/ui";
+import { Button } from "@awaken/ui/core";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { api, ws } from "../../lib/api/client";

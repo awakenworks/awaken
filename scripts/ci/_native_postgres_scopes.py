@@ -11,7 +11,7 @@ POSTGRES_PACKAGES = {
     "core": (
         "awaken-reliability-testkit", "awaken-model-catalog-store", "awaken-credential-store",
         "awaken-data-subject-store", "awaken-captured-content-store", "awaken-work-store",
-        "awaken-session-store", "awaken-memory-store", "awaken-dispatch", "awaken-skill-store", "awaken-work-store",
+        "awaken-session-store", "awaken-memory-store", "awaken-dispatch-store", "awaken-skill-store", "awaken-work-store",
         "awaken-dispatch-http", "awaken-control", "awaken-config-store", "awaken-session-store",
         "awaken-credential-store", "awaken-process-startup", "awaken-process-startup", "awaken-process-startup", "awaken-process-startup", "awaken-coordinator", "awaken-session-executor", "awaken-coordinator", "awaken-coordinator", "awaken-coordinator"),
     "storage": (
@@ -395,7 +395,7 @@ def postgres_phases(scope, root=None):
         _require_session_work_release_phase(phases)
         # Keep the original Dispatch observation's own refusal boundary;
         # the independently checked pool target is a different exact domain.
-        dispatch = [phase for phase in phases if phase.package == 'awaken-dispatch']
+        dispatch = [phase for phase in phases if phase.package == 'awaken-dispatch-store']
         if len(dispatch) != 1:
             raise ValueError('PostgreSQL selector changed independent Dispatch observation phase')
         arguments = dispatch[0].arguments

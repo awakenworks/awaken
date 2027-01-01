@@ -3,7 +3,7 @@
 import { text as uiText, useTranslationUpdates } from "../../i18n";
 import ApiProblemNotice from "../app/ApiProblemNotice";
 import { ArrowDown, ArrowRight, ChevronDown, Plus } from "@awaken/ui/icons";
-import { Button, SegmentedControl as Segmented } from "@awaken/ui";
+import { Button, SegmentedControl as Segmented } from "@awaken/ui/core";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useMemo, useRef, useState } from "react";
 import { Link } from "react-router";
@@ -195,7 +195,7 @@ export default function FileCatalog({ purpose }: { purpose: "input" | "artifact"
       /> : <div className="ui-card responsive-table-card" style={{ padding: 0, overflow: "hidden" }}>
         <div className="mut" style={{ padding: "10px 14px", borderBottom: "1px solid var(--line)" }}>{uiText("Names containing / are grouped into folders for easier browsing. Moving between folder and list views does not change the files.")}</div>
         <table className="ui-data-grid__table"><thead><tr><th>{uiText("Folder / file")}</th>{purpose === "artifact" && <th>{uiText("Session")}</th>}<th>{uiText("Type")}</th><th>{uiText("Size")}</th>{purpose === "artifact" && <th />}</tr></thead><tbody>
-          {tree.map((row) => row.directory ? <tr key={row.key}><td colSpan={purpose === "artifact" ? 5 : 3} className="mono mut" style={{ paddingLeft: 14 + row.depth * 18 }}><ChevronDown /> {row.path.split("/").at(-1)}/</td></tr> : row.file && <tr key={row.key}><td data-label={uiText("Folder / file")} style={{ paddingLeft: 14 + row.depth * 18 }}><strong>└ {row.path.split("/").at(-1)}</strong><TechnicalId value={row.file.id} /></td>{purpose === "artifact" && <td data-label={uiText("Session")}><ArtifactSessionLink file={row.file} workspaceId={app.workspaceId} /></td>}<td data-label={uiText("Type")} className="mut">{row.file.mime_type || "—"}</td><td data-label={uiText("Size")} className="mut">{bytesLabel(row.file.size_bytes)}</td>{purpose === "artifact" && <td className="responsive-table-actions" style={{ textAlign: "right" }}><Button variant="ghost" disabled={row.file.downloadable === false} onClick={() => void download(row.file!)}><ArrowDown /> {uiText("Download")}</Button></td>}</tr>)}
+          {tree.map((row) => row.directory ? <tr key={row.key}><td colSpan={purpose === "artifact" ? 5 : 3} className="mono mut" style={{ paddingInlineStart: 14 + row.depth * 18 }}><ChevronDown /> {row.path.split("/").at(-1)}/</td></tr> : row.file && <tr key={row.key}><td data-label={uiText("Folder / file")} style={{ paddingInlineStart: 14 + row.depth * 18 }}><strong>└ {row.path.split("/").at(-1)}</strong><TechnicalId value={row.file.id} /></td>{purpose === "artifact" && <td data-label={uiText("Session")}><ArtifactSessionLink file={row.file} workspaceId={app.workspaceId} /></td>}<td data-label={uiText("Type")} className="mut">{row.file.mime_type || "—"}</td><td data-label={uiText("Size")} className="mut">{bytesLabel(row.file.size_bytes)}</td>{purpose === "artifact" && <td className="responsive-table-actions" style={{ textAlign: "end" }}><Button variant="ghost" disabled={row.file.downloadable === false} onClick={() => void download(row.file!)}><ArrowDown /> {uiText("Download")}</Button></td>}</tr>)}
           {!files.isLoading && tree.length === 0 && <tr><td colSpan={purpose === "artifact" ? 5 : 3}>
             <div className="empty-inline">
               <strong>{(purpose === "artifact" ? uiText("No artifacts yet.") : uiText("No input files yet."))}</strong>

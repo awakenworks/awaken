@@ -1,3 +1,5 @@
+#![allow(unreachable_pub)]
+
 use awaken_model_catalog::repo::{CatalogRepo, InMemoryCatalogRepo};
 use awaken_model_catalog::{
     ApiDialect, Offering, OfferingSource, OfferingStatus, ProtocolEndpoint, ProtocolEndpointId,

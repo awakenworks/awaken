@@ -14,8 +14,9 @@ use std::sync::Arc;
 use crate::authz::with_composed_workspace;
 use async_trait::async_trait;
 use awaken_admin_assistant::{
-    ADMIN_ASSISTANT_AGENT_ID, CapabilityReader, DraftStore, DraftValidator, InputSpec,
-    PlatformCapabilities, PluginInfo, ResourceInventory, admin_assistant_config,
+    ADMIN_ASSISTANT_AGENT_ID, CapabilityReader, DeploymentRunPreview, DeploymentSchedulePreviewer,
+    DraftStore, DraftValidator, InputSpec, PlatformCapabilities, PluginInfo, ResourceInventory,
+    admin_assistant_config,
 };
 use awaken_agent_config::{
     AgentConfig, AgentConfigRevision, AuditedConfigWrite, ManagementEffect, ModelSelection,
@@ -26,9 +27,11 @@ use awaken_config_resolver::{
     InputResourceId, MemoryStoreId, RepositoryId, ResourceAccess,
 };
 use awaken_config_service::{ConfigPlane, RESERVED_ADMIN_SCOPE};
+use awaken_deployment_contract::Cron;
 use awaken_executable_agent_contract::capability::PluginCapability;
 use awaken_model_catalog::repo::CatalogRepo;
 use awaken_runtime_contract::resolved::ToolDescriptor;
+use awaken_time::{WallClock, WallClockExt as _};
 use axum::{Json, Router, extract::State, http::StatusCode, routing::post};
 use serde_json::{Value, json};
 
@@ -302,6 +305,20 @@ impl CapabilityReader for CatalogCapabilityReader {
             }
             Err(_) => (Vec::new(), Vec::new()),
         };
+        let published_agents = match self.plane.publications(&scope).await {
+            Ok(publications) => {
+                let mut ids = Vec::new();
+                for publication in publications {
+                    if publication.agent_id != ADMIN_ASSISTANT_AGENT_ID
+                        && !ids.contains(&publication.agent_id)
+                    {
+                        ids.push(publication.agent_id);
+                    }
+                }
+                ids
+            }
+            Err(_) => Vec::new(),
+        };
         // Data-plane inventory (memory stores + skills) when reachable; else empty.
         let (memory_stores, skills) = match &self.inventory {
             Some(inv) => (
@@ -312,6 +329,7 @@ impl CapabilityReader for CatalogCapabilityReader {
         };
         PlatformCapabilities {
             agents,
+            published_agents,
             models,
             providers,
             tools: self.tools.clone(),
@@ -320,6 +338,36 @@ impl CapabilityReader for CatalogCapabilityReader {
             mcp_servers,
             memory_stores,
         }
+    }
+}
+
+/// Canonical read-only Deployment schedule preview adapter over `awaken-deployment-contract::Cron`.
+pub struct CanonicalDeploymentSchedulePreviewer {
+    clock: Arc<dyn WallClock>,
+}
+
+impl CanonicalDeploymentSchedulePreviewer {
+    pub fn new(clock: Arc<dyn WallClock>) -> Self {
+        Self { clock }
+    }
+}
+
+impl DeploymentSchedulePreviewer for CanonicalDeploymentSchedulePreviewer {
+    fn preview_runs(
+        &self,
+        expression: &str,
+        timezone: &str,
+        count: usize,
+    ) -> Result<Vec<DeploymentRunPreview>, String> {
+        Cron::preview_runs(expression, timezone, self.clock.now_ms(), count).map(|runs| {
+            runs.into_iter()
+                .map(|run| DeploymentRunPreview {
+                    utc_ms: run.utc_ms,
+                    utc: run.utc,
+                    local: run.local,
+                })
+                .collect()
+        })
     }
 }
 
@@ -1919,5 +1967,188 @@ mod tests {
             !err.is_empty(),
             "carries the flattened issue message: {err}"
         );
+    }
+
+    #[tokio::test]
+    async fn capability_reader_distinguishes_published_agents_and_excludes_admin_assistant() {
+        let store = Arc::new(SqliteConfigStore::open_in_memory().await.unwrap());
+        let tools = Arc::new(ScopedToolCatalog::new(
+            vec![tool("read")],
+            RESERVED_ADMIN_SCOPE,
+            awaken_admin_assistant::admin_tool_descriptors(),
+        ));
+        let (service, _executable) = test_config_service_with_catalog();
+        let plane = ConfigPlane::new(Arc::new(service), store, tools);
+        let scope = ScopeId::from(DEFAULT_SCOPE);
+
+        let mut draft_only = admin_assistant_config();
+        draft_only.id = "draft-only".into();
+        draft_only.tool_ids = vec!["read".into()];
+        draft_only.model_binding = ModelSelection::Auto;
+        plane.put(&scope, &draft_only).await.unwrap();
+
+        let mut published = admin_assistant_config();
+        published.id = "release-bot".into();
+        published.tool_ids = vec!["read".into()];
+        published.model_binding = ModelSelection::Auto;
+        plane.put(&scope, &published).await.unwrap();
+        plane.publish(&scope, "release-bot").await.unwrap();
+
+        // Also seed the reserved admin assistant into the execution workspace.
+        seed_admin_assistant(&plane, DEFAULT_SCOPE, ModelSelection::Auto)
+            .await
+            .expect("seed admin assistant");
+
+        let reader = CatalogCapabilityReader::new(
+            repo("m-1").await,
+            &[tool("read")],
+            &[],
+            plane,
+            DEFAULT_SCOPE,
+            None,
+        );
+        let caps = reader.capabilities().await;
+        assert!(caps.agents.contains(&"draft-only".to_string()));
+        assert!(caps.agents.contains(&"release-bot".to_string()));
+        assert_eq!(caps.published_agents, vec!["release-bot".to_string()]);
+        assert!(
+            !caps
+                .published_agents
+                .contains(&ADMIN_ASSISTANT_AGENT_ID.to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn admin_preview_deployment_tool_integrates_live_config_plane_and_canonical_cron() {
+        struct FixedWallClock(u64);
+        impl WallClock for FixedWallClock {
+            fn now(&self) -> awaken_time::UtcTime {
+                awaken_time::UtcTime::from_epoch_ms(self.0)
+            }
+        }
+        struct UnusedEnvAuthor;
+        #[async_trait::async_trait]
+        impl awaken_environment_contract::EnvironmentAuthor for UnusedEnvAuthor {
+            async fn create_environment(
+                &self,
+                _command: awaken_environment_contract::CreateEnvironmentCommand,
+            ) -> Result<String, String> {
+                unreachable!("environment authoring is not invoked by deployment preview")
+            }
+        }
+        struct UnusedSkillPreparer;
+        impl awaken_resource_contract::SkillBundlePreparer for UnusedSkillPreparer {
+            fn prepare(
+                &self,
+                files: Vec<awaken_resource_contract::SkillBundleFile>,
+            ) -> Result<Vec<awaken_resource_contract::SkillBundleFile>, String> {
+                Ok(files)
+            }
+        }
+
+        let store = Arc::new(SqliteConfigStore::open_in_memory().await.unwrap());
+        let (service, _executable) = test_config_service_with_catalog();
+        let plane = ConfigPlane::new(
+            Arc::new(service),
+            store,
+            Arc::new(StaticToolCatalog(vec![tool("read")])),
+        );
+        let scope = ScopeId::from(DEFAULT_SCOPE);
+
+        let mut agent = admin_assistant_config();
+        agent.id = "ops-bot".into();
+        agent.tool_ids = vec!["read".into()];
+        agent.model_binding = ModelSelection::Auto;
+        plane.put(&scope, &agent).await.unwrap();
+
+        let reader = Arc::new(CatalogCapabilityReader::new(
+            repo("m-1").await,
+            &[tool("read")],
+            &[],
+            plane.clone(),
+            DEFAULT_SCOPE,
+            None,
+        ));
+        // 2026-12-17T00:00:00Z = 1_797_465_600_000 ms
+        let previewer = Arc::new(CanonicalDeploymentSchedulePreviewer::new(Arc::new(
+            FixedWallClock(1_797_465_600_000),
+        )));
+        let draft_store = Arc::new(ConfigServiceDraftStore::new(
+            plane.clone(),
+            scope.clone(),
+            Arc::new(InMemoryAgentInputBindingRepository::new()),
+        ));
+        let validator = Arc::new(ConfigServiceDraftValidator::new(
+            plane.clone(),
+            DEFAULT_SCOPE,
+        ));
+        let tools = awaken_admin_assistant::admin_tools(
+            reader,
+            validator,
+            draft_store,
+            Arc::new(UnusedEnvAuthor),
+            Arc::new(awaken_admin_assistant::TracingAuditSink),
+            Arc::new(UnusedSkillPreparer),
+            previewer,
+        );
+        let preview_tool = tools
+            .into_iter()
+            .find(|tool| tool.id() == awaken_admin_assistant::PREVIEW_DEPLOYMENT_TOOL)
+            .expect("admin_preview_deployment registered");
+
+        let preview_call =
+            |expression: &str, timezone: &str| awaken_tool_contract::tool::ToolCall {
+                call_id: "host-preview-1".into(),
+                tool_id: awaken_admin_assistant::PREVIEW_DEPLOYMENT_TOOL.into(),
+                arguments: serde_json::json!({
+                    "name": "weekday-standup",
+                    "agent": "ops-bot",
+                    "expression": expression,
+                    "timezone": timezone,
+                    "message": "Summarize open issues."
+                }),
+            };
+
+        // Before publishing: admitted == false with warning, yet real upcoming runs are computed.
+        let before_publish = preview_tool
+            .invoke(preview_call("0 9 * * 1-5", "Asia/Shanghai"))
+            .await
+            .unwrap();
+        assert!(!before_publish.is_error);
+        let before_json: serde_json::Value = serde_json::from_str(&before_publish.text()).unwrap();
+        assert_eq!(before_json["created"], false);
+        assert_eq!(before_json["admitted"], false);
+        assert_eq!(
+            before_json["warnings"],
+            serde_json::json!(["agent_not_published"])
+        );
+        let next_runs = before_json["next_runs"].as_array().unwrap();
+        assert_eq!(next_runs.len(), 3);
+        assert_eq!(next_runs[0]["utc"], "2026-12-17T01:00:00Z");
+        assert_eq!(next_runs[0]["local"], "2026-12-17T09:00:00+08:00");
+
+        // Publish the agent, then re-invoke: admitted becomes true with zero warnings.
+        plane.publish(&scope, "ops-bot").await.unwrap();
+        let after_publish = preview_tool
+            .invoke(preview_call("0 9 * * 1-5", "Asia/Shanghai"))
+            .await
+            .unwrap();
+        assert!(!after_publish.is_error);
+        let after_json: serde_json::Value = serde_json::from_str(&after_publish.text()).unwrap();
+        assert_eq!(after_json["created"], false);
+        assert_eq!(after_json["admitted"], true);
+        assert!(after_json["warnings"].as_array().unwrap().is_empty());
+
+        // Invalid cron expression and invalid IANA timezone both return tool errors.
+        let bad_cron = preview_tool
+            .invoke(preview_call("not-a-cron", "UTC"))
+            .await
+            .unwrap();
+        assert!(bad_cron.is_error);
+        let bad_tz = preview_tool
+            .invoke(preview_call("0 9 * * *", "Mars/Olympus"))
+            .await
+            .unwrap();
+        assert!(bad_tz.is_error);
     }
 }

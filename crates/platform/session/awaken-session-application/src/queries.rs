@@ -80,6 +80,28 @@ pub struct SessionQueries {
 }
 
 impl SessionQueries {
+    /// Read the root Thread's current committed Runtime store cursor so
+    /// newly opened runtime intervals never retroactively claim earlier
+    /// pre-realization settled commits.
+    pub(crate) async fn session_thread_store_cursor(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<u64, RunError> {
+        self.thread_reads
+            .session_thread_store_cursor(session_id)
+            .await
+    }
+
+    /// Resolve the initial runtime-interval commit cursor when an active
+    /// session has not yet opened a running interval.
+    pub(crate) async fn runtime_cursor(&self, session: &PersistedSession) -> Result<u64, RunError> {
+        if session.has_active_activities() && session.running_interval.is_none() {
+            self.session_thread_store_cursor(&session.session_id).await
+        } else {
+            Ok(0)
+        }
+    }
+
     /// Exact pins never fall through to mutable current catalog state.
     pub(crate) fn selected_session_profile(
         &self,

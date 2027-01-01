@@ -63,6 +63,7 @@ pub(super) async fn pump_prompt(
     outcome
 }
 
+#[derive(Debug)]
 pub(super) enum RpcResponse {
     Result(serde_json::Value),
     Error(serde_json::Value),
@@ -109,6 +110,11 @@ pub(super) async fn pump_response(
     .await
 }
 
+/// Maximum allowed silence between consecutive ACP JSON-RPC frames before a
+/// stalled stream/socket is treated as a protocol timeout rather than hanging
+/// the worker slot indefinitely.
+const DEFAULT_ACP_FRAME_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+
 async fn pump_response_in_context(
     wire: &mut Wire<'_>,
     target_id: u64,
@@ -117,13 +123,42 @@ async fn pump_response_in_context(
     resolver: &dyn PermissionResolver,
     permission_context: &mut PermissionContext,
 ) -> Result<RpcResponse, AcpError> {
+    pump_response_in_context_with_idle(
+        wire,
+        target_id,
+        sink,
+        seq,
+        resolver,
+        permission_context,
+        DEFAULT_ACP_FRAME_IDLE_TIMEOUT,
+    )
+    .await
+}
+
+async fn pump_response_in_context_with_idle(
+    wire: &mut Wire<'_>,
+    target_id: u64,
+    sink: &mut dyn RunFactAppender,
+    seq: &mut u64,
+    resolver: &dyn PermissionResolver,
+    permission_context: &mut PermissionContext,
+    frame_idle_timeout: std::time::Duration,
+) -> Result<RpcResponse, AcpError> {
     // Some ACP adapters (notably Codex) report the precise MCP identity only in
     // the preceding tool_call update, then ask permission for a generic
     // `execute` operation. The ACP toolCallId is the protocol correlation key;
     // retain the already-projected identity for the lifetime of this response
     // pump so the one neutral policy sees the real tool rather than a lossy title.
     loop {
-        let Some(msg) = wire.read().await? else {
+        let Some(msg) = tokio::time::timeout(frame_idle_timeout, wire.read())
+            .await
+            .map_err(|_| {
+                AcpError::Io(format!(
+                    "ACP JSON-RPC frame idle timeout after {}s waiting for response {target_id}",
+                    frame_idle_timeout.as_secs()
+                ))
+            })??
+        else {
             return Err(AcpError::Truncated);
         };
         match &msg.id {
@@ -201,10 +236,13 @@ async fn project_notification(
         // recognized banner fails the turn closed with the classified failure
         // (RateLimited → Error) instead of landing as an ordinary assistant
         // message. Any other text still projects normally below.
-        if let AcpProjectedEvent::Message { text, .. } = &event
-            && let Some(failure) = crate::streamed_hard_limit(text)
-        {
-            return Err(AcpError::HardLimit(failure));
+        if let AcpProjectedEvent::Message { text, .. } = &event {
+            if let Some(failure) = crate::streamed_hard_limit(text) {
+                return Err(AcpError::HardLimit(failure));
+            }
+            if let Some(failure) = crate::streamed_provider_error(text) {
+                return Err(AcpError::StreamedFailure(failure));
+            }
         }
         *seq += 1;
         sink.append(*seq, &event).await?;
@@ -530,5 +568,67 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn frame_idle_timeout_fails_closed_on_stalled_peer_and_resets_on_updates() {
+        // Fault Injection + Boundary Timer Reset:
+        // Case 1: silent peer exceeding frame_idle_timeout aborts with AcpError::Io.
+        let (mut client, _server) = tokio::io::duplex(1024);
+        let mut wire = Wire::new(&mut client);
+        let mut sink = Sink::default();
+        let mut seq = 0;
+        let mut ctx = PermissionContext::default();
+        let err = pump_response_in_context_with_idle(
+            &mut wire,
+            7,
+            &mut sink,
+            &mut seq,
+            &RejectPermission,
+            &mut ctx,
+            std::time::Duration::from_millis(40),
+        )
+        .await
+        .expect_err("silent ACP wire must time out instead of hanging forever");
+        assert!(
+            matches!(err, AcpError::Io(ref msg) if msg.contains("frame idle timeout")),
+            "unexpected error: {err:?}"
+        );
+
+        // Case 2: peer emitting an update frame before each idle deadline resets the timer and completes.
+        use tokio::io::AsyncWriteExt;
+        let (mut client2, mut server2) = tokio::io::duplex(4096);
+        let writer = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            let update = format!(
+                "{{\"jsonrpc\":\"2.0\",\"method\":\"{}\",\"params\":{{\"sessionId\":\"s\",\"update\":{{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{{\"type\":\"text\",\"text\":\"hi\"}}}}}}}}\n",
+                CLIENT_METHOD_NAMES.session_update
+            );
+            server2.write_all(update.as_bytes()).await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            server2
+                .write_all(
+                    b"{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"stopReason\":\"end_turn\"}}\n",
+                )
+                .await
+                .unwrap();
+        });
+        let mut wire2 = Wire::new(&mut client2);
+        let mut sink2 = Sink::default();
+        let mut seq2 = 0;
+        let mut ctx2 = PermissionContext::default();
+        let reply = pump_response_in_context_with_idle(
+            &mut wire2,
+            7,
+            &mut sink2,
+            &mut seq2,
+            &RejectPermission,
+            &mut ctx2,
+            std::time::Duration::from_millis(80),
+        )
+        .await
+        .expect("periodic updates before idle timeout must succeed");
+        writer.await.unwrap();
+        assert!(matches!(reply, RpcResponse::Result(_)));
     }
 }

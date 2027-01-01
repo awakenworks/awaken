@@ -7,9 +7,36 @@ import type { SessionEvent } from "./api/types";
 
 export const ASSISTANT_REQUEST_EVENT = "awaken:assistant-request";
 export const AGENT_DRAFT_CHANGED_EVENT = "awaken:agent-draft-changed";
+export const DEPLOYMENT_PROPOSAL_EVENT = "awaken:deployment-proposal";
 export const ASSISTANT_SETTLED_EVENT = "awaken:assistant-settled";
-export interface AgentDraftChangedDetail { workspaceId: string; id: string; paths: string[] }
+
+export const CONSOLE_CONTEXT_START = "\n\n<console-context>";
+export const CONSOLE_CONTEXT_END = "</console-context>";
+
+/** Combine the operator's human-readable request (first) with hidden machine
+ * instructions inside `<console-context>...</console-context>`. Ordinary chat
+ * bubbles strip the bounded block while Trace retains the full committed text. */
+export function wrapConsoleContextMessage(visibleUserText: string, machineContext: string): string {
+  const visible = visibleUserText.trim();
+  const context = machineContext.trim();
+  if (!context) return visible;
+  if (!visible) return `<console-context>\n${context}\n${CONSOLE_CONTEXT_END}`;
+  return `${visible}${CONSOLE_CONTEXT_START}\n${context}\n${CONSOLE_CONTEXT_END}`;
+}
+export interface AgentDraftChangedDetail {
+  workspaceId: string;
+  id: string;
+  paths: string[];
+  tool?: "admin_draft_agent" | "admin_patch_agent";
+  sessionId?: string;
+}
 export interface AssistantSettledDetail { workspaceId: string; id?: string }
+export interface DeploymentProposalDetail {
+  workspaceId: string;
+  sessionId: string;
+  callId: string;
+  proposal: AssistantDeploymentProposal;
+}
 /** The Assistant asks the open Agent editor to show its in-place Models drawer. */
 export const MANAGE_MODELS_EVENT = "awaken:manage-models";
 
@@ -30,7 +57,7 @@ function committedAssistantResult(tool: SessionEvent, result?: SessionEvent): re
 
 /** Both the result card and editor refresh consume the same successful pair
  * from SessionLog.results. A tool request is not an authored configuration. */
-export function assistantDraftChange(tool: SessionEvent, result?: SessionEvent): { id: string; paths: string[] } | undefined {
+export function assistantDraftChange(tool: SessionEvent, result?: SessionEvent): { id: string; paths: string[]; tool: "admin_draft_agent" | "admin_patch_agent" } | undefined {
   if (tool.type !== "agent.tool_use" || !committedAssistantResult(tool, result)
     || !["admin_draft_agent", "admin_patch_agent"].includes(tool.name)
     || typeof tool.input.id !== "string" || !tool.input.id.trim()) return;
@@ -43,7 +70,7 @@ export function assistantDraftChange(tool: SessionEvent, result?: SessionEvent):
     }
     return [aliases[key] ?? key];
   });
-  return { id: tool.input.id, paths };
+  return { id: tool.input.id, paths, tool: tool.name as "admin_draft_agent" | "admin_patch_agent" };
 }
 
 export interface AssistantSkillProposal {
@@ -67,5 +94,74 @@ export function assistantSkillProposal(tool: SessionEvent, result?: SessionEvent
         && typeof (file as Record<string, unknown>).executable === "boolean")
       || (value.display_title != null && typeof value.display_title !== "string")) return;
     return { files: value.files, displayTitle: value.display_title ?? undefined, bundleSha256: value.bundle_sha256 };
+  } catch { return; }
+}
+
+export interface AssistantDeploymentRunPreview {
+  utcMs: number;
+  utc: string;
+  local: string;
+}
+
+export interface AssistantDeploymentProposal {
+  admitted: boolean;
+  name: string;
+  agent: string;
+  environmentId: string;
+  expression: string;
+  timezone: string;
+  message: string;
+  nextRuns: AssistantDeploymentRunPreview[];
+  warnings: string[];
+  availableAgents?: string[];
+}
+
+/** Read-only Deployment schedule proposal projection. Only the explicit
+ * Deployments API (`POST /v1/deployments`) creates a Deployment. */
+export function assistantDeploymentProposal(tool: SessionEvent, result?: SessionEvent): AssistantDeploymentProposal | undefined {
+  if (tool.type !== "agent.tool_use" || tool.name !== "admin_preview_deployment" || !committedAssistantResult(tool, result)) return;
+  try {
+    const value = JSON.parse((result.content ?? []).map(block => block.type === "text" ? block.text : "").join("\n"));
+    const schedule = value?.schedule;
+    if (value?.kind !== "deployment_proposal" || value.created !== false
+      || typeof value.admitted !== "boolean"
+      || typeof value.name !== "string" || !value.name.trim()
+      || typeof value.agent !== "string" || !value.agent.trim()
+      || typeof value.environment_id !== "string" || !value.environment_id.trim()
+      || !schedule || typeof schedule !== "object" || Array.isArray(schedule)
+      || schedule.type !== "cron"
+      || typeof schedule.expression !== "string" || !schedule.expression.trim()
+      || typeof schedule.timezone !== "string" || !schedule.timezone.trim()
+      || typeof value.message !== "string" || !value.message.trim()
+      || !Array.isArray(value.next_runs)
+      || !Array.isArray(value.warnings)
+      || !value.warnings.every((warning: unknown) => typeof warning === "string")) return;
+    const nextRuns: AssistantDeploymentRunPreview[] = [];
+    for (const run of value.next_runs) {
+      if (!run || typeof run !== "object" || Array.isArray(run)
+        || typeof (run as Record<string, unknown>).utc_ms !== "number"
+        || typeof (run as Record<string, unknown>).utc !== "string"
+        || typeof (run as Record<string, unknown>).local !== "string") return;
+      nextRuns.push({
+        utcMs: (run as Record<string, unknown>).utc_ms as number,
+        utc: (run as Record<string, unknown>).utc as string,
+        local: (run as Record<string, unknown>).local as string,
+      });
+    }
+    const availableAgents = Array.isArray(value.available_agents) && value.available_agents.every((id: unknown) => typeof id === "string")
+      ? value.available_agents as string[]
+      : undefined;
+    return {
+      admitted: value.admitted,
+      name: value.name,
+      agent: value.agent,
+      environmentId: value.environment_id,
+      expression: schedule.expression,
+      timezone: schedule.timezone,
+      message: value.message,
+      nextRuns,
+      warnings: value.warnings,
+      ...(availableAgents ? { availableAgents } : {}),
+    };
   } catch { return; }
 }

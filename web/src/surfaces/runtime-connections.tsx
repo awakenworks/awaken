@@ -1,6 +1,6 @@
 // @formal surface requirement=runtime.capabilities.capability_floor
 // @formal reason: Settings projects the existing host runtime capability source.
-import { Button, Card, Skeleton } from "@awaken/ui";
+import { Button, Card, Skeleton } from "@awaken/ui/core";
 import { ArrowRight } from "@awaken/ui/icons";
 import { text as uiText, textForLocale, useTranslationUpdates } from "../i18n";
 import { useApp } from "../lib/app-state";

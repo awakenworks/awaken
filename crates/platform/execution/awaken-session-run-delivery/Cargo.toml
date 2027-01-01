@@ -62,6 +62,7 @@ awaken-session-store = { workspace = true, features = ["test-support"] }
 awaken-memory-store = { workspace = true, features = ["test-support"] }
 awaken-deployment-config.workspace = true
 awaken-dispatch = { workspace = true, features = ["test-support"] }
+awaken-dispatch-store = { workspace = true, features = ["test-support"] }
 awaken-environment-contract.workspace = true
 awaken-store-inmem.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "test-util"] }

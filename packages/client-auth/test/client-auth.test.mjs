@@ -418,4 +418,158 @@ describe("DT-CONFINEMENT: allowlist-only destination guard", () => {
     historyMode = "malformed";
     await assert.rejects(() => errProvider.readMessages("ai-sdk"), /did not contain items/);
   });
+
+  it("public hosted data-plane: accepts matching absolute endpoints and refuses foreign-origin endpoint tampering", async () => {
+    const clockMs = Date.parse("2030-01-01T00:00:00Z");
+    const calls = [];
+    const hostedProvider = createClientTokenProvider({
+      tokenEndpoint: "https://app.customer.example/api/token",
+      awakenBaseUrl: "https://client.awaken.example",
+      externalThreadId: "thr_hosted",
+      now: () => clockMs,
+      fetch: async (url, init) => {
+        const href = String(url);
+        calls.push({ href, method: init?.method ?? "GET" });
+        if (href === "https://app.customer.example/api/token") {
+          return new Response(
+            JSON.stringify(
+              makeGrant("tok_hosted", clockMs + 300_000, {
+                external_thread_id: "thr_hosted",
+                endpoints: {
+                  ai_sdk: "https://client.awaken.example/v1/ai-sdk/threads/thr_hosted/runs",
+                  ag_ui: "https://client.awaken.example/v1/ag-ui",
+                },
+              }),
+            ),
+            { status: 200 },
+          );
+        }
+        if (init?.method === "DELETE") {
+          return new Response(JSON.stringify({ id: "run_1", thread_id: "thr_hosted" }), { status: 202 });
+        }
+        return new Response(JSON.stringify({ items: [{ id: "m1" }] }), { status: 200 });
+      },
+    });
+
+    const opts = await hostedProvider.aiSdkTransportOptions();
+    assert.equal(opts.api, "https://client.awaken.example/v1/ai-sdk/threads/thr_hosted/runs");
+    const agOpts = await hostedProvider.agUiAgentOptions();
+    assert.equal(agOpts.url, "https://client.awaken.example/v1/ag-ui");
+    const msgs = await hostedProvider.readMessages("ai-sdk");
+    assert.equal(msgs.length, 1);
+    const stopReceipt = await hostedProvider.stop("ag-ui");
+    assert.equal(stopReceipt.id, "run_1");
+
+    // Native AI SDK zero-glue endpoints (/v1/ai-sdk/chat and /v1/ai-sdk/chat/:tid/stream)
+    // are allowed for the bound thread, while foreign thread stream is blocked before fetch!
+    const chatRes = await hostedProvider.authorizedFetch("https://client.awaken.example/v1/ai-sdk/chat", {
+      method: "POST",
+      body: JSON.stringify({ id: "thr_hosted", messages: [] }),
+    });
+    assert.equal(chatRes.status, 200);
+    const streamRes = await hostedProvider.authorizedFetch(
+      "https://client.awaken.example/v1/ai-sdk/chat/thr_hosted/stream",
+      { method: "GET" },
+    );
+    assert.equal(streamRes.status, 200);
+    await assert.rejects(
+      () =>
+        hostedProvider.authorizedFetch(
+          "https://client.awaken.example/v1/ai-sdk/chat/foreign_thr/stream",
+          { method: "GET" },
+        ),
+      /unauthorized destination/i,
+    );
+
+    // Flat multi-agent sub-thread discovery (/children) and sthr_* read/stream/stop
+    // are allowed under the same session token, while POST to sthr_* stays blocked!
+    const childrenRes = await hostedProvider.authorizedFetch(
+      "https://client.awaken.example/v1/ai-sdk/threads/thr_hosted/children",
+      { method: "GET" },
+    );
+    assert.equal(childrenRes.status, 200);
+    const childMsgRes = await hostedProvider.authorizedFetch(
+      "https://client.awaken.example/v1/ai-sdk/threads/sthr_sub_1/messages",
+      { method: "GET" },
+    );
+    assert.equal(childMsgRes.status, 200);
+    const childStopRes = await hostedProvider.authorizedFetch(
+      "https://client.awaken.example/v1/ai-sdk/threads/sthr_sub_1/runs",
+      { method: "DELETE" },
+    );
+    assert.equal(childStopRes.status, 202);
+    await assert.rejects(
+      () =>
+        hostedProvider.authorizedFetch(
+          "https://client.awaken.example/v1/ai-sdk/threads/sthr_sub_1/runs",
+          { method: "POST", body: "{}" },
+        ),
+      /unauthorized destination/i,
+    );
+
+    // Tampered foreign-origin endpoint in token payload must fail closed before sending any token!
+    const evilProvider = createClientTokenProvider({
+      tokenEndpoint: "https://app.customer.example/api/token",
+      awakenBaseUrl: "https://client.awaken.example",
+      externalThreadId: "thr_hosted",
+      now: () => clockMs,
+      fetch: async () =>
+        new Response(
+          JSON.stringify(
+            makeGrant("tok_evil", clockMs + 300_000, {
+              external_thread_id: "thr_hosted",
+              endpoints: {
+                ai_sdk: "https://evil.attacker.example/v1/ai-sdk/threads/thr_hosted/runs",
+              },
+            }),
+          ),
+          { status: 200 },
+        ),
+    });
+    await assert.rejects(() => evilProvider.getGrant(), /origin mismatch/i);
+  });
+
+  it("single-flight tokenTimeoutMs clears hung inFlight so subsequent callers recover cleanly", async () => {
+    const clockMs = Date.parse("2030-01-01T00:00:00Z");
+    let attempts = 0;
+    const provider = createClientTokenProvider({
+      tokenEndpoint: "/api/awaken/token",
+      awakenBaseUrl: "http://127.0.0.1:8080",
+      externalThreadId: "thr_timeout",
+      tokenTimeoutMs: 25,
+      now: () => clockMs,
+      fetch: async (_url, init) => {
+        attempts += 1;
+        if (attempts === 1) {
+          return new Promise((_resolve, reject) => {
+            const openSocket = setTimeout(() => reject(new Error("should-have-timed-out")), 5000);
+            init?.signal?.addEventListener(
+              "abort",
+              () => {
+                clearTimeout(openSocket);
+                reject(init.signal.reason);
+              },
+              { once: true },
+            );
+          });
+        }
+        return new Response(
+          JSON.stringify(
+            makeGrant("tok_recovered", clockMs + 300_000, {
+              external_thread_id: "thr_timeout",
+            }),
+          ),
+          { status: 200 },
+        );
+      },
+    });
+
+    await assert.rejects(
+      () => provider.getGrant(),
+      (err) => err?.name === "TimeoutError" || err?.name === "AbortError",
+    );
+    const recovered = await provider.getGrant();
+    assert.equal(recovered.access_token, "tok_recovered");
+    assert.equal(attempts, 2);
+  });
 });

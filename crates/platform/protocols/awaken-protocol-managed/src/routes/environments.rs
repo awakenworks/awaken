@@ -549,6 +549,7 @@ async fn delete_env(
         .await
         .map_err(map_environment_command_error)?;
     Ok(Json(DeletedEnvironment {
+        environment_id: id.clone(),
         id,
         object_type: "environment_deleted",
     }))

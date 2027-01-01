@@ -780,7 +780,7 @@ class DispatchObservationSelectionTests(unittest.TestCase):
         from _native_postgres_scopes import postgres_phases
         text=suite_table()
         phases=self.verify(text)
-        dispatch=[phase for phase in phases if phase.package=='awaken-dispatch']
+        dispatch=[phase for phase in phases if phase.package=='awaken-dispatch-store']
         self.assertEqual(len(phases),25)
         self.assertEqual(len(dispatch),1)
         self.assertEqual(dispatch[0].selector,'backend_parity')
@@ -806,7 +806,7 @@ class DispatchObservationSelectionTests(unittest.TestCase):
         text=suite_table()
         marker='--test dispatch_queries postgres_exact_physical_execution_observations_use_the_original_store_clock'
         self.assertEqual(text.count(marker),1)
-        expression=r'(?ms)(--locked -p awaken-dispatch .*?-- )--exact( --test-threads=1)'
+        expression=r'(?ms)(--locked -p awaken-dispatch-store .*?-- )--exact( --test-threads=1)'
         ignored,count=re.subn(expression,r'\1--exact --ignored\2',text,count=1)
         self.assertEqual(count,1)
         no_exact,count=re.subn(expression,r'\1\2',text,count=1)
@@ -827,7 +827,7 @@ class DispatchObservationSelectionTests(unittest.TestCase):
     def test_dispatch_runtime_flag_aliases_cannot_hide_or_include_other_cases(self):
         import re
         text=suite_table()
-        expression=r'(?ms)(--locked -p awaken-dispatch .*?-- --exact)( --test-threads=1)'
+        expression=r'(?ms)(--locked -p awaken-dispatch-store .*?-- --exact)( --test-threads=1)'
         for flag in ('--include-ignored','--include-ignored=true',
                      '--skip=postgres_exact_physical_execution_observations_use_the_original_store_clock'):
             changed,count=re.subn(expression,lambda match:match.group(1)+' '+flag+match.group(2),text,count=1)

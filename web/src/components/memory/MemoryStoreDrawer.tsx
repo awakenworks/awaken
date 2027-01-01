@@ -3,7 +3,7 @@
 // @formal reason: claim.
 import { text as uiText, useTranslationUpdates, RichText as UiText } from "../../i18n";
 import { ChevronDown, Plus } from "@awaken/ui/icons";
-import { Button, Card, SegmentedControl as Segmented } from "@awaken/ui";
+import { Button, Card, SegmentedControl as Segmented } from "@awaken/ui/core";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { useSearchParams } from "react-router";
@@ -204,11 +204,11 @@ export default function MemoryStoreDrawer({ store, onClose }: { store: MemorySto
                 <tbody>
                   {memoryTreeRows(memories.data?.data ?? []).map((row) => row.directory ? (
                     <tr key={row.key}>
-                      <td colSpan={5} className="mono mut" style={{ paddingLeft: 12 + row.depth * 18 }}><ChevronDown /> {row.path.split("/").at(-1)}/</td>
+                      <td colSpan={5} className="mono mut" style={{ paddingInlineStart: 12 + row.depth * 18 }}><ChevronDown /> {row.path.split("/").at(-1)}/</td>
                     </tr>
                   ) : row.memory && (
                     <tr key={row.key}>
-                      <td className="mono" style={{ paddingLeft: 12 + row.depth * 18 }}>└ {row.path.split("/").at(-1)}</td>
+                      <td className="mono" style={{ paddingInlineStart: 12 + row.depth * 18 }}>└ {row.path.split("/").at(-1)}</td>
                       <td style={{ minWidth: 220, maxWidth: 360 }}>
                         <details>
                           <summary style={{ cursor: "pointer" }}>{uiText("View content")}</summary>
@@ -247,7 +247,7 @@ export default function MemoryStoreDrawer({ store, onClose }: { store: MemorySto
                       <td className="mono">{version.path}</td>
                       <td><Pill tone={version.operation === "deleted" ? "neutral" : "agent"}>{version.operation}</Pill></td>
                       <td className="mut">{formatDateTime(version.created_at, app.locale)}</td>
-                      <td style={{ textAlign: "right" }}>{(version.redacted_at ? <Pill tone="neutral">{uiText("Redacted")}</Pill> : <Button variant="danger" disabled={redact.isPending} onClick={async () => {
+                      <td className="responsive-table-actions" style={{ textAlign: "end" }}>{(version.redacted_at ? <Pill tone="neutral">{uiText("Redacted")}</Pill> : <Button variant="danger" disabled={redact.isPending} onClick={async () => {
                         const approved = await confirm({ title: uiText("Redact this version?"), body: uiText("Its historical content will be permanently removed. The audit record remains."), confirmLabel: uiText("Redact"), danger: true });
                         if (approved) redact.mutate(version.id);
                       }}>{uiText("Redact")}</Button>)}</td>

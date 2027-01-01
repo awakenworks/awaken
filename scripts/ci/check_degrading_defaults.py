@@ -215,11 +215,6 @@ FAIL_OPEN_READ_EXEMPTIONS: dict[str, str] = {
         "beside it). Both halves therefore degrade identically, and no caller "
         "can distinguish the two"
     ),
-    "crates/platform/dispatch/awaken-coordinator-client/src/dispatch_client.rs": (
-        "the defaulted read is the body of a response already known to be an "
-        "error; an unreadable body makes the detail string empty, and the error "
-        "itself is raised either way"
-    ),
     "crates/sdk/extensions/awaken-ext-memory/src/plugin.rs": (
         "recall is fail-soft by design (ADR-0055): a memory-store outage must "
         "not fail the turn, and an empty recall is the documented degraded "

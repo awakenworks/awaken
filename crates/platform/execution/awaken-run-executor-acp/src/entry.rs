@@ -35,12 +35,24 @@ impl AcpRunExecutor {
         }
         // The actual source owns enforcement, not a snapshot's backend label.
         // Unknown/rejected profiles still stop before home restore or launch.
-        if !prepared.original_capability_known
-            || self
-                .source
+        let narrowing_refusal = if !prepared.original_capability_known {
+            Some(OpenError(
+                "missing original Run tool-capability ceiling".into(),
+            ))
+        } else {
+            self.source
                 .check_tool_narrowing(&context.tool_capability_narrowing)
-                .is_err()
-        {
+                .err()
+        };
+        if let Some(reason) = narrowing_refusal {
+            tracing::warn!(
+                run_id = %activation.run_id.0,
+                thread_id = %activation.thread_id.0,
+                original_capability_known = prepared.original_capability_known,
+                tool_capability_narrowing = ?context.tool_capability_narrowing,
+                reason = %reason,
+                "ACP Run failed closed before launch with CapabilityBound"
+            );
             let disposition = RunDisposition::ended(
                 activation.run_id.clone(),
                 EndCause::Error(Failure::CapabilityBound),

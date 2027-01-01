@@ -957,6 +957,40 @@ fn shared_policy_validation_rejects_invalid_provider_coordinates_before_io() {
     }
 }
 
+#[test]
+fn process_binding_error_mapper_preserves_pruned_404_config_mismatch_and_backend_detail() {
+    // T6 anti-swallow + P0 24h-backoff classification table:
+    //   E1: 404 pruned/deleted Create ledger -> maps to canonical pruned-404 marker
+    //       so session_reconciliation backs off 24h instead of starving live dead Workers.
+    //   E2: provider configuration changed -> maps to canonical config-mismatch marker.
+    //   E3: transient backend error -> preserves exact underlying diagnostic detail.
+    let e1 =
+        super::map_process_binding_unavailable(awaken_container_contract::RuntimeError::Backend(
+            "Kubernetes Create ledger ConfigMap was not found (404)".into(),
+        ));
+    assert_eq!(
+        e1.to_string(),
+        "old Worker Create ledger ConfigMap was not found (pruned or deleted)"
+    );
+
+    let e2 =
+        super::map_process_binding_unavailable(awaken_container_contract::RuntimeError::Backend(
+            "Worker Create ledger provider configuration changed".into(),
+        ));
+    assert_eq!(
+        e2.to_string(),
+        "Worker Create ledger provider configuration changed"
+    );
+
+    let e3 = super::map_process_binding_unavailable(
+        awaken_container_contract::RuntimeError::Backend("apiserver connection reset".into()),
+    );
+    assert!(
+        e3.to_string().contains("apiserver connection reset"),
+        "T6 must never swallow underlying backend detail: {e3}"
+    );
+}
+
 use awaken_dispatch::{
     DispatchClaims as _, DispatchControlReads as _, DispatchEnqueue as _, DispatchExecution as _,
 };

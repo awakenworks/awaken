@@ -139,7 +139,7 @@ run_parallel_scripts() {
 case "$mode" in
   --quick)
     run_first_optional "format check" format:check fmt:check check:format
-    run_parallel_scripts required:lint required:typecheck
+    run_parallel_scripts required:lint required:typecheck optional:test
     ;;
   --full)
     run_first_optional "format check" format:check fmt:check check:format

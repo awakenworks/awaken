@@ -2179,7 +2179,7 @@ mod tests {
             AcpError::HardLimit(failure) => {
                 assert_eq!(
                     failure.class,
-                    crate::AcpFailureClass::RateLimited {
+                    crate::AcpFailureClass::UsageLimit {
                         retry_after_secs: None
                     }
                 );
@@ -2197,5 +2197,139 @@ mod tests {
             sink.events
         );
         agent.abort();
+    }
+
+    #[tokio::test]
+    async fn agy_quota_banner_followed_by_end_turn_is_never_natural_success() {
+        // Film #67: the CLI emits a quota banner as a text chunk, then reports
+        // end_turn. R1 exact provider banner => HardLimit and no Message; R2
+        // prose quoting the same warning => ordinary successful turn.
+        let banner = "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 166h39m54s.";
+        for (text, quota) in [
+            (banner.to_owned(), true),
+            (format!("The log contains: {banner}"), false),
+        ] {
+            let (mut ours, theirs) = channel();
+            let updates = vec![serde_json::json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":text}}}}).to_string()];
+            let agent = tokio::spawn(scripted_agent(theirs, updates, "end_turn"));
+            let mut sink = RecordingSink::default();
+            let result = run_turn(ours.as_mut(), "p", &mut sink, None).await;
+            if quota {
+                match result.unwrap_err() {
+                    AcpError::HardLimit(failure) => assert_eq!(
+                        failure.class,
+                        crate::AcpFailureClass::UsageLimit {
+                            retry_after_secs: Some(599_994)
+                        }
+                    ),
+                    other => panic!("expected exact AGY HardLimit, got {other:?}"),
+                }
+                assert!(
+                    !sink
+                        .events
+                        .iter()
+                        .any(|(_, event)| matches!(event, AcpProjectedEvent::Message { .. }))
+                );
+                agent.abort();
+            } else {
+                result.expect("quoted prose is an ordinary turn");
+                agent.await.unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_streamed_upstream_error_banner_is_failed_closed_while_quoted_prose_succeeds() {
+        // Positive case (incident #25): standalone `⚠ NOT_FOUND (code 404): ...`
+        // followed by `end_turn` fails closed as `StreamedFailure(Transient)`
+        // without committing the banner as plain assistant text.
+        let banner = "⚠ NOT_FOUND (code 404): Requested entity was not found.";
+        let (mut ours, theirs) = channel();
+        let updates = vec![format!(
+            r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"sess-1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"{banner}"}}}}}}}}"#
+        )];
+        let agent = tokio::spawn(scripted_agent(theirs, updates, "end_turn"));
+
+        let mut sink = RecordingSink::default();
+        let err = run_turn(ours.as_mut(), "p", &mut sink, None)
+            .await
+            .unwrap_err();
+        match err {
+            AcpError::StreamedFailure(failure) => {
+                assert_eq!(failure.class, crate::AcpFailureClass::Transient);
+                assert_eq!(failure.termination(), TerminationReason::Error);
+            }
+            other => panic!("expected AcpError::StreamedFailure, got {other:?}"),
+        }
+        assert!(
+            !sink.events.iter().any(|(_, e)| matches!(
+                e,
+                AcpProjectedEvent::Message { text, .. } if text == banner
+            )),
+            "the error banner must not be committed as normal assistant output"
+        );
+        agent.abort();
+
+        // Negative control: normal assistant prose quoting the same error text
+        // still projects normally and ends with NaturalEnd.
+        let prose =
+            "I investigated the log entry: ⚠ NOT_FOUND (code 404): Requested entity was not found.";
+        let (mut ours2, theirs2) = channel();
+        let updates2 = vec![format!(
+            r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"sess-1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"{prose}"}}}}}}}}"#
+        )];
+        let agent2 = tokio::spawn(scripted_agent(theirs2, updates2, "end_turn"));
+
+        let mut sink2 = RecordingSink::default();
+        let reason = run_turn(ours2.as_mut(), "p", &mut sink2, None)
+            .await
+            .expect("quoted prose must not trigger streamed error detector");
+        assert_eq!(reason, TerminationReason::NaturalEnd);
+        assert!(sink2.events.iter().any(|(_, e)| matches!(
+            e,
+            AcpProjectedEvent::Message { text, .. } if text == prose
+        )));
+        agent2.abort();
+
+        // Multi-chunk mid-turn reproduction (incident #25): prior normal
+        // assistant text arrives first, then a later chunk emits the standalone
+        // 404 banner followed by `end_turn` -> still fails closed without
+        // committing the error banner.
+        let prior = "All code edits are committed to a8d7643.";
+        let (mut ours3, theirs3) = channel();
+        let updates3 = vec![
+            format!(
+                r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"sess-1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"{prior}"}}}}}}}}"#
+            ),
+            format!(
+                r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"sess-1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"{banner}"}}}}}}}}"#
+            ),
+        ];
+        let agent3 = tokio::spawn(scripted_agent(theirs3, updates3, "end_turn"));
+
+        let mut sink3 = RecordingSink::default();
+        let err3 = run_turn(ours3.as_mut(), "p", &mut sink3, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err3,
+            AcpError::StreamedFailure(ref failure)
+                if failure.class == crate::AcpFailureClass::Transient
+        ));
+        assert!(
+            sink3.events.iter().any(|(_, e)| matches!(
+                e,
+                AcpProjectedEvent::Message { text, .. } if text == prior
+            )),
+            "earlier committed progress remains intact"
+        );
+        assert!(
+            !sink3.events.iter().any(|(_, e)| matches!(
+                e,
+                AcpProjectedEvent::Message { text, .. } if text == banner
+            )),
+            "the trailing error banner must not be committed as assistant text"
+        );
+        agent3.abort();
     }
 }

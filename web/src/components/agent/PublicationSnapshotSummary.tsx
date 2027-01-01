@@ -8,7 +8,7 @@ import { executionRuntimeId } from "../../lib/agent-model-selection";
 import { effectiveAgentToolPermission, selectedAgentToolIds } from "../../lib/agent-toolsets";
 import { runtimeToolCompatibility } from "../../lib/runtime-tool-compatibility";
 import { skillReferenceId, skillReferenceVersion } from "../../lib/agent-skill-reference";
-import { JsonInspector } from "@awaken/ui";
+import { JsonInspector } from "@awaken/ui/core";
 import { Pill } from "../ui";
 import { asSmConfig, fromList, triggerText } from "./state-machine-presets";
 import { webSearchProviderOptions } from "./WebSearchBehaviorEditor";

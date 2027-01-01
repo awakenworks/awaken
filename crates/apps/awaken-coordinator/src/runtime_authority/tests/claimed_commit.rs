@@ -1,4 +1,3 @@
-// @formal evidence store_history.s3_publication_refines_committed_history
 //! The production-selected PostgreSQL writer and real Dispatch transitions.
 
 use super::*;
@@ -12,8 +11,8 @@ use awaken_agent_contract::thread::commit::staged::ThreadCommit;
 use awaken_agent_contract::thread::read::lifecycle::RunLifecycleEventKind;
 use awaken_agent_contract::thread::read::transcript::TranscriptView;
 use awaken_dispatch_contract::{
-    DispatchClaims, DispatchCommitAuthority, DispatchEnqueue, DispatchExecution,
-    DispatchSettlement, RunDispatch, SettleOutcome,
+    ClaimedCommitCommand, DispatchClaims, DispatchCommitAuthority, DispatchEnqueue,
+    DispatchExecution, DispatchSettlement, RunDispatch, SettleOutcome,
 };
 use awaken_dispatch_erasure::DispatchBinding;
 use awaken_runtime_contract::runs::RunErrorKind;
@@ -952,9 +951,10 @@ async fn selected_postgres_writer_serializes_commit_and_takeover() {
         .connect(&url)
         .await
         .unwrap();
-    let contender = awaken_dispatch::with_existing_postgres_dispatch_pool(contender_pool.clone())
-        .await
-        .unwrap();
+    let contender =
+        awaken_dispatch_store::with_existing_postgres_dispatch_pool(contender_pool.clone())
+            .await
+            .unwrap();
     let writer_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
         .fetch_one(&pool)
         .await
@@ -1719,7 +1719,7 @@ async fn selected_postgres_writer_factory_binds_actual_store_and_rejects_equal_u
     let Some((url, authority, pool)) = fixture().await else {
         return;
     };
-    let dispatch = awaken_dispatch::PostgresDispatchStore::with_existing_pool(pool.clone())
+    let dispatch = awaken_dispatch_store::PostgresDispatchStore::with_existing_pool(pool.clone())
         .await
         .unwrap();
     let commit = authority.postgres_commit.clone().unwrap();
@@ -1781,7 +1781,7 @@ async fn selected_postgres_writer_factory_binds_actual_store_and_rejects_equal_u
         ),
         "P2b identical settings do not grant the source pair"
     );
-    let erased = awaken_dispatch::erase_postgres_dispatch_store(dispatch);
+    let erased = awaken_dispatch_store::erase_postgres_dispatch_store(dispatch);
     assert!(
         erased.stream_checkpoint_source().is_some(),
         "P3 paired checkpoint"
@@ -1977,7 +1977,7 @@ async fn selected_postgres_checkpoint_source_rejects_closed_foreign_unknown_and_
         .await
         .unwrap();
     let foreign = CheckpointSource::with_preparation(Arc::new(
-        awaken_dispatch::PostgresStreamCheckpointStore::with_existing_pool(foreign_pool)
+        awaken_dispatch_store::PostgresStreamCheckpointStore::with_existing_pool(foreign_pool)
             .await
             .unwrap(),
     ));
@@ -2040,6 +2040,492 @@ async fn selected_postgres_checkpoint_source_rejects_closed_foreign_unknown_and_
             .expect("R4 original pool is usable after abort"),
         Observed::Present(frame("committed")),
         "R4 completed inner SQL is not an outer commit acknowledgement",
+    );
+}
+
+#[tokio::test]
+async fn selected_postgres_group_commit_coalesces_concurrent_claims_and_isolates_fenced_peers() {
+    let Some((_, authority, pool)) = fixture().await else {
+        return;
+    };
+    let writer = authority.clone().run_commits();
+
+    let mut commands = Vec::with_capacity(16);
+    for idx in 0..16_usize {
+        let mut command = claim_dispatch(
+            &authority,
+            RunDispatch::new(awaken_dispatch_testkit::worker_http::activation(&format!(
+                "group-commit-{idx:02}"
+            ))),
+        )
+        .await;
+        if idx == 5 {
+            // Make claim #5 stale so it must be fenced without affecting the 15 healthy peers.
+            command.claim.epoch += 99;
+        }
+        commands.push((idx, command));
+    }
+
+    let handles: Vec<_> = commands
+        .into_iter()
+        .map(|(idx, command)| {
+            let writer = writer.clone();
+            tokio::spawn(async move { (idx, writer.commit_operation(command).await) })
+        })
+        .collect();
+
+    let mut committed_sequences = Vec::new();
+    for handle in handles {
+        let (idx, outcome) = handle.await.expect("join concurrent commit");
+        if idx == 5 {
+            let err = outcome.expect_err("stale claim must be fenced");
+            assert_eq!(err.kind, RunErrorKind::BadRequest);
+        } else {
+            let receipt = outcome.expect("healthy concurrent claim must succeed");
+            assert!(!receipt.duplicate);
+            assert_eq!(receipt.thread_version, 1);
+            committed_sequences.push(receipt.commit_sequence);
+        }
+    }
+
+    committed_sequences.sort_unstable();
+    let expected: Vec<u64> = (1..=15).collect();
+    assert_eq!(
+        committed_sequences, expected,
+        "15 healthy concurrent commits must occupy exact gap-free dense sequences 1..=15"
+    );
+    assert_commit_rows(&pool, 15).await;
+}
+
+#[tokio::test]
+async fn selected_postgres_archive_cache_skips_same_epoch_captures_resume_epoch_and_leaves_zero_orphans_on_delete()
+ {
+    use awaken_agent_contract::{ExecutionScopeRef, ScopeId};
+    use awaken_session_configuration_contract::{SessionBaseline, SessionBaselineInputs};
+    use awaken_session_contract::{PersistedSession, SessionMutationPayload, SessionRepository};
+    use awaken_session_types::SessionId;
+
+    let Some((_, authority, pool)) = fixture().await else {
+        return;
+    };
+    let store = awaken_session_store::PostgresManagedSessionRepository::with_pool(pool.clone())
+        .await
+        .unwrap();
+    let scope = "workspace-archive-cache";
+    let session = SessionId::from("session-archive-cache");
+    let thread = ThreadId(session.to_string());
+    let baseline = SessionBaseline::compile(SessionBaselineInputs {
+        environment: awaken_session_configuration_contract::EnvironmentSnapshot {
+            environment_id: "archive-env".into(),
+            revision: awaken_environment_contract::EnvironmentRevision(1),
+            self_hosted: false,
+            config_fingerprint: awaken_session_configuration_contract::EnvironmentFingerprint(
+                "archive-fp".into(),
+            ),
+            sandbox: Default::default(),
+            sandbox_provisioning: Default::default(),
+            idle_retention: Default::default(),
+            packages: Default::default(),
+            prepared_image: None,
+            network: awaken_session_configuration_contract::SessionNetworkPolicy::Unrestricted,
+            credential_realization:
+                awaken_credential_contract::CredentialRealizationProfile::self_hosted_native(),
+        },
+        runtime_placement: awaken_session_types::SessionRuntimePlacement::Local,
+        mcp_authoring: Default::default(),
+        agent_id: "agent-archive".into(),
+        agent_revision: None,
+        model_override: None,
+        toolsets: Vec::new(),
+        model: "test".into(),
+        runtime: None,
+        delegate_ids: Vec::new(),
+        mounts: Vec::new(),
+        env: Vec::new(),
+        prompts: Vec::new(),
+        transcript_prefix: None,
+    });
+    let state = PersistedSession::frozen_with_budget(
+        session.clone(),
+        baseline,
+        Default::default(),
+        Default::default(),
+        None,
+        Default::default(),
+        Default::default(),
+        Default::default(),
+    );
+    let idempotency = SessionMutationPayload::default_create_idempotency(&state);
+    store
+        .create(scope, state, idempotency, Vec::new())
+        .await
+        .unwrap();
+
+    let mut activation = awaken_dispatch_testkit::worker_http::activation("archive-run");
+    activation.thread_id = thread.clone();
+    let run_id = activation.run_id.clone();
+    let claimed = claim_dispatch(
+        &authority,
+        RunDispatch::new(activation)
+            .for_session(thread.clone())
+            .with_session_activity_epoch(1)
+            .with_execution_scope(ExecutionScopeRef(ScopeId::from(scope))),
+    )
+    .await;
+    let writer = authority.clone().run_commits();
+
+    let build_step = |ordinal: u64, version: u64, text: &str| {
+        let commit = ThreadCommit::assemble(
+            thread.clone(),
+            RunDisposition::running(run_id.clone()),
+            ordinal == 0,
+            vec![Message::text(
+                MessageId(format!("msg-{ordinal}")),
+                Role::Assistant,
+                text,
+            )],
+            Vec::new(),
+            Vec::new(),
+        );
+        ClaimedCommitCommand {
+            claim: claimed.claim.clone(),
+            operation: CommitOperation {
+                operation_id: CommitOperationId {
+                    run_id: run_id.clone(),
+                    ordinal,
+                },
+                expected_thread_version: version,
+                payload_hash: commit_payload_hash(&commit).unwrap(),
+                commit,
+            },
+        }
+    };
+
+    // M3-1: ordinal 0 writes both activation and initial execution segment.
+    writer
+        .commit_operation(build_step(0, 0, "step-0"))
+        .await
+        .unwrap();
+    let act_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM runtime_run_activation WHERE scope_id = $1 AND session_id = $2",
+    )
+    .bind(scope)
+    .bind(session.as_str())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let seg_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM runtime_session_execution_segment WHERE scope_id = $1 AND session_id = $2",
+    )
+    .bind(scope)
+    .bind(session.as_str())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(act_count, 1);
+    assert_eq!(seg_count, 1);
+
+    // M3-2: ordinal 1 with identical session context hits archive cache (still 1 segment).
+    writer
+        .commit_operation(build_step(1, 1, "step-1"))
+        .await
+        .unwrap();
+    let seg_after_hit: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM runtime_session_execution_segment WHERE scope_id = $1 AND session_id = $2",
+    )
+    .bind(scope)
+    .bind(session.as_str())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(seg_after_hit, 1);
+
+    // M3-3: Session resume bumps session_activity_epoch from 1 -> 2 -> cache MISS -> 2nd segment.
+    sqlx::query(
+        "UPDATE runtime_dispatch \
+         SET request = jsonb_set(request, '{session_activity_epoch}', '2'::jsonb) \
+         WHERE run_id = $1",
+    )
+    .bind(&run_id.0)
+    .execute(&pool)
+    .await
+    .unwrap();
+    writer
+        .commit_operation(build_step(2, 2, "step-2-resumed"))
+        .await
+        .unwrap();
+    let seg_after_resume: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM runtime_session_execution_segment WHERE scope_id = $1 AND session_id = $2",
+    )
+    .bind(scope)
+    .bind(session.as_str())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        seg_after_resume, 2,
+        "activity_epoch change must miss archive cache and record new execution segment"
+    );
+
+    // M3-4: Delete session and its archives, then commit ordinal 3 (same context -> cache HIT)
+    // -> must leave ZERO orphan archive rows.
+    sqlx::query(
+        "DELETE FROM runtime_session_execution_segment WHERE scope_id = $1 AND session_id = $2",
+    )
+    .bind(scope)
+    .bind(session.as_str())
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("DELETE FROM runtime_run_activation WHERE scope_id = $1 AND session_id = $2")
+        .bind(scope)
+        .bind(session.as_str())
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM managed_session WHERE scope_id = $1 AND session_id = $2")
+        .bind(scope)
+        .bind(session.as_str())
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    writer
+        .commit_operation(build_step(3, 3, "step-3-post-delete-hit"))
+        .await
+        .unwrap();
+    let seg_post_delete_hit: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM runtime_session_execution_segment WHERE scope_id = $1 AND session_id = $2",
+    )
+    .bind(scope)
+    .bind(session.as_str())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let act_post_delete_hit: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM runtime_run_activation WHERE scope_id = $1 AND session_id = $2",
+    )
+    .bind(scope)
+    .bind(session.as_str())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        seg_post_delete_hit, 0,
+        "cache hit after delete must write zero orphans"
+    );
+    assert_eq!(
+        act_post_delete_hit, 0,
+        "cache hit after delete must write zero orphans"
+    );
+
+    // M3-5: Change epoch again after delete (cache MISS) -> lock_session_and_activity_revision
+    // observes missing session and writes ZERO orphans.
+    sqlx::query(
+        "UPDATE runtime_dispatch \
+         SET request = jsonb_set(request, '{session_activity_epoch}', '3'::jsonb) \
+         WHERE run_id = $1",
+    )
+    .bind(&run_id.0)
+    .execute(&pool)
+    .await
+    .unwrap();
+    writer
+        .commit_operation(build_step(4, 4, "step-4-post-delete-miss"))
+        .await
+        .unwrap();
+    let seg_post_delete_miss: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM runtime_session_execution_segment WHERE scope_id = $1 AND session_id = $2",
+    )
+    .bind(scope)
+    .bind(session.as_str())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let act_post_delete_miss: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM runtime_run_activation WHERE scope_id = $1 AND session_id = $2",
+    )
+    .bind(scope)
+    .bind(session.as_str())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        seg_post_delete_miss, 0,
+        "cache miss after delete must write zero orphans"
+    );
+    assert_eq!(
+        act_post_delete_miss, 0,
+        "cache miss after delete must write zero orphans"
+    );
+}
+
+#[tokio::test]
+async fn selected_postgres_group_commit_handles_oversized_chunked_item_and_same_thread_cas_contention()
+ {
+    let Some((_, authority, pool)) = fixture().await else {
+        return;
+    };
+    let writer = authority.clone().run_commits();
+
+    // 12 normal distinct-thread commits.
+    let mut tasks: Vec<(String, ClaimedCommitCommand)> = Vec::new();
+    for idx in 0..12_usize {
+        let cmd = claim_dispatch(
+            &authority,
+            RunDispatch::new(awaken_dispatch_testkit::worker_http::activation(&format!(
+                "gc-norm-{idx:02}"
+            ))),
+        )
+        .await;
+        tasks.push((format!("norm-{idx:02}"), cmd));
+    }
+
+    // 1 oversized commit with 260 messages (> SINGLE_CTE_MAX_ITEMS = 256) that must
+    // partition solo onto the chunked single-item path without starving normal peers.
+    let oversized_base = claim_dispatch(
+        &authority,
+        RunDispatch::new(awaken_dispatch_testkit::worker_http::activation(
+            "gc-oversized",
+        )),
+    )
+    .await;
+    let oversized_thread = oversized_base.operation.commit.thread_id.clone();
+    let oversized_run = oversized_base.claim.run_id.clone();
+    let oversized_messages: Vec<Message> = (0..260_usize)
+        .map(|i| {
+            Message::text(
+                MessageId(format!("big-msg-{i:03}")),
+                Role::Assistant,
+                format!("payload-{i:03}"),
+            )
+        })
+        .collect();
+    let oversized_commit = ThreadCommit::assemble(
+        oversized_thread.clone(),
+        RunDisposition::running(oversized_run.clone()),
+        true,
+        oversized_messages,
+        Vec::new(),
+        Vec::new(),
+    );
+    let oversized_cmd = ClaimedCommitCommand {
+        claim: oversized_base.claim.clone(),
+        operation: CommitOperation {
+            operation_id: CommitOperationId {
+                run_id: oversized_run.clone(),
+                ordinal: 0,
+            },
+            expected_thread_version: 0,
+            payload_hash: commit_payload_hash(&oversized_commit).unwrap(),
+            commit: oversized_commit,
+        },
+    };
+    tasks.push(("oversized".into(), oversized_cmd));
+
+    // 4 conflicting distinct-payload commits targeting the exact same claimed thread & ordinal=0
+    // -> partition defers collisions into sequential batches -> exact 1 winner + 3 rejections.
+    let race_base = claim_dispatch(
+        &authority,
+        RunDispatch::new(awaken_dispatch_testkit::worker_http::activation("gc-race")),
+    )
+    .await;
+    let race_thread = race_base.operation.commit.thread_id.clone();
+    let race_run = race_base.claim.run_id.clone();
+    for racer in 0..4_usize {
+        let race_commit = ThreadCommit::assemble(
+            race_thread.clone(),
+            RunDisposition::running(race_run.clone()),
+            true,
+            vec![Message::text(
+                MessageId(format!("race-msg-{racer}")),
+                Role::Assistant,
+                format!("racer-body-{racer}"),
+            )],
+            Vec::new(),
+            Vec::new(),
+        );
+        let race_cmd = ClaimedCommitCommand {
+            claim: race_base.claim.clone(),
+            operation: CommitOperation {
+                operation_id: CommitOperationId {
+                    run_id: race_run.clone(),
+                    ordinal: 0,
+                },
+                expected_thread_version: 0,
+                payload_hash: commit_payload_hash(&race_commit).unwrap(),
+                commit: race_commit,
+            },
+        };
+        tasks.push((format!("race-{racer}"), race_cmd));
+    }
+
+    let barrier = Arc::new(tokio::sync::Barrier::new(tasks.len()));
+    let handles: Vec<_> = tasks
+        .into_iter()
+        .map(|(label, cmd)| {
+            let writer = writer.clone();
+            let barrier = Arc::clone(&barrier);
+            tokio::spawn(async move {
+                barrier.wait().await;
+                (label, writer.commit_operation(cmd).await)
+            })
+        })
+        .collect();
+
+    let mut sequences = Vec::new();
+    let mut race_winners = 0usize;
+    let mut race_rejections = 0usize;
+    for handle in handles {
+        let (label, outcome) = handle.await.unwrap();
+        if label.starts_with("race-") {
+            match outcome {
+                Ok(receipt) => {
+                    assert!(!receipt.duplicate);
+                    sequences.push(receipt.commit_sequence);
+                    race_winners += 1;
+                }
+                Err(_) => race_rejections += 1,
+            }
+        } else {
+            let receipt = outcome.unwrap_or_else(|e| panic!("{label} failed: {e:?}"));
+            assert!(!receipt.duplicate);
+            sequences.push(receipt.commit_sequence);
+        }
+    }
+
+    assert_eq!(
+        race_winners, 1,
+        "exact 1 winner among 4 same-thread CAS racers"
+    );
+    assert_eq!(
+        race_rejections, 3,
+        "other 3 conflicting payloads must be rejected"
+    );
+
+    sequences.sort_unstable();
+    let expected: Vec<u64> = (1..=14).collect();
+    assert_eq!(
+        sequences, expected,
+        "12 normal + 1 oversized + 1 race winner must form strictly dense 1..=14"
+    );
+
+    let db_sequences: Vec<i64> =
+        sqlx::query_scalar("SELECT sequence FROM runtime_commit ORDER BY sequence")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(db_sequences, (1..=14_i64).collect::<Vec<_>>());
+
+    let oversized_msg_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM runtime_message WHERE thread_id = $1")
+            .bind(&oversized_thread.0)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        oversized_msg_count, 260,
+        "all 260 messages from oversized chunked commit must persist in order"
     );
 }
 

@@ -454,13 +454,10 @@ pub(super) fn load_and_verify_export_archive(
         .map_err(|error| format!("read zip archive {}: {error}", input.display()))?;
 
     let manifest: ExportManifest = {
-        let mut entry = zip
+        let entry = zip
             .by_name(EXPORT_MANIFEST_FILE)
             .map_err(|error| format!("missing {EXPORT_MANIFEST_FILE}: {error}"))?;
-        let mut raw = Vec::new();
-        entry
-            .read_to_end(&mut raw)
-            .map_err(|error| format!("read {EXPORT_MANIFEST_FILE}: {error}"))?;
+        let raw = read_bounded_zip_entry(entry, MAX_ARCHIVE_MANIFEST_BYTES, EXPORT_MANIFEST_FILE)?;
         serde_json::from_slice(&raw)
             .map_err(|error| format!("parse {EXPORT_MANIFEST_FILE}: {error}"))?
     };
@@ -666,13 +663,46 @@ fn stream_zip_entry_to_file(
     Ok(())
 }
 
-fn read_zip_bytes(zip: &mut zip::ZipArchive<fs::File>, path: &str) -> Result<Vec<u8>, String> {
-    let mut entry = zip
-        .by_name(path)
-        .map_err(|error| format!("missing archive entry {path}: {error}"))?;
+const MAX_ARCHIVE_MANIFEST_BYTES: usize = 16 * 1024 * 1024;
+const MAX_ARCHIVE_AUX_ENTRY_BYTES: usize = 64 * 1024 * 1024;
+
+fn read_bounded_zip_entry<R: io::Read>(
+    entry: R,
+    max_bytes: usize,
+    label: &str,
+) -> Result<Vec<u8>, String> {
     let mut buf = Vec::new();
     entry
+        .take((max_bytes as u64).saturating_add(1))
         .read_to_end(&mut buf)
-        .map_err(|error| format!("read archive entry {path}: {error}"))?;
+        .map_err(|error| format!("read archive entry {label}: {error}"))?;
+    if buf.len() > max_bytes {
+        return Err(format!(
+            "archive entry {label} exceeded {max_bytes} byte decompression limit"
+        ));
+    }
     Ok(buf)
+}
+
+fn read_zip_bytes(zip: &mut zip::ZipArchive<fs::File>, path: &str) -> Result<Vec<u8>, String> {
+    let entry = zip
+        .by_name(path)
+        .map_err(|error| format!("missing archive entry {path}: {error}"))?;
+    read_bounded_zip_entry(entry, MAX_ARCHIVE_AUX_ENTRY_BYTES, path)
+}
+
+#[cfg(test)]
+mod archive_bounds_tests {
+    use super::*;
+
+    #[test]
+    fn bounded_zip_entry_rejects_oversized_decompressed_payload_before_oom() {
+        let ok = read_bounded_zip_entry(&b"{\"ok\":true}"[..], 64, "manifest.json").unwrap();
+        assert_eq!(ok, b"{\"ok\":true}");
+
+        let oversized = [b'A'; 128];
+        let err = read_bounded_zip_entry(&oversized[..], 64, "manifest.json")
+            .expect_err("entry exceeding max_bytes must fail closed");
+        assert!(err.contains("byte decompression limit"));
+    }
 }

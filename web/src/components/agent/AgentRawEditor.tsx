@@ -2,7 +2,7 @@
 // @formal reason: The sole raw Agent view delegates editing buffers to the shared renderer; domain admission stays server-owned.
 import { useRef } from "react";
 import { Braces } from "@awaken/ui/icons";
-import { InlineNotice } from "@awaken/ui";
+import { InlineNotice } from "@awaken/ui/core";
 import { text as uiText, useTranslationUpdates } from "../../i18n";
 import type { AgentConfig } from "../../lib/api/types";
 import { SchemaForm } from "../ui";

@@ -169,6 +169,58 @@ impl awaken_session_execution_contract::SessionDispatchRetirement for Coordinate
     }
 }
 
+#[async_trait::async_trait]
+impl awaken_session_execution_contract::SessionRunDispatchReads for CoordinatedThreads {
+    async fn session_run_dispatch_settled(
+        &self,
+        session_id: &awaken_session_types::SessionId,
+        run_id: &awaken_agent_contract::RunId,
+        expected_state: &awaken_agent_contract::agent::run::RunState,
+        expected_activity: awaken_lease_contract::fence::Epoch,
+    ) -> Result<bool, RunError> {
+        use awaken_agent_contract::agent::run::RunState;
+        use awaken_dispatch_contract::{
+            DispatchState, SessionRunAdmissionObservation, SessionRunAdmissionReads as _,
+        };
+        let Ok(source) = self.owner() else {
+            return Ok(false);
+        };
+        let summary = source
+            .dispatch_summary(run_id)
+            .await
+            .map_err(|error| RunError::unavailable(error.to_string()))?;
+        match expected_state {
+            RunState::Ended(_) => {
+                if summary.is_some() {
+                    return Ok(false);
+                }
+                let observed = source
+                    .observe_session_run_admission(run_id)
+                    .await
+                    .map_err(|error| RunError::unavailable(error.to_string()))?;
+                Ok(matches!(
+                    observed,
+                    SessionRunAdmissionObservation::Completed { completion, .. }
+                        if completion
+                            .thread_id
+                            .as_ref()
+                            .is_some_and(|id| id.0 == session_id.as_str())
+                            && completion
+                                .session_thread_id
+                                .as_ref()
+                                .is_none_or(|id| id.0 == session_id.as_str())
+                ))
+            }
+            RunState::Awaiting => Ok(summary.is_some_and(|row| {
+                row.state == DispatchState::Awaiting
+                    && row.thread_id.0 == session_id.as_str()
+                    && row.session_activity_epoch == Some(expected_activity.get())
+            })),
+            RunState::Running => Ok(false),
+        }
+    }
+}
+
 fn reply_dispatch_activity(
     dispatch: Option<&awaken_dispatch_contract::DispatchSummary>,
     thread: &ThreadId,
@@ -416,11 +468,9 @@ impl CoordinatedThreads {
         let parent = ThreadId(command.session_id.to_string());
         let dispatch = self
             .owner()?
-            .list_dispatches()
+            .dispatch_summary(&command.expected_run_id)
             .await
-            .map_err(|error| RunError::internal(error.to_string()))?
-            .into_iter()
-            .find(|dispatch| dispatch.run_id == command.expected_run_id);
+            .map_err(|error| RunError::internal(error.to_string()))?;
         let activity = reply_dispatch_activity(dispatch.as_ref(), &thread_id, &parent)?;
         Ok(awaken_session_contract::SessionThreadToolReplyFence {
             activity,
@@ -457,11 +507,9 @@ impl CoordinatedThreads {
         let store = self.owner()?.clone();
         let parent = ThreadId(command.session_id.to_string());
         let dispatch = store
-            .list_dispatches()
+            .dispatch_summary(&command.expected_run_id)
             .await
-            .map_err(|error| RunError::internal(error.to_string()))?
-            .into_iter()
-            .find(|dispatch| dispatch.run_id == command.expected_run_id);
+            .map_err(|error| RunError::internal(error.to_string()))?;
         let activity = reply_dispatch_activity(dispatch.as_ref(), &thread_id, &parent)?;
         if std::mem::discriminant(&activity) != std::mem::discriminant(&fence.activity) {
             return Err(RunError::bad_request(
@@ -884,8 +932,10 @@ impl CoordinatedThreads {
         }
 
         const SETTLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
-        const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(10);
+        const INITIAL_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(10);
+        const MAX_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(150);
         tokio::time::timeout(SETTLE_TIMEOUT, async {
+            let mut poll_interval = INITIAL_POLL_INTERVAL;
             loop {
                 let active = self
                     .coordinated_thread_dispatches(session_id, thread_id)
@@ -895,7 +945,8 @@ impl CoordinatedThreads {
                 if !active {
                     return Ok(());
                 }
-                tokio::time::sleep(POLL_INTERVAL).await;
+                tokio::time::sleep(poll_interval).await;
+                poll_interval = (poll_interval * 2).min(MAX_POLL_INTERVAL);
             }
         })
         .await

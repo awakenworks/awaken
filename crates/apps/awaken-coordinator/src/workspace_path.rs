@@ -34,6 +34,7 @@ use tower::ServiceExt;
 pub fn with_workspace_path_addressing(flat: Router) -> Router {
     Router::new()
         .route("/v1/workspaces/{ws}/{*rest}", any(dispatch))
+        .route("/openai/v1/{*rest}", any(dispatch_openai_prefix))
         .with_state(flat.clone())
         .fallback_service(flat)
 }
@@ -106,6 +107,48 @@ async fn dispatch(
         .unwrap_or_else(|err| match err {})
 }
 
+/// Rewrite `/openai/v1/{rest}` → `/v1/openai/{rest}` so OpenAI SDKs configured
+/// with `baseURL = "<host>/openai/v1"` reach the canonical `/v1/openai/*` routes
+/// through the exact same IAM, audit, and Workspace guards.
+async fn dispatch_openai_prefix(
+    State(flat): State<Router>,
+    Path(rest): Path<String>,
+    request: Request,
+) -> Response {
+    let query = request
+        .uri()
+        .query()
+        .map(|q| format!("?{q}"))
+        .unwrap_or_default();
+    let (mut parts, body) = request.into_parts();
+    let raw_rest = parts
+        .uri
+        .path()
+        .strip_prefix("/openai/v1/")
+        .unwrap_or(rest.as_str());
+    if let Ok(uri) = format!("/v1/openai/{raw_rest}{query}").parse::<Uri>() {
+        parts.uri = uri;
+    }
+    let workspace = parts.extensions.get::<WorkspaceScope>().cloned();
+    let tenancy = parts.extensions.get::<RequestTenancy>().cloned();
+    let execution_workspace = parts.extensions.get::<ExecutionWorkspace>().cloned();
+    let mut extensions = axum::http::Extensions::new();
+    if let Some(workspace) = workspace {
+        extensions.insert(workspace);
+    }
+    if let Some(tenancy) = tenancy {
+        extensions.insert(tenancy);
+    }
+    if let Some(execution_workspace) = execution_workspace {
+        extensions.insert(execution_workspace);
+    }
+    parts.extensions = extensions;
+    let request = Request::from_parts(parts, body);
+    flat.oneshot(request)
+        .await
+        .unwrap_or_else(|err| match err {})
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -129,6 +172,9 @@ mod tests {
         Router::new()
             .route("/v1/agents", get(echo))
             .route("/v1/config/agents/{id}", get(echo))
+            .route("/v1/openai/chat/completions", get(echo))
+            .route("/v1/openai/models", get(echo))
+            .route("/v1/openai/models/{*id}", get(echo))
     }
 
     async fn get_path(app: &Router, uri: &str) -> (StatusCode, String) {
@@ -262,5 +308,21 @@ mod tests {
                 "{rule}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn rewrites_openai_v1_prefix_to_canonical_v1_openai_routes() {
+        let app = with_workspace_path_addressing(echo_router());
+        let (status, body) = get_path(&app, "/openai/v1/chat/completions").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, "/v1/openai/chat/completions|-|-");
+
+        let (status, body) = get_path(&app, "/openai/v1/models").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, "/v1/openai/models|-|-");
+
+        let (status, body) = get_path(&app, "/openai/v1/models/qwen%2Fqwen3-235b").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, "/v1/openai/models/qwen%2Fqwen3-235b|-|-");
     }
 }

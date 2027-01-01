@@ -292,7 +292,7 @@ mod tests {
         assert!(instructions.contains(&DEFAULT_JUDGE_INSTRUCTIONS.to_ascii_lowercase()));
         assert!(instructions.contains("classify in this order"));
         assert!(instructions.contains("outcome's state"));
-        assert!(instructions.contains("correctly reporting a permanent blocker is still failed"));
+        assert!(instructions.contains("reporting a permanent blocker is still failed"));
         for domain_term in ["coverage", "commit", "git", "test log", "compiler"] {
             assert!(!instructions.contains(domain_term));
         }

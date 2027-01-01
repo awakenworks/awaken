@@ -250,36 +250,31 @@ impl SkillBundleSource<ResourceOperationFence> for HttpSkillBundleSource {
                 "a Workspace and custom Skill binding are required",
             ));
         }
-        let request = self
-            .upstream
-            .http_client()
-            .post(format!("{}{SKILL_BUNDLE_PATH}", self.upstream.base_url()))
-            .json(&SkillBundleRequest {
-                authority: authority.clone(),
-                identity: self.upstream.worker_identity().cloned(),
-                workspace_id: workspace_id.to_owned(),
-                binding: binding.clone(),
-            });
-        let request = self
-            .upstream
-            .authorize_request("POST", SKILL_BUNDLE_PATH, request)
-            .map_err(SkillBundleSourceError::new)?;
-        let response = request
-            .send()
-            .await
-            .map_err(|error| SkillBundleSourceError::new(error.to_string()))?;
-        if response.status() == StatusCode::NOT_FOUND {
+        let payload = SkillBundleRequest {
+            authority: authority.clone(),
+            identity: self.upstream.worker_identity().cloned(),
+            workspace_id: workspace_id.to_owned(),
+            binding: binding.clone(),
+        };
+        let response = crate::bounded_http::send_idempotent_worker_post_bounded(
+            &self.upstream,
+            SKILL_BUNDLE_PATH,
+            &payload,
+            crate::bounded_http::MAX_SKILL_BUNDLE_BYTES,
+            "Skill bundle response",
+        )
+        .await
+        .map_err(SkillBundleSourceError::new)?;
+        if response.status == StatusCode::NOT_FOUND {
             return Ok(None);
         }
-        if response.status() != StatusCode::OK {
+        if response.status != StatusCode::OK {
             return Err(SkillBundleSourceError::new(format!(
                 "Skill bundle authority returned HTTP {}",
-                response.status()
+                response.status
             )));
         }
-        let response = response
-            .json::<SkillBundleResponse>()
-            .await
+        let response: SkillBundleResponse = serde_json::from_slice(&response.body)
             .map_err(|error| SkillBundleSourceError::new(error.to_string()))?;
         validate_skill_bundle(
             workspace_id,

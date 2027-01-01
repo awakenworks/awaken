@@ -1200,7 +1200,7 @@ test("shared notice retries the same Workspace read on mobile", async ({ page })
   });
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto("/w/default/overview");
-  const notice = page.locator('.workspace-overview .ui-inline-notice[data-tone="danger"]');
+  const notice = page.locator('.workspace-overview .api-problem-notice[data-tone="danger"]');
   await expect(notice).toBeVisible();
   await expect(notice).not.toHaveAttribute("role", "alert");
   await expect(notice.getByRole("button", { name: "Try again" })).toBeVisible();
@@ -1276,9 +1276,10 @@ test("Session end action interrupts committed pending tools through the shared e
   await expect(page.getByLabel("Execution status", { exact: true })).toContainText("Needs your response");
   await page.getByRole("link", { name: "Trace", exact: true }).click();
   await expect(page).toHaveURL(new RegExp(`/sessions/${sessionId}\\?view=activity$`, "u"));
-  await page.getByText("Tool diagnostics", { exact: true }).click();
+  await page.locator(".trace-tool-summary summary").click();
   await expect(page.locator(".trace-tool-summary")).toContainText("bash");
-  await expect(page.locator(".trace-tool-summary")).toContainText("1 pending");
+  await expect(page.locator(".trace-kpi-strip")).toContainText("1 pending");
+  await expect(page.locator(".trace-tool-table tbody tr").first().locator("td").nth(3)).toHaveText("1");
   await page.getByRole("link", { name: "Link to event tool_1" }).click();
   await expect(page).toHaveURL(new RegExp(`view=activity&event=tool_1$`, "u"));
   await expect(page.locator("#event-tool_1")).toHaveClass(/trace-event-selected/u);
@@ -1579,7 +1580,7 @@ test("Session Integrations shows only the durable active MCP projection", async 
   await expect(effective).toContainText("Frozen for this Session");
   await expect(page.getByRole("navigation", { name: "Open current Agent configuration" })
     .getByRole("link", { name: "Skills & MCP · 1" }))
-    .toHaveAttribute("href", "/w/default/agents/mcp-agent?view=design&section=integrations");
+    .toHaveAttribute("href", "/w/default/agents/mcp-agent?view=design&section=integrations&from=session%3Asession-active-mcp");
   const integrations = await openSessionDetails(page, "Integrations");
   // Integrations reports the selected configuration; connection results belong to Activity.
   await expect(integrations.getByRole("heading", { name: "MCP configuration for this Session" })).toBeVisible();
@@ -2642,7 +2643,7 @@ test("publish preview shows the config diff, domain-labeled", async ({ page, req
   await page.getByRole("button", { name: "Publish", exact: true }).click();
   const modal = page.getByRole("dialog");
   await expect(modal.getByText("System instructions", { exact: true })).toBeVisible();
-  await expect(modal).toContainText("original → edited instructions");
+  await expect(modal).toContainText(/original\s*→\s*edited instructions/);
   await expect(modal.getByRole("button", { name: /^Publish/ })).toBeEnabled();
 });
 

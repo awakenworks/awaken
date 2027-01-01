@@ -1,4 +1,5 @@
 //! Test-only S3 admission. The caller owns the endpoint, bucket policy and laws.
+#![allow(unreachable_pub)]
 use std::env::VarError;
 use std::io::Write as _;
 

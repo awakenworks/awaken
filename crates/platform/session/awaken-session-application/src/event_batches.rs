@@ -393,6 +393,7 @@ pub struct SessionEventBatchCommands {
     thread_reads: Arc<dyn awaken_session_execution_contract::ThreadReads>,
     coordination_runtime: Arc<dyn awaken_session_execution_contract::ChildRunCoordination>,
     coordination_reads: Arc<dyn awaken_session_execution_contract::SessionCoordinationReads>,
+    dispatch_reads: Option<Arc<dyn awaken_session_execution_contract::SessionRunDispatchReads>>,
     streaming_runs: Arc<dyn awaken_session_execution_contract::StreamingRuns>,
     outcomes: Arc<dyn awaken_session_execution_contract::Outcomes>,
 }
@@ -435,6 +436,7 @@ impl SessionEventBatchCommands {
             thread_reads: runtime.thread_reads.clone(),
             coordination_runtime: runtime.coordination.clone(),
             coordination_reads: runtime.coordination_reads.clone(),
+            dispatch_reads: runtime.dispatch_reads.clone(),
             streaming_runs: runtime.streaming_runs.clone(),
             outcomes: runtime.outcomes.clone(),
         }
@@ -767,14 +769,23 @@ impl SessionEventBatchCommands {
             let Some(retained) = batch.as_batch() else {
                 return Ok((batch, None));
             };
-            let drive_error = self
-                .drive_session_event_batches(session_id, Some(&retained.batch_id))
+            let (needs_wake, drive_error) = match self
+                .reconcile_session_event_batches_with_wake_hint(
+                    session_id,
+                    Some(&retained.batch_id),
+                    None,
+                )
                 .await
-                .err();
-            // The full sweep remains the one retry owner. Waking after the local
-            // attempt preserves queued predecessors and retryable failures without
-            // racing this request's append/admission/activation root mutations.
-            self.lifecycle.request_reconciliation();
+            {
+                Ok(needs_wake) => (needs_wake, None),
+                Err(error) => (true, Some(error)),
+            };
+            // The full sweep remains the one retry owner. Only wake recovery
+            // when the local attempt failed, hit its step bound, or left
+            // queued/pending work on the Session root.
+            if needs_wake {
+                self.lifecycle.request_reconciliation();
+            }
             Ok((batch, drive_error))
         })
     }
@@ -1268,6 +1279,36 @@ impl SessionEventBatchCommands {
         Ok(())
     }
 
+    fn reconcile_session_event_batches_with_wake_hint<'a>(
+        &'a self,
+        session_id: &'a awaken_session_types::SessionId,
+        preferred_batch_id: Option<&'a str>,
+        initial_session: Option<PersistedSession>,
+    ) -> futures_util::future::BoxFuture<'a, Result<bool, RunError>> {
+        Box::pin(async move {
+            let drained = self
+                .reconcile_session_event_batches(session_id, preferred_batch_id, initial_session)
+                .await?;
+            if !drained {
+                return Ok(true);
+            }
+            let session = self
+                .mutations
+                .repository()
+                .get(session_id)
+                .await
+                .map_err(repository_run_error)?;
+            Ok(
+                crate::recovery::backoff::session_hot_path_needs_recovery_wake(
+                    true,
+                    session.needs_event_reconciliation(),
+                    session.needs_outcome_reconciliation(),
+                    session.needs_resource_reconciliation(),
+                ),
+            )
+        })
+    }
+
     fn reconcile_session_event_batches<'a>(
         &'a self,
         session_id: &'a awaken_session_types::SessionId,
@@ -1568,15 +1609,24 @@ impl SessionEventBatchCommands {
                     }
                     Err(error) => return Err(error),
                 };
-                self.observe_processed_event_after_wake(
-                    session,
-                    &batch_id,
-                    &operation_id,
-                    SessionEventProjectionAnchor {
-                        source_commit_cursor,
-                    },
-                )
-                .await
+                let progress = self
+                    .observe_processed_event_after_wake(
+                        session,
+                        &batch_id,
+                        &operation_id,
+                        SessionEventProjectionAnchor {
+                            source_commit_cursor,
+                        },
+                    )
+                    .await?;
+                if matches!(progress, EventBatchProgress::Advanced) {
+                    // Marking `DefineOutcome` processed flips `needs_outcome_reconciliation()`
+                    // from false to true AFTER the current recovery cycle captured its
+                    // pre-batch `candidates` snapshot. Wake the supervisor immediately so
+                    // Outcome grading starts without waiting for the 30s scheduled sweep.
+                    self.lifecycle.request_reconciliation();
+                }
+                Ok(progress)
             }),
             SessionEventCommand::ToolReply {
                 operation_id,
@@ -1796,10 +1846,75 @@ impl SessionEventBatchCommands {
                 }
             } else {
                 // Terminal Thread truth alone cannot publish a processed User
-                // receipt. The Dispatch owner invokes the typed post-settlement
-                // callback only after its CAS returns Applied; that callback joins
-                // the commit anchor, exact activity removal and processed marker in
-                // one Session root mutation.
+                // receipt. However, if `dispatch.settle` ALREADY committed
+                // durably (`Done`/`Awaiting`) and the subsequent non-atomic
+                // `finalize_session_agent_boundary` callback failed (e.g. CAS
+                // conflict with lease renewal or Coordinator restart), prove
+                // BOTH committed Thread truth AND durable Dispatch settlement
+                // here and run the exact same idempotent root settlement CAS so
+                // the Session cannot remain wedged in `running` forever.
+                if let Some(dispatch_reads) = self.dispatch_reads.as_deref()
+                    && let Some(boundary) =
+                        awaken_session_execution_contract::session_agent_run_boundary(&state)
+                    && let Some(activity_epoch) = session
+                        .run_activities()
+                        .into_iter()
+                        .flat_map(|(records, _)| records.iter())
+                        .find(|record| {
+                            record.run_id() == run_id
+                                && record.thread_id().0 == session.session_id.as_str()
+                                && session
+                                    .active_activity_epochs
+                                    .contains(&record.activity_epoch().get())
+                        })
+                        .map(|record| record.activity_epoch().get())
+                        .or_else(|| {
+                            (session.run_activities().is_none()
+                                && session.active_activity_epochs.len() == 1)
+                                .then(|| *session.active_activity_epochs.iter().next().unwrap())
+                        })
+                    && let Some(typed_activity) =
+                        awaken_lease_contract::fence::Epoch::from_persisted(activity_epoch)
+                    && dispatch_reads
+                        .session_run_dispatch_settled(
+                            &session.session_id,
+                            run_id,
+                            &state,
+                            typed_activity,
+                        )
+                        .await?
+                    && let Some(snapshot) = thread_reads
+                        .session_thread_run_recovery_snapshot(
+                            &session.session_id,
+                            session.session_id.as_str(),
+                            run_id,
+                            None,
+                        )
+                        .await?
+                    && let Some(interval_observation) =
+                        awaken_session_contract::SessionRuntimeIntervalObservation::from_committed_boundary(
+                            activity_epoch,
+                            &awaken_agent_contract::ThreadId(session.session_id.to_string()),
+                            run_id,
+                            &state,
+                            &snapshot,
+                        )
+                        .map_err(|error| RunError::internal(error.to_string()))?
+                {
+                    self.settle_event_batch_wake(session, batch_id).await?;
+                    self.lifecycle
+                        .settle_user_event_dispatch_observed(
+                            &session.session_id,
+                            activity_epoch,
+                            interval_observation,
+                            run_id,
+                            boundary,
+                            Some(&snapshot),
+                        )
+                        .await
+                        .map_err(crate::SessionActivityError::run_error)?;
+                    return Ok(Some(EventBatchProgress::Advanced));
+                }
                 None
             };
             self.settle_event_batch_wake(session, batch_id).await?;

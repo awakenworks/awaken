@@ -180,6 +180,41 @@ impl awaken_deployment_contract::DeploymentRepository for RefuseRecovery {
     > {
         self.attempted()
     }
+
+    async fn claim_pending_run_lease(
+        &self,
+        _run_id: &str,
+        _owner: &str,
+        _now_ms: u64,
+        _lease_until_ms: u64,
+    ) -> Result<
+        awaken_deployment_contract::PendingRunLeaseOutcome,
+        awaken_deployment_contract::DeploymentRepositoryError,
+    > {
+        self.attempted()
+    }
+
+    async fn release_pending_run_lease(
+        &self,
+        _run_id: &str,
+        _owner: &str,
+        _fencing_token: awaken_lease_contract::fence::Epoch,
+    ) -> Result<(), awaken_deployment_contract::DeploymentRepositoryError> {
+        self.attempted()
+    }
+
+    async fn finish_leased_deployment_run(
+        &self,
+        _run: awaken_deployment_contract::DeploymentRunView,
+        _owner: &str,
+        _fencing_token: awaken_lease_contract::fence::Epoch,
+        _lifecycle: Option<awaken_deployment_contract::DeploymentLifecycleFact>,
+    ) -> Result<
+        awaken_deployment_contract::DeploymentWriteOutcome,
+        awaken_deployment_contract::DeploymentRepositoryError,
+    > {
+        self.attempted()
+    }
 }
 
 type RemoveWiring = fn(&mut ProcessStartup);

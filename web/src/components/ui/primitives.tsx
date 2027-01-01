@@ -2,7 +2,13 @@
 // @formal reason: Shared UI primitives carry action and permission presentation props but do not enforce
 // @formal reason: policy.
 import { text as uiText, useTranslationUpdates, RichText as UiText } from "../../i18n";
-import { CopyButton, Skeleton, EmptyState as SharedEmptyState, JsonInspector as SharedJsonInspector } from "@awaken/ui";
+import {
+  CopyButton,
+  EmptyState as SharedEmptyState,
+  JsonInspector as SharedJsonInspector,
+  Skeleton,
+  StatusPill,
+} from "@awaken/ui/core";
 // Small stateless display primitives used across Awaken surfaces.
 
 import { type ReactNode } from "react";
@@ -39,17 +45,17 @@ export function UsageBadges({
   return (
     <span className="row" style={{ gap: 6, flexWrap: "wrap" }}>
       {hasTokens && (
-        <span className="ui-status-pill ui-status-pill--neutral" title={uiText("input → output tokens")}>
+        <StatusPill tone="neutral" title={uiText("input → output tokens")}>
           {usage!.input_tokens ?? "—"}↑ {usage!.output_tokens ?? "—"}↓
-        </span>
+        </StatusPill>
       )}
       {cache > 0 && (
-        <span className="ui-status-pill ui-status-pill--neutral" title={uiText("cache read + creation tokens")}><UiText message="⚡ {value0} cache" values={{ value0: cache }} /></span>
+        <StatusPill tone="neutral" title={uiText("cache read + creation tokens")}><UiText message="⚡ {value0} cache" values={{ value0: cache }} /></StatusPill>
       )}
       {latencyMs != null && (
-        <span className="ui-status-pill ui-status-pill--neutral" title={uiText("round-trip latency")}>
+        <StatusPill tone="neutral" title={uiText("round-trip latency")}>
           {(latencyMs < 1000 ? uiText("{value0}ms", { values: { value0: latencyMs } }) : uiText("{value0}s", { values: { value0: (latencyMs / 1000).toFixed(1) } }))}
-        </span>
+        </StatusPill>
       )}
     </span>
   );

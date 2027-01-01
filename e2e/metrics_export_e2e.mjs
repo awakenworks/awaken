@@ -12,10 +12,11 @@
 
 import http from 'node:http';
 import assert from 'node:assert/strict';
+import zlib from 'node:zlib';
 import { execSync } from 'node:child_process';
 import { DefaultChatTransport } from 'ai';
 import { Chat } from '@ai-sdk/react';
-import { spawnServer, waitForPort } from './harness.mjs';
+import { spawnServer, waitForPort, waitForValue } from './harness.mjs';
 
 const PORT = Number(process.env.E2E_PORT ?? 20_000 + (process.pid % 10_000));
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -56,13 +57,37 @@ async function main() {
   // structure-only inference metric name appears in the exported payload.
   const exports = [];
   let sawMetric = false;
+  let sawLog = false;
+  let sawPprofPush = false;
   const receiver = http.createServer((req, res) => {
     const chunks = [];
     req.on('data', (c) => chunks.push(c));
     req.on('end', () => {
       const body = Buffer.concat(chunks);
       exports.push({ url: req.url, len: body.length });
-      if (body.toString('latin1').includes('gen_ai.client.operation.count')) sawMetric = true;
+      if (req.url === '/v1/metrics' && body.toString('latin1').includes('gen_ai.client.operation.count')) {
+        sawMetric = true;
+      }
+      if (req.url === '/v1/logs' && body.toString('latin1').includes('http request completed')) {
+        sawLog = true;
+      }
+      if (req.url?.startsWith('/ingest?') && body.length >= 2 && body[0] === 0x1f && body[1] === 0x8b) {
+        try {
+          const decoded = zlib.gunzipSync(body).toString('latin1');
+          if (
+            req.url.includes('format=pprof')
+            && req.url.includes('sampleRate=99')
+            && req.url.includes('spyName=awaken-rs')
+            && decoded.includes('samples')
+            && decoded.includes('cpu')
+            && decoded.includes('nanoseconds')
+          ) {
+            sawPprofPush = true;
+          }
+        } catch {
+          // Invalid gzip payload is left unmarked so the assertion catches it.
+        }
+      }
       res.writeHead(200, { 'content-type': 'application/x-protobuf' });
       res.end();
     });
@@ -74,6 +99,9 @@ async function main() {
     OTEL_EXPORTER_OTLP_ENDPOINT: `http://127.0.0.1:${rport}`,
     OTEL_EXPORTER_OTLP_PROTOCOL: 'http/protobuf',
     OTEL_METRIC_EXPORT_INTERVAL: '500',
+    AWAKEN_PYROSCOPE_URL: `http://127.0.0.1:${rport}`,
+    AWAKEN_PROFILING_INTERVAL_SECS: '1',
+    AWAKEN_PROFILING_FREQUENCY_HZ: '99',
   });
 
   let ranTurn = false;
@@ -92,11 +120,67 @@ async function main() {
     );
     ranTurn = true;
     console.log('  ok: ran a real turn with OTLP telemetry configured');
-    // Poll until the periodic pipeline (500ms interval) actually delivers the
-    // inference metric, rather than sleeping a fixed slice — the export is racy
-    // with turn timing and under load a single fixed wait flakes. Bounded so a
-    // genuinely broken pipeline still fails (never hangs).
-    for (let i = 0; i < 40 && !sawMetric; i++) await new Promise((r) => setTimeout(r, 250));
+    // Verify OpenMetrics 1.0 exemplar scrape carries trace_id + span_id.
+    const omRes = await fetch(`${base}/metrics`, {
+      headers: { accept: 'application/openmetrics-text; version=1.0.0; charset=utf-8' },
+    });
+    assert.equal(omRes.status, 200, 'OpenMetrics /metrics returns 200');
+    assert.ok(
+      (omRes.headers.get('content-type') ?? '').includes('application/openmetrics-text'),
+      `expected OpenMetrics content-type, got ${omRes.headers.get('content-type')}`,
+    );
+    const omText = await omRes.text();
+    assert.match(
+      omText,
+      /gen_ai_client_operation_count_total\{[^}]*\}\s+[0-9.]+\s+# \{trace_id="[0-9a-f]{32}",span_id="[0-9a-f]{16}"\}/,
+      `OpenMetrics counter must include trace-linked exemplar:\n${omText}`,
+    );
+    assert.match(
+      omText,
+      /gen_ai_client_operation_duration_seconds_bucket\{[^}]*\}\s+[0-9.]+\s+# \{trace_id="[0-9a-f]{32}",span_id="[0-9a-f]{16}"\}/,
+      `OpenMetrics histogram bucket must include trace-linked exemplar:\n${omText}`,
+    );
+    console.log('  ok: OpenMetrics 1.0 /metrics scrape emitted trace_id/span_id exemplars');
+    // Verify invalid pprof bounds fail closed with 400 Bad Request.
+    const badProf = await fetch(`${base}/debug/pprof/profile?seconds=999`);
+    assert.equal(badProf.status, 400, 'out-of-bounds pprof seconds must return 400');
+
+    // Wait via the shared harness helper until periodic pipelines deliver
+    // metrics, trace-correlated logs, and (on Unix) continuous Pyroscope push.
+    const expectUnixProfiling = process.platform !== 'win32';
+    await waitForValue(
+      () => sawMetric && sawLog && (!expectUnixProfiling || sawPprofPush),
+      (ready) => ready === true,
+      'OTLP metrics, logs, and continuous CPU pprof push delivery',
+      { timeoutMs: 12_000, pollMs: 250 },
+    );
+
+    // Verify pull-mode `/debug/pprof/profile?seconds=1&frequency=99` (retry via
+    // waitForValue if the 1s continuous push window holds the single-flight gate -> 409).
+    if (expectUnixProfiling) {
+      const pullRes = await waitForValue(
+        async () => {
+          const res = await fetch(`${base}/debug/pprof/profile?seconds=1&frequency=99`);
+          if (res.status === 200) return res;
+          assert.equal(res.status, 409, `unexpected pprof pull status ${res.status}`);
+          return null;
+        },
+        (res) => res !== null,
+        'pull /debug/pprof/profile 200 response',
+        { timeoutMs: 10_000, pollMs: 150 },
+      );
+      const gzBuf = Buffer.from(await pullRes.arrayBuffer());
+      assert.ok(gzBuf.length >= 2 && gzBuf[0] === 0x1f && gzBuf[1] === 0x8b, 'pprof pull must be gzipped');
+      const rawPprof = zlib.gunzipSync(gzBuf).toString('latin1');
+      assert.ok(
+        rawPprof.includes('samples') && rawPprof.includes('cpu') && rawPprof.includes('nanoseconds'),
+        'pprof pull protobuf must carry canonical sample types',
+      );
+      console.log('  ok: pull /debug/pprof/profile & continuous Pyroscope push emitted valid gzipped pprof.proto');
+    } else {
+      const winRes = await fetch(`${base}/debug/pprof/profile?seconds=1&frequency=99`);
+      assert.equal(winRes.status, 501, 'non-Unix platforms report 501 Not Implemented for CPU profiling');
+    }
   } finally {
     // SIGINT then SIGKILL fallback: frees the port even though the AI-SDK client's
     // keep-alive connection would otherwise stall axum's graceful drain.
@@ -113,10 +197,20 @@ async function main() {
     sawMetric,
     `the structure-only inference metric was exported over OTLP; got paths ${JSON.stringify(exports.map((e) => e.url))}`,
   );
+  assert.ok(
+    sawLog,
+    `the trace-correlated HTTP log was exported over OTLP /v1/logs; got paths ${JSON.stringify(exports.map((e) => e.url))}`,
+  );
+  if (process.platform !== 'win32') {
+    assert.ok(
+      sawPprofPush,
+      `the continuous CPU profiler pushed gzipped pprof.proto to /ingest; got paths ${JSON.stringify(exports.map((e) => e.url))}`,
+    );
+  }
   // Reaching here means the server also shut down cleanly — the bounded metric
   // flush did not hang process exit.
-  console.log(`  ok: the inference metric was exported over OTLP (${exports.length} export(s))`);
-  console.log('E2E PASS: OTLP metrics exported and the server shut down cleanly (#2).');
+  console.log(`  ok: OTLP metrics + logs + continuous pprof exported (${exports.length} export(s))`);
+  console.log('E2E PASS: OTLP metrics+exemplars, logs & continuous CPU profiling exported and server shut down cleanly (#2).');
 }
 
 // Exit explicitly once main() resolves: every assertion — including the awaited

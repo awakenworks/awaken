@@ -1216,3 +1216,104 @@ async fn leaked_dsml_response_fails_closed_on_streaming_and_non_streaming_wire()
         ));
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn anthropic_wire_emits_ephemeral_cache_control_and_keeps_prefix_byte_identical_after_reveal()
+{
+    use awaken_runtime_contract::resolved::{
+        ToolExposure, ToolPresentation, ToolPresentationOverride,
+    };
+
+    let read_tool = generated_read_descriptor();
+    let deferred_tool = ToolDescriptor::pinned(
+        "mcp:github",
+        "mcp__github__create_issue",
+        "Create a GitHub issue",
+        serde_json::json!({
+            "type": "object",
+            "properties": {"title": {"type": "string"}},
+            "required": ["title"]
+        }),
+    );
+    let presentation = ToolPresentation::from_overrides([(
+        "mcp__github__create_issue".to_string(),
+        ToolPresentationOverride {
+            alias: None,
+            description: None,
+            exposure: Some(ToolExposure::OnDemand),
+        },
+    )]);
+    let catalog = [read_tool, deferred_tool];
+
+    let step0 = presentation.model_projection(&catalog, |_, _| false);
+    let step1 = presentation.model_projection(&catalog, |canonical, _| {
+        canonical == "mcp__github__create_issue"
+    });
+
+    let capture_anthropic_body =
+        |projection: awaken_runtime_contract::resolved::ToolModelProjection| async move {
+            let (base_url, payload) = capture_one_request(b"{}".to_vec(), "application/json").await;
+            let executor = GenaiExecutor::from_materialized_provider_endpoint(
+                "anthropic",
+                AdapterKind::Anthropic,
+                base_url,
+                "fixture-secret",
+                UnspecifiedReasoning::ProviderDefault,
+            )
+            .unwrap();
+            let mut messages = vec![ChatMessage {
+                role: Role::System,
+                content: vec![ContentBlock::text("You are an engineering assistant.")],
+            }];
+            if let Some(prompt) = projection.prompt {
+                messages.push(ChatMessage {
+                    role: Role::System,
+                    content: vec![ContentBlock::text(prompt)],
+                });
+            }
+            messages.push(ChatMessage {
+                role: Role::User,
+                content: vec![ContentBlock::text("Open an issue")],
+            });
+            let req = ChatRequest {
+                model_binding: ModelBinding::parse("anthropic", "claude-sonnet-4-5", "genai")
+                    .expect("valid fixture model binding"),
+                inference: Default::default(),
+                messages,
+                tools: projection.tools,
+            };
+            let _ = with_budget(
+                budget(Duration::from_secs(5), Duration::from_secs(5)),
+                executor.infer(req),
+            )
+            .await;
+            tokio::time::timeout(Duration::from_secs(5), payload)
+                .await
+                .unwrap()
+                .unwrap()
+        };
+
+    let body0 = capture_anthropic_body(step0).await;
+    let body1 = capture_anthropic_body(step1).await;
+
+    let expected_cc = serde_json::json!({"type": "ephemeral"});
+    let tools0 = body0["tools"].as_array().unwrap();
+    let tools1 = body1["tools"].as_array().unwrap();
+    assert_eq!(tools0.len(), 2);
+    assert_eq!(tools1.len(), 3);
+    assert!(tools0[0].get("cache_control").is_none());
+    assert_eq!(tools0[1]["name"], "tool_search");
+    assert_eq!(tools0[1]["cache_control"], expected_cc);
+    assert_eq!(tools1[2]["name"], "mcp__github__create_issue");
+    assert!(tools1[2].get("cache_control").is_none());
+    // Tool prefix `[read, tool_search]` stays 100% byte-identical after reveal.
+    assert_eq!(&tools1[..2], &tools0[..]);
+
+    // System array carries `cache_control: {"type": "ephemeral"}` on the last
+    // leading block and stays 100% byte-identical across reveal.
+    let system0 = body0["system"].as_array().unwrap();
+    assert_eq!(system0.len(), 2);
+    assert!(system0[0].get("cache_control").is_none());
+    assert_eq!(system0[1]["cache_control"], expected_cc);
+    assert_eq!(body1["system"], body0["system"]);
+}

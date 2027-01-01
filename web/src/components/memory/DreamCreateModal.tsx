@@ -4,7 +4,7 @@
 import { useCapabilities } from "../../lib/useCapabilities";
 import { text as uiText, useTranslationUpdates, RichText as UiText } from "../../i18n";
 import ApiProblemNotice from "../app/ApiProblemNotice";
-import { Button, InlineNotice } from "@awaken/ui";
+import { Button, InlineNotice } from "@awaken/ui/core";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useMemo, useState } from "react";
 import { useNavigate, useParams, useSearchParams } from "react-router";
@@ -13,7 +13,7 @@ import type {
   ListSessionsResponse,
 } from "../../lib/api/types";
 import { api, managedModelsQuery, memoryStoresQuery, ws } from "../../lib/api/client";
-import { eligibleDreamSessions, readyDreamModels } from "../../lib/dreams";
+import { eligibleDreamSessions, readyDreamModels, selectPreferredDreamModel, toBaseModelId } from "../../lib/dreams";
 import { useApp } from "../../lib/app-state";
 import { formatDateTime } from "../../lib/format";
 import { Modal, Pill, SelectField, TextAreaField } from "../ui";
@@ -49,7 +49,8 @@ export default function DreamCreateModal({
   const cap = capabilities.data?.dreams;
   const candidates = eligibleDreamSessions(sessions.data?.data ?? []);
   const models = readyDreamModels(cap?.supported_models ?? [], executableModels.data?.data);
-  const selectedModel = model || (models.includes("claude-sonnet-5") ? "claude-sonnet-5" : models[0]) || "";
+  const preferredModel = selectPreferredDreamModel(models, toBaseModelId("claude-sonnet-5"));
+  const selectedModel = model || preferredModel || "";
   const selectedStore = stores.data?.data.find((store) => store.id === memoryStoreId);
   const selectedSessions = useMemo(
     () => candidates.filter((session) => sessionIds.includes(session.id)),

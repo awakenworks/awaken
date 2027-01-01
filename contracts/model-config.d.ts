@@ -42,6 +42,20 @@ export type AgentSandboxStdioMcpTransportKind = "sandbox_stdio";
  */
 export type CloudLoginState = "sign_in_required" | "authorizing" | "authenticated" | "failed";
 /**
+ * Capability posture reported by `/v1/config/capabilities`.
+ *
+ * This interface was referenced by the generated JSON Schema
+ * via the `definition` "AutoModeCapabilityStatus".
+ */
+export type AutoModeCapabilityStatus = "unavailable" | "observing_only" | "model_backed";
+/**
+ * Which wire family a configured evaluator backend speaks.
+ *
+ * This interface was referenced by the generated JSON Schema
+ * via the `definition` "EvaluatorBackendKind".
+ */
+export type EvaluatorBackendKind = "system_one" | "llm";
+/**
  * A credential pool identifier.
  *
  * This interface was referenced by the generated JSON Schema
@@ -423,7 +437,8 @@ export type ModelAttributeSource = "manual" | "provider_api" | "curated" | "brok
  * This interface was referenced by the generated JSON Schema
  * via the `definition` "ApiDialect".
  */
-export type ApiDialect = "anthropic_messages" | "open_ai_chat" | "open_ai_responses" | "gemini" | "vertex_gemini";
+export type ApiDialect =
+  "anthropic_messages" | "open_ai_chat" | "open_ai_responses" | "gemini" | "vertex_gemini" | "system_one";
 /**
  * Authority that published an [`Offering`].
  *
@@ -615,6 +630,18 @@ export interface ModelSupplyCapabilityView {
   cloud_models_enabled: boolean;
   local_catalog_enabled: boolean;
   profile_authoring_enabled: boolean;
+  [k: string]: unknown;
+}
+/**
+ * Permission capability projection in `/v1/config/capabilities`.
+ *
+ * This interface was referenced by the generated JSON Schema
+ * via the `definition` "PermissionCapabilityView".
+ */
+export interface PermissionCapabilityView {
+  auto_mode: AutoModeCapabilityStatus;
+  evaluator_kind?: EvaluatorBackendKind | null;
+  reason?: string | null;
   [k: string]: unknown;
 }
 /**
@@ -1015,7 +1042,7 @@ export interface Offering {
    * non-destructive: a missing discovered model becomes unavailable instead of
    * being deleted, so existing immutable publications remain explainable.
    */
-  status?: OfferingStatus;
+  status?: OfferingStatus & string;
   /**
    * Provider-canonical model name sent upstream when it differs from `model_id`.
    */
@@ -1272,6 +1299,7 @@ export interface CloudLoginStatusView {
 export interface ConfigCapabilitiesView {
   identity: IdentityCapabilityView;
   models: ModelSupplyCapabilityView;
+  permission?: PermissionCapabilityView;
   surfaces: ProductSurfaceCapabilityView;
   [k: string]: unknown;
 }

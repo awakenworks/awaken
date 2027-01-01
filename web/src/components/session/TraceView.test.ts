@@ -34,4 +34,34 @@ describe("trace event layout", () => {
     expect(render([])).toContain("No spans yet.");
     expect(render([], new Error("load failed"))).toContain("load failed");
   });
+  it("renders model request token usage, outcome explanations, and overview KPIs", () => {
+    const html = render([
+      { id: "s1", type: "span.model_request_start", processed_at: "2026-09-06T00:00:00Z" },
+      {
+        id: "e1",
+        type: "span.model_request_end",
+        model_request_start_id: "s1",
+        is_error: false,
+        model_usage: { input_tokens: 1200, output_tokens: 340, cache_read_input_tokens: 500, cache_creation_input_tokens: 0 },
+        processed_at: "2026-09-06T00:00:01Z",
+      },
+      {
+        id: "o1",
+        type: "span.outcome_evaluation_end",
+        outcome_id: "out_1",
+        outcome_evaluation_start_id: "os_1",
+        iteration: 2,
+        result: "satisfied",
+        explanation: "All release checks passed.",
+        usage: { input_tokens: 200, output_tokens: 40, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+        processed_at: "2026-09-06T00:00:02Z",
+      },
+    ] as unknown as SessionEvent[]);
+    expect(html).toContain("Model request");
+    expect(html).toContain("1,200");
+    expect(html).toContain("340");
+    expect(html).toContain("All release checks passed.");
+    expect(html).toContain("satisfied");
+    expect(html).toContain("Export JSON");
+  });
 });

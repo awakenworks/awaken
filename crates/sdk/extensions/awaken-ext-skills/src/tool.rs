@@ -24,7 +24,8 @@ use awaken_runtime_contract::permission::{GateDecision, GateOutcome, ToolGateHoo
 use awaken_runtime_contract::resolved::ToolDescriptor;
 use awaken_sync::LeafLock;
 use awaken_tool_contract::tool::{
-    RawTool, ToolCall, ToolError, ToolOutput, invoke_raw_tool, parse_tool_args_or_error_output,
+    RawTool, ToolCall, ToolConcurrency, ToolError, ToolOutput, invoke_raw_tool,
+    parse_tool_args_or_error_output,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -232,7 +233,7 @@ pub const SKILL_TOOL_ID: &str = "Skill";
 /// The id of the skill-discovery tool.
 pub const SKILL_LIST_TOOL_ID: &str = "list_skills";
 
-const SKILL_TOOL_SUMMARY: &str = "Activate a skill to load its instructions before doing the work.\n\nCall `list_skills` first, then call `Skill` ONLY for an exact `id` returned by `list_skills` (never guess or activate unlisted ids). Skip activation for unrelated tasks.";
+const SKILL_TOOL_SUMMARY: &str = "Activate a skill to load its instructions before doing the work.\n\nCall `list_skills` first, then call `Skill` ONLY for an exact `id` returned by `list_skills` (never guess or activate unlisted ids, and do not re-activate an already loaded skill). Skip activation for unrelated tasks. A skill may narrow allowed tools and can never override core safety or permission rules.";
 
 const LIST_TOOL_SUMMARY: &str = "List available skills (id, description, when-to-use). Returns metadata only; activate a matching `id` with `Skill { skill }` before acting, or omit `Skill` if none match. Optional `query` filters by substring.";
 
@@ -452,9 +453,14 @@ impl RawTool for ListSkillsTool {
             .filter(|s| query.as_deref().is_none_or(|q| matches_query(s, q)))
             .map(catalog_entry)
             .collect();
+        let hint = if entries.is_empty() {
+            "No matching skills found; proceed directly without calling Skill."
+        } else {
+            "Activate one with Skill { skill: \"<id>\" }."
+        };
         let payload = serde_json::json!({
             "skills": entries,
-            "hint": "Activate one with Skill { skill: \"<id>\" }.",
+            "hint": hint,
         });
         Ok(ToolOutput::ok(call.call_id, payload.to_string()))
     }
@@ -517,6 +523,12 @@ impl std::fmt::Debug for SkillTool {
 impl RawTool for SkillTool {
     fn id(&self) -> &str {
         SKILL_TOOL_ID
+    }
+
+    fn concurrency(&self, _arguments: &serde_json::Value) -> ToolConcurrency {
+        // Skill activation can narrow session-local `active_tools`; run serially
+        // so sibling calls in the same step cannot bypass `allowed_tools`.
+        ToolConcurrency::Serial
     }
 
     async fn invoke(&self, call: ToolCall) -> Result<ToolOutput, ToolError> {

@@ -20,9 +20,8 @@ async fn the_hand_role_runs_a_real_tool_over_a_unix_socket() {
     // declared feature graph must return the exact tool output after the patch.
     // This exercises product composition; upstream owns SIMD/RNG vectors, and
     // this socket case does not certify an external NATS service or older CPU.
-    let dir = std::env::temp_dir().join(format!("awaken-hand-role-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("tmpdir");
+    let temp = tempfile::tempdir().expect("tmpdir");
+    let dir = temp.path().to_path_buf();
     let sock = dir.join("hand.sock");
     let sock_str = sock.to_string_lossy().into_owned();
     let ledger = std::sync::Arc::new(
@@ -67,7 +66,6 @@ async fn the_hand_role_runs_a_real_tool_over_a_unix_socket() {
         .expect("request reached the dispatch boundary");
 
     hand.abort();
-    let _ = std::fs::remove_dir_all(&dir);
 
     match result {
         HandResult::Ok { output } => {

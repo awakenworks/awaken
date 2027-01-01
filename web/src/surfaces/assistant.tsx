@@ -1,10 +1,15 @@
 // @formal surface requirement=product.admin_tools.private_registry
 // @formal reason: The management assistant invokes private tools through browser state; tool privacy is
 // @formal reason: enforced server-side.
-import { agentToolPolicyLabel } from "../lib/agent-toolsets";
 import { text as uiText, useTranslationUpdates } from "../i18n";
-import { ArrowRight, Check, Info, LoaderCircle } from "@awaken/ui/icons";
-import { InlineNotice, Skeleton, Button, Card, ChatComposer } from "@awaken/ui";
+import { Check, ChevronDown, LoaderCircle, MessageSquareText, Plus } from "@awaken/ui/icons";
+import { Button, Card, InlineNotice, Skeleton } from "@awaken/ui/core";
+import { ChatComposer } from "@awaken/ui/ai";
+import {
+  ASSISTANT_ID,
+  AssistantConversationsMenu,
+  useAssistantConversations,
+} from "../components/assistant/AssistantConversationControls";
 
 // Console Assistant: an in-console copilot that authors agents in plain English. It is a
 // chat against the built-in `__admin_assistant` agent (same <Transcript> engine as the
@@ -16,9 +21,7 @@ import { InlineNotice, Skeleton, Button, Card, ChatComposer } from "@awaken/ui";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { useLocation, useNavigate, useParams } from "react-router";
-import { TranscriptView } from "../components/session/Transcript";
-import { Pill } from "../components/ui";
+import { useLocation, useParams } from "react-router";
 import { assistantContextForLocation, type AssistantSurfaceContext } from "../lib/assistant-guidance";
 import {
   DEFAULT_ENVIRONMENT_ID,
@@ -29,208 +32,17 @@ import {
   ws,
 } from "../lib/api/client";
 import ApiProblemNotice from "../components/app/ApiProblemNotice";
+import { AssistantConversation, AssistantGuide, NoModel } from "../components/assistant/AssistantSurfaceParts";
 import { assertRequestWorkspace } from "../lib/agent-session-preparation";
 import { safeAgentVersion } from "../lib/agent-versions";
-import type { Agent, CreateSessionRequest, Session, SessionEvent } from "../lib/api/types";
-import { assistantDraftChange, assistantSkillProposal } from "../lib/assistant-events";
+import type { Agent, CreateSessionRequest, Session } from "../lib/api/types";
+import {
+  assistantDeploymentProposal,
+  assistantDraftChange,
+  type AssistantDeploymentProposal,
+} from "../lib/assistant-events";
 import { useGate } from "../lib/useGate";
-import { useSessionLog } from "../lib/useSessionLog";
 import { useModels } from "../lib/useModels";
-
-const ASSISTANT_ID = "__admin_assistant";
-
-/** Reads the current persisted draft after a committed authoring result, with
- * a link to the same editor. Another writer can advance this read; it is not
- * an exact configuration snapshot of that tool operation. */
-function DraftCard({ id, wsId, sid }: { id: string; wsId: string; sid: string }) {
-  useTranslationUpdates();
-  const nav = useNavigate();
-  const cfg = useQuery({
-    ...agentConfigQuery(wsId, id),
-  });
-  const c = cfg.data;
-  if (cfg.isLoading) return <Skeleton height={50} />;
-  if (cfg.error) return <ApiProblemNotice error={cfg.error} actions={<Button variant="ghost" onClick={() => void cfg.refetch()}>{uiText("Retry")}</Button>} />;
-  if (!c) return null;
-  const overrides = c.tool_overrides?.length ?? 0;
-  const plugins = c.plugins ?? [];
-  const unpublished = !c.published;
-  return (
-    <Card className="assistant-draft-card" style={{ padding: "10px 12px", display: "grid", minWidth: 0, gap: 6 }}>
-      <strong style={{ overflowWrap: "anywhere" }}>{c.name || id}</strong>
-      <span className="mut" style={{ fontSize: 12 }}>
-        {agentToolPolicyLabel(c.tools ?? [])}
-        {overrides > 0 && ` · ${overrides} ${uiText("overrides")}`}
-        {plugins.length > 0 && ` · ${plugins.join(", ")}`}
-        {unpublished && ` · ${uiText("draft")}`}
-      </span>
-      <Button
-        variant="ghost"
-        style={{ justifySelf: "start", minBlockSize: 44 }}
-        onClick={() => nav(`/w/${encodeURIComponent(wsId)}/agents/${encodeURIComponent(id)}?${new URLSearchParams({ view: "review", assistant_session: sid })}`)}
-      >
-        {uiText("Open in editor")} <ArrowRight />
-      </Button>
-    </Card>
-  );
-}
-
-/** The agents this session drafted so far, read from its own tool calls. */
-function DraftedAgents({ events, results, wsId, sid }: { events: readonly SessionEvent[]; results: ReadonlyMap<string, SessionEvent>; wsId: string; sid: string }) {
-  useTranslationUpdates();
-  const nav = useNavigate();
-  const candidates = events.flatMap(tool => {
-    const proposal = assistantSkillProposal(tool, results.get(tool.id));
-    return proposal ? [{ callId: tool.id, proposal }] : [];
-  });
-  const ids = Array.from(
-    new Set(
-      events.flatMap((event) => { const change = assistantDraftChange(event, results.get(event.id)); return change ? [change.id] : []; }),
-    ),
-  );
-  if (ids.length === 0 && candidates.length === 0) return null;
-  return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 10 }}>
-      {ids.length ? <span className="mut" style={{ fontSize: 11 }}>
-        {uiText("Drafted this session — review & publish:")}
-      </span> : null}
-      {ids.map((id) => (
-        <DraftCard key={id} id={id} wsId={wsId} sid={sid} />
-      ))}
-      {candidates.map(({ callId, proposal }) => <Card key={callId} className="assistant-draft-card ui-stack">
-        <strong>{proposal.displayTitle || uiText("Skill candidate")}</strong>
-        <span className="mut">{uiText("Not saved or tested. Review the complete file set before saving a version.")}</span>
-        <Button onClick={() => nav(`/w/${encodeURIComponent(wsId)}/skills?${new URLSearchParams({ assistant_session: sid, skill_proposal: callId })}`)}>{uiText("Review Skill files")} <ArrowRight /></Button>
-      </Card>)}
-    </div>
-  );
-}
-
-function AssistantConversation({
-  sid,
-  wsId,
-  sessionStatus,
-  placeholder,
-  contextPrefix,
-  autoMessage,
-  onRunSettled,
-  onToolComplete,
-  compact,
-}: {
-  sid: string;
-  wsId: string;
-  sessionStatus?: Session["status"];
-  placeholder: string;
-  contextPrefix: string;
-  autoMessage?: { id: string; text: string };
-  onRunSettled?: () => void;
-  onToolComplete: (tool: SessionEvent, result: SessionEvent) => void;
-  compact: boolean;
-}) {
-  useTranslationUpdates();
-  const base = ws(`/v1/sessions/${sid}`);
-  const sessionLog = useSessionLog(base, ["assistant-events", sid], {
-    sessionStatus,
-    live: true,
-    followLive: true,
-  });
-  return (
-    <>
-      <TranscriptView
-        key={sid}
-        inputBase={base}
-        sessionLog={sessionLog}
-        placeholder={placeholder}
-        composerLabel={uiText("Message to Assistant")}
-        compactMessages={compact}
-        contextPrefix={contextPrefix}
-        autoMessage={autoMessage}
-        onRunSettled={onRunSettled}
-        onToolComplete={onToolComplete}
-      />
-      <DraftedAgents events={sessionLog.log} results={sessionLog.results} wsId={wsId} sid={sid} />
-    </>
-  );
-}
-
-/** No credentialed model → the assistant can't run. Say so and point to Models. */
-function NoModel({ wsId, onManageModels }: { wsId: string; onManageModels?: () => void }) {
-  useTranslationUpdates();
-  return (
-    <InlineNotice
-      tone="neutral"
-      className="assistant-prerequisite"
-      icon={<Info />}
-      actions={
-        <>
-          <Button variant="ghost" onClick={onManageModels ?? (() => window.open(`/w/${encodeURIComponent(wsId)}/models`, "_blank", "noopener,noreferrer"))}>
-            {onManageModels ? uiText("Go to Models") : uiText("Open Models in a new tab")} <ArrowRight />
-          </Button>
-        </>
-      }
-    >
-      <span className="assistant-prerequisite-copy">
-        {uiText("The Assistant needs a model. Open Models to select an available source or restore access.")}
-      </span>
-    </InlineNotice>
-  );
-}
-
-function AssistantGuide({
-  context,
-  targetAgentId,
-  disabled,
-  onPrompt,
-  compact,
-  started,
-}: {
-  context: AssistantSurfaceContext;
-  targetAgentId?: string;
-  disabled: boolean;
-  onPrompt: (text: string) => void;
-  compact: boolean;
-  started: boolean;
-}) {
-  useTranslationUpdates();
-  return (
-    <div className="assistant-guide">
-      <details open={!compact}>
-      <summary>{uiText("Assistant scope and limits")}</summary>
-      <div className="assistant-scope">
-        <span>
-          <strong>{uiText("Ask any Console question")}</strong>
-          <small>{uiText("The current page and Workspace are included automatically.")}</small>
-        </span>
-        <span>
-          <strong>{uiText("Complete supported setup")}</strong>
-          <small>{uiText("Draft Agents, create Environments, and propose Skills from plain language.")}</small>
-        </span>
-        <span>
-          <strong>{uiText("Review before activation")}</strong>
-          <small>{uiText("The Assistant never publishes Agents or reveals stored credentials.")}</small>
-        </span>
-      </div>
-      </details>
-      <div className="assistant-current-context">
-        <span className="mut">{uiText("Current context")}</span>
-        <Pill tone="agent">{targetAgentId || context.label}</Pill>
-        {targetAgentId && <span className="mut">{uiText("changes apply to this draft")}</span>}
-      </div>
-      <details open={!compact || !started}>
-      <summary>{uiText("Suggested questions")}</summary>
-      <div className="assistant-suggestions" role="list" aria-label={uiText("Suggested questions")}>
-        {context.suggestions.map((suggestion) => (
-          <span role="listitem" key={suggestion}>
-            <Button variant="ghost" disabled={disabled} onClick={() => onPrompt(suggestion)}>
-              {suggestion}
-            </Button>
-          </span>
-        ))}
-      </div>
-      </details>
-    </div>
-  );
-}
 
 /** The reusable chat panel. `targetAgentId` steers changes to that exact draft;
  * `surfaceContext` supplies the current route, help topic, and starter questions. */
@@ -239,7 +51,10 @@ export function AssistantPanel({
   targetAgentId,
   surfaceContext,
   autoMessage,
+  sessionId,
+  onSessionCreated,
   onAgentChanged,
+  onDeploymentProposed,
   onRunSettled,
   compactGuide = false,
   onManageModels,
@@ -248,7 +63,11 @@ export function AssistantPanel({
   targetAgentId?: string;
   surfaceContext: AssistantSurfaceContext;
   autoMessage?: { id: string; text: string };
-  onAgentChanged?: (id: string, paths: string[]) => void;
+  /** Controlled active Session id (`null` = fresh unsaved conversation). */
+  sessionId?: string | null;
+  onSessionCreated?: (session: Session) => void;
+  onAgentChanged?: (id: string, paths: string[], tool: "admin_draft_agent" | "admin_patch_agent", sessionId: string) => void;
+  onDeploymentProposed?: (callId: string, proposal: AssistantDeploymentProposal, sessionId: string) => void;
   onRunSettled?: () => void;
   compactGuide?: boolean;
   onManageModels?: () => void;
@@ -258,9 +77,11 @@ export function AssistantPanel({
   const location = useLocation();
   const gate = useGate(`/v1/agents/${ASSISTANT_ID}`);
   const models = useModels();
+  const isControlledSession = sessionId !== undefined;
   // Only the Session locator travels with the Draft link. Managed Session and
   // Event reads retain history/authorization; the editor stores no transcript.
-  const [sid, setSid] = useState<string | null>(() => new URLSearchParams(location.search).get("assistant_session") || null);
+  const [uncontrolledSid, setUncontrolledSid] = useState<string | null>(() => new URLSearchParams(location.search).get("assistant_session") || null);
+  const sid = isControlledSession ? sessionId : uncontrolledSid;
   const [promptRequest, setPromptRequest] = useState<{ id: string; text: string }>();
   const [starterDraft, setStarterDraft] = useState("");
   const pendingPrompt = useRef<{ id: string; text: string } | undefined>(undefined);
@@ -269,6 +90,17 @@ export function AssistantPanel({
   const ensureAttempted = useRef(false);
   const createIdentity = useRef(new IdempotencyScope("assistant-session-create"));
   const preparation = useRef<{ scope: string; request?: CreateSessionRequest } | undefined>(undefined);
+
+  // Switching to a fresh conversation clears local start/prompt state without
+  // touching any existing backend Session.
+  useEffect(() => {
+    if (sid !== null) return;
+    started.current = false;
+    preparation.current = undefined;
+    pendingPrompt.current = undefined;
+    setPromptRequest(undefined);
+  }, [sid]);
+
   const ensureAssistant = useMutation({
     mutationFn: () => api.post<{ status: string }>(ws("/v1/config/agents/__admin_assistant/ensure")),
     onSuccess: () => gate.refetch(),
@@ -294,8 +126,10 @@ export function AssistantPanel({
     onSuccess: (s) => {
       createIdentity.current.complete();
       preparation.current = undefined;
+      started.current = false;
       setStarterDraft("");
-      setSid(s.id);
+      if (!isControlledSession) setUncontrolledSid(s.id);
+      onSessionCreated?.(s);
       if (pendingPrompt.current) {
         setPromptRequest(pendingPrompt.current);
         pendingPrompt.current = undefined;
@@ -341,7 +175,7 @@ export function AssistantPanel({
 
   const contextPrefix = targetAgentId
     ? `[Console context: workspace=${wsId}; route=${surfaceContext.path}; current Agent draft=${targetAgentId}; help topic=${surfaceContext.topic}. Refine only this Agent with admin_patch_agent when the operator requests a change. For questions, explain before proposing changes.]`
-    : `[Console context: workspace=${wsId}; route=${surfaceContext.path}; surface=${surfaceContext.label}; help topic=${surfaceContext.topic}. Answer questions using admin_explain_console. Execute only supported Agent, Environment or read-only Skill proposal tools; otherwise give exact UI steps and state the boundary.]`;
+    : `[Console context: workspace=${wsId}; route=${surfaceContext.path}; surface=${surfaceContext.label}; help topic=${surfaceContext.topic}. Answer questions using admin_explain_console. Execute only supported Agent, Environment, read-only Skill proposal, or read-only Deployment preview tools; otherwise give exact UI steps and state the boundary.]`;
   const placeholder = targetAgentId
     ? uiText("Ask about or change {value0}…", { values: { value0: targetAgentId } })
     : uiText("Ask a question or describe what you want to accomplish…");
@@ -458,11 +292,16 @@ export function AssistantPanel({
               autoMessage={promptRequest ?? autoMessage}
               onRunSettled={onRunSettled}
               onToolComplete={(tool, result) => {
+                const deploymentProposal = assistantDeploymentProposal(tool, result);
+                if (deploymentProposal) {
+                  onDeploymentProposed?.(tool.id, deploymentProposal, sid);
+                  return;
+                }
                 const change = assistantDraftChange(tool, result);
                 if (!change) return;
                 const query = agentConfigQuery(wsId, change.id);
                 void qc.invalidateQueries({ queryKey: query.queryKey, refetchType: "none" });
-                onAgentChanged?.(change.id, change.paths);
+                onAgentChanged?.(change.id, change.paths, change.tool, sid);
                 // The editor review and card share this one in-flight read;
                 // read failures are rendered by the same query, never success.
                 void qc.fetchQuery({ ...query, staleTime: 0 }).catch(() => {});
@@ -487,11 +326,48 @@ export default function AssistantSurface() {
   const { ws: wsId = "default" } = useParams();
   const location = useLocation();
   const surfaceContext = assistantContextForLocation(location.pathname, location.search, locale);
+  const initialSessionId = new URLSearchParams(location.search).get("assistant_session") || null;
+  const {
+    savedConversations,
+    activeId,
+    activeConversation,
+    activeSessionId,
+    selectConversation,
+    startNewConversation,
+    handleSessionCreated,
+  } = useAssistantConversations({
+    wsId,
+    initialSessionId,
+    contextLabel: surfaceContext.label,
+  });
+
   return (
     <Card className="assistant-page-card">
+      <div className="assistant-page-toolbar">
+        <AssistantConversationsMenu
+          savedConversations={savedConversations}
+          activeId={activeId}
+          onSelect={selectConversation}
+          placement="bottom-start"
+          trigger={
+            <Button variant="ghost" size="sm" icon={<MessageSquareText size={14} />}>
+              {activeConversation && !activeConversation.isLocalDraft
+                ? activeConversation.title
+                : uiText("Recent conversations")}
+              <ChevronDown size={12} />
+            </Button>
+          }
+        />
+        <Button variant="ghost" size="sm" icon={<Plus size={14} />} onClick={startNewConversation}>
+          {uiText("New conversation")}
+        </Button>
+      </div>
       <AssistantPanel
+        key={wsId}
         wsId={wsId}
         surfaceContext={surfaceContext}
+        sessionId={activeSessionId}
+        onSessionCreated={handleSessionCreated}
         autoMessage={assistantSeedMessage(location.search)}
       />
     </Card>

@@ -39,6 +39,14 @@ pub struct RuntimeCapability {
     pub description: String,
     pub local: Option<LocalRuntimeCapability>,
     pub supports_tool_aliases: bool,
+    /// Whether this runtime accepts injecting an external Awaken-managed
+    /// Provider LLM route. Backend-owned-only CLIs (e.g. `acp:agy`) set this to
+    /// `false` so authoring/Console disables external LLM selection up front.
+    pub supports_external_llm: bool,
+    /// Declared tool-restriction capability label (`native_no_tools`,
+    /// `approval_deny_only`, or `opaque`). `None` defaults to `native_no_tools`
+    /// for Native and `opaque` for ACP.
+    pub tool_restriction: Option<String>,
 }
 
 /// One startup observation of a supported runtime on this host. This is a
@@ -68,6 +76,8 @@ impl RuntimeCapability {
                 .into(),
             local: None,
             supports_tool_aliases: false,
+            supports_external_llm: true,
+            tool_restriction: Some("native_no_tools".into()),
         }
     }
 
@@ -88,6 +98,8 @@ impl RuntimeCapability {
             description: description.into(),
             local: None,
             supports_tool_aliases: false,
+            supports_external_llm: true,
+            tool_restriction: None,
         }
     }
 
@@ -140,11 +152,14 @@ impl RuntimeCapability {
             "supported": true,
             // Host observation only; actual Session placement revalidates.
             "availability": {
-                "provider": self.local.as_ref().is_none_or(|local| local.detected),
+                "provider": self.supports_external_llm
+                    && self.local.as_ref().is_none_or(|local| local.detected),
                 "backend_owned": self.local.as_ref().is_some_and(|local|
                     local.detected && local.login_state.as_deref() == Some("available")),
             },
             "features": {
+                "external_llm_injection": if native || self.supports_external_llm { "supported" } else { "unavailable" },
+                "tool_restriction": if native { "native_no_tools" } else { self.tool_restriction.as_deref().unwrap_or("opaque") },
                 "tool_aliases": if native { "supported" } else if self.supports_tool_aliases { awaken_tool_bridge } else { "unavailable" },
                 "tool_alias_semantics": if native { "presentation" } else { "lookup" },
                 "tool_description_override": if native { "supported" } else { "unavailable" },
@@ -873,6 +888,85 @@ mod tool_alias_capability_tests {
                 "unavailable"
             );
             assert_eq!(effective["features"]["tool_discovery"], "unavailable");
+        }
+    }
+
+    #[test]
+    fn external_llm_injection_and_tool_restriction_follow_runtime_capabilities() {
+        // Cause/effect decision table:
+        // E1 Native runtime -> provider=true, external_llm_injection=supported, tool_restriction=native_no_tools
+        // E2 ACP supports_external_llm=false (e.g. agy), even when detected + login available ->
+        //    provider=false, backend_owned=true, external_llm_injection=unavailable
+        // E3 ACP supports_external_llm=true, detected=true/false -> provider=detected, external_llm_injection=supported
+        // E4 ACP tool_restriction None defaults fail-closed to "opaque"; explicit label projects verbatim
+        let native = RuntimeCapability::native().to_json();
+        assert_eq!(native["availability"]["provider"], true, "E1");
+        assert_eq!(
+            native["features"]["external_llm_injection"], "supported",
+            "E1"
+        );
+        assert_eq!(
+            native["features"]["tool_restriction"], "native_no_tools",
+            "E1"
+        );
+
+        let mut agy = RuntimeCapability::acp("agy", "Antigravity CLI", "test");
+        agy.supports_external_llm = false;
+        assert_eq!(
+            agy.to_json()["features"]["tool_restriction"],
+            "opaque",
+            "E4"
+        );
+        agy.tool_restriction = Some("approval_deny_only".into());
+        for detected in [true, false] {
+            let rendered = agy
+                .clone()
+                .with_local(LocalRuntimeCapability {
+                    detected,
+                    version: Some("1.5.25".into()),
+                    login_state: Some("available".into()),
+                    reason_code: None,
+                    remediation: None,
+                    negotiated: None,
+                })
+                .to_json();
+            assert_eq!(
+                rendered["availability"]["provider"], false,
+                "E2 detected={detected}: backend-only ACP never advertises provider availability"
+            );
+            assert_eq!(
+                rendered["availability"]["backend_owned"], detected,
+                "E2 detected={detected}"
+            );
+            assert_eq!(
+                rendered["features"]["external_llm_injection"], "unavailable",
+                "E2"
+            );
+            assert_eq!(
+                rendered["features"]["tool_restriction"], "approval_deny_only",
+                "E4"
+            );
+        }
+
+        let mut codex = RuntimeCapability::acp("codex", "Codex", "test");
+        codex.supports_external_llm = true;
+        for detected in [true, false] {
+            let rendered = codex
+                .clone()
+                .with_local(LocalRuntimeCapability {
+                    detected,
+                    version: None,
+                    login_state: None,
+                    reason_code: None,
+                    remediation: None,
+                    negotiated: None,
+                })
+                .to_json();
+            assert_eq!(rendered["availability"]["provider"], detected, "E3");
+            assert_eq!(
+                rendered["features"]["external_llm_injection"], "supported",
+                "E3"
+            );
         }
     }
 }

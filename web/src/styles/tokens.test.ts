@@ -8,8 +8,7 @@ const family = readFileSync(new URL("../../node_modules/@awaken/ui/dist/styles/f
 const main = readFileSync(new URL("../main.tsx", import.meta.url), "utf8");
 const appState = readFileSync(new URL("../lib/app-state.tsx", import.meta.url), "utf8");
 const base = readFileSync(new URL("./base.css", import.meta.url), "utf8");
-const sharedForms = readFileSync(new URL("../../node_modules/@awaken/ui/dist/styles/components-forms-data.css", import.meta.url), "utf8");
-const sharedCore = readFileSync(new URL("../../node_modules/@awaken/ui/dist/styles/components-core.css", import.meta.url), "utf8");
+const sharedCore = readFileSync(new URL("../../node_modules/@awaken/ui/dist/styles/core.css", import.meta.url), "utf8");
 const sharedContract = readFileSync(new URL("../../node_modules/@awaken/ui/dist/styles/contract.css", import.meta.url), "utf8");
 const html = readFileSync(new URL("../../index.html", import.meta.url), "utf8");
 const chrome = readFileSync(new URL("../components/app/TopChrome.tsx", import.meta.url), "utf8");
@@ -30,7 +29,8 @@ describe("theme browser integration", () => {
     expect(css).toContain("--canvas: var(--aw-canvas)");
     expect(css).toContain("--accent: var(--aw-accent)");
     expect(css).not.toMatch(/#[a-f0-9]{3,8}\b/i);
-    expect(main).toContain('"@awaken/ui/brand/family.css"');
+    expect(main).toContain('"@awaken/ui/styles/family.css"');
+    expect(html).toContain('data-brand="agents"');
     expect(vite).toContain('brandAppearancePlugin("agents", { legacyStorageKeys: ["awaken.console.theme"] })');
     expect(appState).not.toMatch(/awaken\.console\.theme|setTheme|data-theme/);
     expect(chrome).toContain("<AppearanceSelect labels=");
@@ -55,7 +55,7 @@ describe("theme browser integration", () => {
     // Duplication boundary: the product supplies copy, icons and exact
     // Cloud-projected URLs, while @awaken/ui owns menu DOM and keyboard/focus
     // behavior. A local `.suite-menu` recipe would reintroduce a second owner.
-    expect(chrome).toMatch(/import \{[^}]*SuiteSwitcher[^}]*\} from "@awaken\/ui"/s);
+    expect(chrome).toMatch(/import \{[^}]*SuiteSwitcher[^}]*\} from "@awaken\/ui(?:\/suite)?"/s);
     // N7 Workforce stays the Flow product; O1 Objects first selects an exact
     // Workspace in Cloud, not a browser-owned origin, Workspace or SKU.
     expect(chrome).toContain('id: "flow", label: "Awaken Workforce"');
@@ -72,8 +72,8 @@ describe("theme browser integration", () => {
   });
 
   it("delegates native control color-scheme to the family theme", () => {
-    expect(family).toContain('[data-theme="light"] { color-scheme: light; }');
-    expect(family).toContain('[data-theme="dark"] { color-scheme: dark; }');
+    expect(family).toMatch(/\[data-theme=["']?light["']?\]\s*\{\s*color-scheme:\s*light\b/);
+    expect(family).toMatch(/\[data-theme=["']?dark["']?\]\s*\{\s*color-scheme:\s*dark\b/);
   });
 
   // Cause → effect → assertions:
@@ -85,8 +85,8 @@ describe("theme browser integration", () => {
     // retired global readiness dashboard styles must not own that typography.
     expect(base).toMatch(/body\s*\{[^}]*font-size:\s*14px[^}]*text-rendering:\s*optimizeLegibility/s);
     // The shared recipe owns label typography; the product supplies color tokens.
-    expect(sharedForms).toContain("font-size: var(--ui-font-size-xs)");
-    expect(sharedContract).toContain("--ui-font-size-xs: 0.75rem");
+    expect(sharedCore).toMatch(/font-size:\s*var\(--ui-font-size-xs\)/);
+    expect(sharedContract).toMatch(/--ui-font-size-xs:\s*(?:0?\.75rem)/);
     expect(base).toMatch(/\.assistant-context small,[^{]+settings-link small\s*\{[^}]*color:\s*var\(--fg2\)[^}]*font-size:\s*12px/s);
     expect(base).toMatch(/\.mut\s*\{[^}]*color:\s*var\(--fg2\)[^}]*font-size:\s*12\.5px/s);
     // Background aliases cannot paint actionable help: dark mode previously
@@ -110,9 +110,9 @@ describe("theme browser integration", () => {
     expect(html).not.toMatch(/fonts\.(googleapis|gstatic)\.com/);
     expect(html).not.toMatch(/<link[^>]+rel=["']stylesheet["'][^>]+https?:/);
     expect(css).toContain("--font-sans: var(--aw-font-body)");
-    expect(family).toMatch(/--aw-font-body:[^;]+ui-sans-serif[^;]+system-ui/);
+    expect(family).toMatch(/--aw-font-body:[^;]*ui-sans-serif[^;]*system-ui/);
     expect(css).toContain("--font-mono: var(--aw-font-mono)");
-    expect(family).toMatch(/--aw-font-mono:[^;]+ui-monospace/);
+    expect(family).toMatch(/--aw-font-mono:[^;]*ui-monospace/);
   });
 
   // Native SVG dimensions default to 300x150. Without an explicit shared

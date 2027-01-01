@@ -25,8 +25,15 @@ async fn compile_target_access(
     requirement: awaken_ext_builtin_tools::WebSearchCredentialRequirement,
     now_ms: u64,
 ) -> Result<(), String> {
-    let awaken_ext_builtin_tools::WebSearchCredentialRequirement::Exact(usage) = requirement else {
-        return Ok(());
+    let usage = match requirement {
+        awaken_ext_builtin_tools::WebSearchCredentialRequirement::None => return Ok(()),
+        awaken_ext_builtin_tools::WebSearchCredentialRequirement::Exact(usage) => usage,
+        awaken_ext_builtin_tools::WebSearchCredentialRequirement::Optional(usage) => {
+            if target.credential.is_none() {
+                return Ok(());
+            }
+            usage
+        }
     };
     let reference = target
         .credential
@@ -617,5 +624,176 @@ mod tests {
                 .is_err(),
             "R6"
         );
+    }
+
+    async fn described_web_credential_with_usage(
+        credentials: Arc<dyn CredentialRepo>,
+        workspace: &str,
+        provider: &str,
+        usage: awaken_agent_contract::credential::CredentialUsage,
+    ) -> awaken_credential_vault::CredentialSource {
+        enter_credential_described(
+            CredentialCreateParams {
+                workspace_id: workspace.into(),
+                kind: CredentialKind::Vault,
+                provider_id: None,
+                env_key: None,
+                secret: Some(RedactedString::new("never-published")),
+                oauth_command: None,
+            },
+            awaken_credential_contract::CredentialDescriptor::new(
+                provider,
+                awaken_credential_contract::CredentialMaterialDescriptor::secret(
+                    awaken_credential_contract::OPAQUE_SECRET_MATERIAL_TYPE,
+                ),
+                [awaken_credential_contract::CredentialTargetContract::new(
+                    CredentialTarget::new(CredentialPurpose::WebProviderAuthorization, provider),
+                    usage,
+                )],
+            ),
+            &InMemorySecretStore::new(),
+            credentials.as_ref(),
+            awaken_time::system_clock().as_ref(),
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn l4_publication_compiles_tavily_bocha_serper_optional_searxng_and_auto_fallbacks() {
+        let credentials = Arc::new(InMemoryCredentialRepo::new());
+        let workspace = awaken_agent_contract::ScopeId::from("ws_multi");
+        let bearer = awaken_agent_contract::credential::CredentialUsage::HttpHeader {
+            name: "Authorization".into(),
+            scheme: Some("Bearer".into()),
+        };
+        let x_api_key = awaken_agent_contract::credential::CredentialUsage::HttpHeader {
+            name: "X-API-Key".into(),
+            scheme: None,
+        };
+        let tavily_cred = described_web_credential_with_usage(
+            credentials.clone(),
+            "ws_multi",
+            "tavily",
+            bearer.clone(),
+        )
+        .await;
+        let bocha_cred = described_web_credential_with_usage(
+            credentials.clone(),
+            "ws_multi",
+            "bocha",
+            bearer.clone(),
+        )
+        .await;
+        let serper_cred = described_web_credential_with_usage(
+            credentials.clone(),
+            "ws_multi",
+            "serper",
+            x_api_key,
+        )
+        .await;
+        let searxng_cred =
+            described_web_credential_with_usage(credentials.clone(), "ws_multi", "searxng", bearer)
+                .await;
+
+        let resolver = WebSearchPublicationResolver::new(
+            awaken_ext_builtin_tools::WebSearchProviderRegistry::builtins(),
+            credentials,
+            awaken_time::system_clock(),
+        );
+
+        // 1. Direct paid backends (tavily, bocha, serper) compile Vault pin -> CredentialAccess
+        for (provider_id, cred_id) in [
+            ("tavily", tavily_cred.id.0.as_str()),
+            ("bocha", bocha_cred.id.0.as_str()),
+            ("serper", serper_cred.id.0.as_str()),
+        ] {
+            let published = resolver
+                .resolve(
+                    &workspace,
+                    &[],
+                    Some(&serde_json::json!({
+                        "provider_id": provider_id,
+                        "credential": { "id": cred_id, "revision": 1 },
+                        "options": {}
+                    })),
+                )
+                .await
+                .unwrap_or_else(|e| panic!("publish {provider_id}: {e}"));
+            assert!(published.get("credential").is_none());
+            assert!(published.get("credential_access").is_some());
+            assert!(!published.to_string().contains("never-published"));
+        }
+
+        // 2. SearXNG publishes both credential-free and with optional Vault Bearer credential
+        let searx_free = resolver
+            .resolve(
+                &workspace,
+                &[],
+                Some(&serde_json::json!({
+                    "provider_id": "searxng",
+                    "options": { "base_url": "https://search.internal:8080" }
+                })),
+            )
+            .await
+            .expect("credential-free searxng");
+        assert!(searx_free.get("credential_access").is_none());
+
+        let searx_auth = resolver
+            .resolve(
+                &workspace,
+                &[],
+                Some(&serde_json::json!({
+                    "provider_id": "searxng",
+                    "credential": { "id": searxng_cred.id.0, "revision": 1 },
+                    "options": { "base_url": "https://search.internal:8080" }
+                })),
+            )
+            .await
+            .expect("authenticated searxng");
+        assert!(searx_auth.get("credential_access").is_some());
+
+        // 3. `auto` compiles every paid fallback target's Vault credential cleanly
+        let auto_published = resolver
+            .resolve(
+                &workspace,
+                &[],
+                Some(&serde_json::json!({
+                    "provider_id": "auto",
+                    "options": {
+                        "prefer_provider_native": true,
+                        "provider_overrides": {
+                            "openai": { "search_context_size": "high" }
+                        }
+                    },
+                    "fallbacks": [
+                        {
+                            "provider_id": "bocha",
+                            "credential": { "id": bocha_cred.id.0, "revision": 1 },
+                            "options": { "freshness": "oneWeek" }
+                        },
+                        {
+                            "provider_id": "tavily",
+                            "credential": { "id": tavily_cred.id.0, "revision": 1 },
+                            "options": { "search_depth": "advanced" }
+                        }
+                    ]
+                })),
+            )
+            .await
+            .expect("auto with paid fallbacks");
+        assert!(auto_published.get("credential_access").is_none());
+        assert!(
+            auto_published["fallbacks"][0]
+                .get("credential_access")
+                .is_some()
+        );
+        assert!(
+            auto_published["fallbacks"][1]
+                .get("credential_access")
+                .is_some()
+        );
+        assert!(auto_published["fallbacks"][0].get("credential").is_none());
+        assert!(auto_published["fallbacks"][1].get("credential").is_none());
     }
 }

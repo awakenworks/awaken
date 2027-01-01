@@ -3,7 +3,8 @@
 import { text as uiText, useTranslationUpdates } from "../../i18n";
 import { ChevronDown, Search } from "@awaken/ui/icons";
 import { AppearanceSelect, BrandMark } from "@awaken/ui/brand/react";
-import { Button as SharedButton, Popover, SuiteSwitcher } from "@awaken/ui";
+import { Button as SharedButton, Popover } from "@awaken/ui/core";
+import { SuiteSwitcher } from "@awaken/ui/suite";
 
 import { useApp } from "../../lib/app-state";
 import { hostedSessionEntry, suiteCloudUrl, suiteHubUrl, suiteObjectsWorkspaceChoiceUrl, suiteProductEntryUrl, useSuiteNavigation } from "../../lib/suite-navigation";
@@ -58,14 +59,21 @@ export default function TopChrome({ assistant }: { assistant?: ReactNode } = {})
           destinations={[
             { id: "home", label: uiText("Cloud home"), href: suiteCloudUrl(hubUrl, "/home") + cloudContext },
             { id: "products", label: uiText("All products and Workspaces"), href: suiteCloudUrl(hubUrl, "/products") },
-            { id: "business-data", label: uiText("Business Data & Actions"), description: uiText("Workforce module"), href: suiteObjectsWorkspaceChoiceUrl(hubUrl), icon: <BrandMark mark="objects" /> },
             { id: "billing", label: uiText("Usage & Billing"), href: suiteCloudUrl(hubUrl, "/usage-billing") + cloudContext },
             { id: "settings", label: uiText("Cloud settings"), href: suiteCloudUrl(hubUrl, "/settings") + cloudContext },
           ]}
           placement="bottom-start"
           products={[
             { id: "awaken", label: "Awaken Agents", description: app.workspaceName, icon: <BrandMark mark="agents" />, isCurrent: true },
-            { id: "flow", label: "Awaken Workforce", description: uiText("Plan work and coordinate outcomes"), href: suiteProductEntryUrl(hubUrl, "flow"), icon: <BrandMark mark="workforce" /> },
+            {
+              id: "flow", label: "Awaken Workforce",
+              description: uiText("Plan work and coordinate outcomes"),
+              href: suiteProductEntryUrl(hubUrl, "flow"),
+              icon: <BrandMark mark="workforce" />,
+              subItems: [
+                { id: "business-data", label: uiText("Business Data & Actions"), description: uiText("Workforce module"), href: suiteObjectsWorkspaceChoiceUrl(hubUrl), icon: <BrandMark mark="objects" /> },
+              ],
+            },
           ]}
           trigger={<button className="brand-anchor brand-anchor--switcher" type="button">
             <BrandMark mark="agents" />
@@ -93,7 +101,15 @@ export default function TopChrome({ assistant }: { assistant?: ReactNode } = {})
 
       <span style={{ flex: 1 }} />
       <div className="topbar-actions">
-        <button className="search-box" onClick={openPalette} aria-label={uiText("Search…")}>
+        <button
+          type="button"
+          className="search-box"
+          onClick={(event) => {
+            event.currentTarget.focus();
+            openPalette();
+          }}
+          aria-label={uiText("Search…")}
+        >
           <Search />
           <span>{uiText("Search…")}</span>
           <kbd>⌘K</kbd>

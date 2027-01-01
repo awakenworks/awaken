@@ -6,9 +6,13 @@ starts. When free space is below ``--min-free-gb`` and ``--reclaim-runner-root``
 is provided, safely prunes only clearly stale runner diagnostic logs
 (``_diag/Worker_*.log`` and ``_diag/pages/*`` older than ``--stale-days``, never
 touching files modified within the last hour) and stale ``.<name>.gate-tmp/<pid>``
-directories whose PID is no longer alive. Never deletes arbitrary user files,
-symlinks, or active workspaces. Fails closed with actionable remediation when
-free space remains below ``--min-free-gb``.
+directories whose PID is no longer alive. When ``--reclaim-workspace-target`` is
+also explicitly enabled and free space remains below ``--min-free-gb``, safely
+prunes the runner workspace's own ``target/`` directory (strictly inside
+``<runner_root>/_work``) and stale ``_work/_temp`` entries older than one hour.
+Never deletes arbitrary user files, symlinks, or active checkouts outside the
+runner root. Fails closed with actionable remediation when free space remains
+below ``--min-free-gb``.
 """
 
 from __future__ import annotations
@@ -274,6 +278,88 @@ def reclaim_runner_root(
     return items, skipped
 
 
+def reclaim_workspace_target_dir(
+    workspace_path: Path,
+    runner_root: Path,
+    *,
+    dry_run: bool,
+    now: float | None = None,
+) -> tuple[list[ReclaimItem], list[str]]:
+    """Safely prune stale ``target/`` inside a runner ``_work`` checkout and old ``_work/_temp`` entries.
+
+    Strict containment guard: refuses to touch ``target/`` unless ``workspace_path``
+    resolves strictly underneath ``<runner_root>/_work``. Never follows symlinks
+    and protects ``_work/_temp`` entries modified within the active 1-hour grace window.
+    """
+    now_ts = time.time() if now is None else now
+    active_guard_ts = now_ts - ACTIVE_GRACE_SECONDS
+    items: list[ReclaimItem] = []
+    skipped: list[str] = []
+
+    if not runner_root.is_dir() or runner_root.is_symlink():
+        skipped.append(f"{runner_root}: runner root does not exist or is a symlink")
+        return items, skipped
+
+    work_dir = runner_root / "_work"
+    if not work_dir.is_dir() or work_dir.is_symlink():
+        skipped.append(f"{work_dir}: runner _work directory does not exist or is a symlink")
+        return items, skipped
+
+    work_resolved = work_dir.resolve()
+    workspace_resolved = resolve_probe_path(workspace_path)
+    try:
+        workspace_resolved.relative_to(work_resolved)
+        inside_work = workspace_resolved != work_resolved
+    except ValueError:
+        inside_work = False
+
+    if not inside_work:
+        skipped.append(
+            f"{workspace_resolved}: outside runner _work root {work_resolved}; target preserved"
+        )
+    else:
+        target_dir = workspace_resolved / "target"
+        if target_dir.is_symlink():
+            skipped.append(f"{target_dir}: symlink target skipped")
+        elif target_dir.is_dir():
+            size = _entry_size_bytes(target_dir)
+            deleted = False
+            if not dry_run:
+                try:
+                    _remove_path_safely(target_dir)
+                    deleted = True
+                except OSError as error:
+                    skipped.append(f"{target_dir}: delete failed ({error})")
+            if dry_run or deleted:
+                items.append(ReclaimItem(str(target_dir), size, "stale-workspace-target", deleted))
+
+    temp_dir = work_dir / "_temp"
+    if temp_dir.is_dir() and not temp_dir.is_symlink():
+        for entry in _iter_children(temp_dir):
+            if entry.is_symlink():
+                skipped.append(f"{entry}: symlink skipped")
+                continue
+            try:
+                mtime = entry.lstat().st_mtime
+            except OSError:
+                continue
+            if mtime > active_guard_ts:
+                skipped.append(f"{entry}: active _work/_temp entry preserved")
+                continue
+            size = _entry_size_bytes(entry)
+            deleted = False
+            if not dry_run:
+                try:
+                    _remove_path_safely(entry)
+                    deleted = True
+                except OSError as error:
+                    skipped.append(f"{entry}: delete failed ({error})")
+                    continue
+            items.append(ReclaimItem(str(entry), size, "stale-runner-temp", deleted))
+
+    return items, skipped
+
+
 def format_size(num_bytes: int) -> str:
     if num_bytes >= GIB:
         return f"{num_bytes / GIB:.2f} GiB"
@@ -294,6 +380,7 @@ def check_disk(
     reclaim_root: Path | None,
     stale_days: float,
     dry_run: bool,
+    reclaim_workspace_target: bool = False,
     usage_fn=None,
     now: float | None = None,
     is_pid_alive=None,
@@ -319,6 +406,20 @@ def check_disk(
             now=now,
             is_pid_alive=is_pid_alive,
         )
+        if reclaim_workspace_target:
+            need_target_reclaim = dry_run
+            if not dry_run:
+                mid_free, _ = usage_fn(path)
+                need_target_reclaim = (mid_free / GIB) < min_free_gb
+            if need_target_reclaim:
+                target_items, target_skipped = reclaim_workspace_target_dir(
+                    path,
+                    reclaim_root,
+                    dry_run=dry_run,
+                    now=now,
+                )
+                reclaimed_items.extend(target_items)
+                skipped_items.extend(target_skipped)
 
     free_after, total_after = (free_before, total_bytes) if (dry_run or not reclaim_attempted) else usage_fn(path)
     free_after_gb = free_after / GIB
@@ -451,6 +552,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional GitHub Actions runner root eligible for safe stale log/tmp reclaim",
     )
     parser.add_argument(
+        "--reclaim-workspace-target",
+        action="store_true",
+        help="When still below --min-free-gb under --reclaim-runner-root, also prune the runner workspace's stale target/ directory and old _work/_temp entries",
+    )
+    parser.add_argument(
         "--stale-days",
         type=float,
         default=3.0,
@@ -489,6 +595,7 @@ def main(argv: list[str] | None = None) -> int:
         reclaim_root=args.reclaim_runner_root,
         stale_days=args.stale_days,
         dry_run=args.dry_run,
+        reclaim_workspace_target=args.reclaim_workspace_target,
     )
     if args.json:
         print(json.dumps(report, indent=2, sort_keys=True))

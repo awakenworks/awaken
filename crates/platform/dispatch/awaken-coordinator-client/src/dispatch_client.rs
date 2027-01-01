@@ -29,13 +29,14 @@ use awaken_agent_contract::stream::sink::Error as StreamError;
 use awaken_credential_contract::CredentialRealizationReceipt;
 use awaken_dispatch_contract::{
     AttemptAdmission, AttemptExecutionRequest, BindSandboxRequest, CheckpointRequest,
-    ClaimNewRunRequest, ClaimRequest, ClaimRunRequest, ClaimWorkRequest, ClaimWorkerRequest,
-    Claimed, CredentialGrantRequest, CredentialRealizationRequest, DeliverAndClaimRequest,
-    DispatchError, DispatchOutcome, EnqueueRequest, LeaseRenewalOutcome, PendingInput,
-    PendingRecord, RecoveryRequest, RenewRequest, RunDispatch, SessionRunReservationResolution,
+    ClaimAttemptDisposition, ClaimNewRunRequest, ClaimRequest, ClaimRunRequest,
+    ClaimStatusDecision, ClaimWorkRequest, ClaimWorkerRequest, Claimed, CredentialGrantRequest,
+    CredentialRealizationRequest, DeliverAndClaimRequest, DispatchError, DispatchOutcome,
+    EnqueueRequest, LeaseRenewalOutcome, PendingInput, PendingRecord, RecoveryRequest,
+    RenewRequest, RunDispatch, SessionRunReservationResolution,
     SessionRunReservationResolutionRequest, SettleOutcome, SettleRequest, StreamEventRequest,
     StreamObservationRequest, SubmitOptions, WorkerCredentialGrant, WorkerCredentialGrantMaterial,
-    WorkerCredentialGrantTransport,
+    WorkerCredentialGrantTransport, classify_claim_status_code,
 };
 use awaken_worker_contract::RunClaim;
 
@@ -43,22 +44,15 @@ use awaken_dispatch_contract::{
     ClaimedStreamPublisher, worker_credential_realization_capabilities,
 };
 use awaken_worker_contract::{WorkerIdentity, WorkerSnapshot};
-use awaken_worker_transport_security::{WorkerRequestAuthorizer, WorkerUpstream};
+use awaken_worker_transport_security::{
+    InProcessWorkerTransport, WorkerHttpResponse, WorkerRequestAuthorizer, WorkerTransportError,
+    WorkerUpstream, send_worker_post_json,
+};
 
 mod pending_claims;
 mod previews;
-use pending_claims::{ClaimAttemptDisposition, PendingClaims};
+use pending_claims::PendingClaims;
 use previews::{PreviewQueue, PreviewTransport};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[must_use]
-enum ClaimStatusDecision {
-    Success,
-    FallbackLegacy,
-    RetryAmbiguousRouteMissing,
-    RetryServerError,
-    TerminalClientError,
-}
 
 #[must_use]
 enum ReplayableOutcome {
@@ -73,33 +67,13 @@ fn classify_claim_status(
     claim_may_fallback: Option<bool>,
     attempt: usize,
 ) -> ClaimStatusDecision {
-    if let Some(may_fallback) = claim_may_fallback {
-        if status == reqwest::StatusCode::NOT_IMPLEMENTED {
-            return ClaimStatusDecision::FallbackLegacy;
-        }
-        if status == reqwest::StatusCode::NOT_FOUND {
-            return if may_fallback && attempt == 1 {
-                ClaimStatusDecision::FallbackLegacy
-            } else {
-                ClaimStatusDecision::RetryAmbiguousRouteMissing
-            };
-        }
-    }
-    if status.is_server_error() {
-        ClaimStatusDecision::RetryServerError
-    } else if status.is_success() {
-        ClaimStatusDecision::Success
-    } else {
-        ClaimStatusDecision::TerminalClientError
-    }
+    classify_claim_status_code(status.as_u16(), claim_may_fallback, attempt)
 }
 
-async fn dispatch_response_error(response: reqwest::Response) -> DispatchError {
-    let status = response.status();
+fn dispatch_response_error(response: WorkerHttpResponse) -> DispatchError {
+    let status = response.status;
     let detail = response
-        .text()
-        .await
-        .unwrap_or_default()
+        .text_lossy()
         .trim()
         .chars()
         .take(512)
@@ -226,9 +200,11 @@ pub struct HttpDispatchQueue {
     worker_identity: WorkerIdentity,
     worker_manifest: Option<awaken_worker_contract::WorkerManifest>,
     request_authorizer: Option<std::sync::Arc<dyn WorkerRequestAuthorizer>>,
+    in_process: Option<std::sync::Arc<dyn InProcessWorkerTransport>>,
     pending_claims: PendingClaims,
     claim_wait_ms: Option<u64>,
     waiting_claim: tokio::sync::Mutex<()>,
+    replayable_claim_unsupported: std::sync::atomic::AtomicBool,
     last_retry_probe: tokio::sync::Mutex<Option<tokio::time::Instant>>,
     previews: PreviewQueue,
 }
@@ -261,9 +237,13 @@ pub fn worker_transports_with_upstream(
 
 impl HttpDispatchQueue {
     fn for_upstream(upstream: &WorkerUpstream, identity: WorkerIdentity) -> Self {
-        Self::new(upstream.base_url(), identity)
+        let mut queue = Self::new(upstream.base_url(), identity)
             .with_client(upstream.client().clone())
-            .with_request_authorizer(upstream.request_authorizer())
+            .with_request_authorizer(upstream.request_authorizer());
+        if let Some(in_process) = upstream.in_process_transport() {
+            queue = queue.with_in_process_transport(in_process);
+        }
+        queue
     }
 
     /// Freeze the same immutable capabilities the concrete Worker registered.
@@ -324,9 +304,11 @@ impl HttpDispatchQueue {
             worker_identity,
             worker_manifest: None,
             request_authorizer: None,
+            in_process: None,
             pending_claims: PendingClaims::default(),
             claim_wait_ms: None,
             waiting_claim: tokio::sync::Mutex::new(()),
+            replayable_claim_unsupported: std::sync::atomic::AtomicBool::new(false),
             last_retry_probe: tokio::sync::Mutex::new(None),
             previews: PreviewQueue::default(),
         }
@@ -351,6 +333,16 @@ impl HttpDispatchQueue {
         self
     }
 
+    /// Dispatch directly through an in-process Coordinator router (All-in-One).
+    #[must_use]
+    pub fn with_in_process_transport(
+        mut self,
+        transport: std::sync::Arc<dyn InProcessWorkerTransport>,
+    ) -> Self {
+        self.in_process = Some(transport);
+        self
+    }
+
     async fn post<T: Serialize + ?Sized>(
         &self,
         path: &str,
@@ -361,16 +353,16 @@ impl HttpDispatchQueue {
             &self.client,
             &self.base_url,
             self.request_authorizer.as_deref(),
+            self.in_process.as_deref(),
             path,
             worker_id,
             body,
         )
         .await?;
-        if !resp.status().is_success() {
-            return Err(dispatch_response_error(resp).await);
+        if !resp.status.is_success() {
+            return Err(dispatch_response_error(resp));
         }
         resp.json()
-            .await
             .map_err(|e| DispatchError::Rejected(format!("dispatch transport decode: {e}")))
     }
 
@@ -401,20 +393,25 @@ impl HttpDispatchQueue {
     ) -> ReplayableOutcome {
         let mut last_retryable_error = None;
         for attempt in 1..=IDEMPOTENT_TRANSPORT_ATTEMPTS {
-            let request = self.client.post(format!("{}{}", self.base_url, path));
-            let request = if let Some(authorizer) = &self.request_authorizer {
-                match authorizer.authorize("POST", path, worker_id, request) {
-                    Ok(authorized) => authorized,
-                    Err(error) => {
-                        return ReplayableOutcome::TerminalError(DispatchError::Rejected(error));
-                    }
-                }
-            } else {
-                request.header("x-awaken-worker-id", worker_id)
-            };
-            let response = match request.json(&body).send().await {
+            let response = match send_worker_post_json(
+                &self.client,
+                &self.base_url,
+                self.request_authorizer.as_deref(),
+                self.in_process.as_deref(),
+                path,
+                worker_id,
+                None,
+                body,
+            )
+            .await
+            {
                 Ok(response) => response,
-                Err(error) => {
+                Err(
+                    WorkerTransportError::Authorize(error) | WorkerTransportError::Encode(error),
+                ) => {
+                    return ReplayableOutcome::TerminalError(DispatchError::Rejected(error));
+                }
+                Err(WorkerTransportError::Transport(error)) => {
                     last_retryable_error = Some(format!("idempotent dispatch transport: {error}"));
                     if attempt < IDEMPOTENT_TRANSPORT_ATTEMPTS {
                         tokio::time::sleep(IDEMPOTENT_TRANSPORT_RETRY_DELAY).await;
@@ -423,22 +420,19 @@ impl HttpDispatchQueue {
                     break;
                 }
             };
-            match classify_claim_status(response.status(), claim_may_fallback, attempt) {
+            match classify_claim_status(response.status, claim_may_fallback, attempt) {
                 ClaimStatusDecision::FallbackLegacy => return ReplayableOutcome::FallbackLegacy,
                 ClaimStatusDecision::RetryAmbiguousRouteMissing => {
                     last_retryable_error =
                         Some("a peer does not yet support replay of the outstanding claim".into());
                 }
                 ClaimStatusDecision::RetryServerError => {
-                    last_retryable_error =
-                        Some(dispatch_response_error(response).await.to_string());
+                    last_retryable_error = Some(dispatch_response_error(response).to_string());
                 }
                 ClaimStatusDecision::TerminalClientError => {
-                    return ReplayableOutcome::TerminalError(
-                        dispatch_response_error(response).await,
-                    );
+                    return ReplayableOutcome::TerminalError(dispatch_response_error(response));
                 }
-                ClaimStatusDecision::Success => match response.json().await {
+                ClaimStatusDecision::Success => match response.json() {
                     Ok(value) => return ReplayableOutcome::Response(value),
                     Err(error) => {
                         last_retryable_error =
@@ -536,6 +530,7 @@ impl HttpDispatchQueue {
                     client: self.client.clone(),
                     identity: self.worker_identity.clone(),
                     authorizer: self.request_authorizer.clone(),
+                    in_process: self.in_process.clone(),
                 });
             return Ok(());
         }
@@ -565,23 +560,16 @@ async fn send_dispatch_request<T: Serialize + ?Sized>(
     client: &reqwest::Client,
     base_url: &str,
     authorizer: Option<&dyn WorkerRequestAuthorizer>,
+    in_process: Option<&dyn InProcessWorkerTransport>,
     path: &str,
     worker_id: &str,
     body: &T,
-) -> Result<reqwest::Response, DispatchError> {
-    let request = client.post(format!("{base_url}{path}"));
-    let request = if let Some(authorizer) = authorizer {
-        authorizer
-            .authorize("POST", path, worker_id, request)
-            .map_err(DispatchError::Rejected)?
-    } else {
-        request.header("x-awaken-worker-id", worker_id)
-    };
-    request
-        .json(body)
-        .send()
-        .await
-        .map_err(|error| DispatchError::Rejected(format!("dispatch transport: {error}")))
+) -> Result<WorkerHttpResponse, DispatchError> {
+    send_worker_post_json(
+        client, base_url, authorizer, in_process, path, worker_id, None, body,
+    )
+    .await
+    .map_err(|error| DispatchError::Rejected(format!("dispatch transport: {error}")))
 }
 
 #[async_trait]
@@ -771,14 +759,24 @@ impl awaken_dispatch_contract::DispatchClaims for HttpDispatchQueue {
         lease_ms: u64,
         _capabilities: &awaken_credential_contract::CredentialRealizationCapabilities,
     ) -> Result<Option<Claimed>, DispatchError> {
-        if let Some(claimed) = self.claim_with_receipt(None).await? {
-            return Ok(claimed);
+        use std::sync::atomic::Ordering;
+        if !self.replayable_claim_unsupported.load(Ordering::Relaxed) {
+            if let Some(claimed) = self.claim_with_receipt(None).await? {
+                return Ok(claimed);
+            }
+            self.replayable_claim_unsupported
+                .store(true, Ordering::Relaxed);
         }
+        let wait_guard = self
+            .claim_wait_ms
+            .and_then(|_| self.waiting_claim.try_lock().ok());
+        let wait_ms = wait_guard.as_ref().and(self.claim_wait_ms);
         let v = self
             .post(
                 "/v1/worker/dispatch/claim",
                 &ClaimWorkerRequest {
                     identity: Some(self.worker_identity.clone()),
+                    wait_ms,
                 },
                 self.worker_id(),
             )
@@ -796,13 +794,12 @@ impl awaken_dispatch_contract::DispatchClaims for HttpDispatchQueue {
     ) -> Result<Option<Claimed>, DispatchError> {
         let now = awaken_time::mono::now();
         if let Some(wait_ms) = self.claim_wait_ms {
-            let mut last = self.last_retry_probe.lock().await;
+            let last = self.last_retry_probe.lock().await;
             if last.is_some_and(|previous| {
                 now.duration_since(previous) < std::time::Duration::from_millis(wait_ms)
             }) {
                 return Ok(None);
             }
-            *last = Some(now);
         }
         // Retry limit, clock, and lease are control-side policy. The Worker
         // supplies only its authenticated identity and receives an ordinary
@@ -812,11 +809,18 @@ impl awaken_dispatch_contract::DispatchClaims for HttpDispatchQueue {
                 "/v1/worker/dispatch/claim_retry_exhausted",
                 &ClaimWorkerRequest {
                     identity: Some(self.worker_identity.clone()),
+                    wait_ms: None,
                 },
                 self.worker_id(),
             )
             .await?;
         let claimed = self.decode_claimed(&value)?;
+        // Record the throttle timestamp only after a real Coordinator answer so
+        // a transient TCP reset or 5xx never suppresses the next probe for an
+        // entire long-poll interval.
+        if self.claim_wait_ms.is_some() {
+            *self.last_retry_probe.lock().await = Some(awaken_time::mono::now());
+        }
         let _ = lease_ms;
         Ok(claimed)
     }
@@ -1420,6 +1424,8 @@ mod codec_admission_tests {
                     session_activity_admission_required: mode == 3,
                     sandbox: None,
                     assignment: None,
+                    initial_recovery_snapshot: None,
+                    initial_session_directive: None,
                 };
                 serde_json::json!({ "claimed": claimed })
             };

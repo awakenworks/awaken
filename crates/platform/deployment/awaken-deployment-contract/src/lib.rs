@@ -20,6 +20,7 @@
 //! `awaken-store-conformance`.
 
 use async_trait::async_trait;
+use awaken_lease_contract::fence::Epoch;
 mod model;
 mod schedule;
 
@@ -27,11 +28,11 @@ pub use model::{
     AgentSelector, CreateDeploymentCommand, DeploymentAgent, DeploymentLaunch,
     DeploymentLaunchOutcome, DeploymentOutcomeRubric, DeploymentPauseError, DeploymentPauseReason,
     DeploymentRecord, DeploymentRepositoryCheckout, DeploymentResource, DeploymentRunFailure,
-    DeploymentRunRecord, DeploymentRunView, DeploymentSchedule, DeploymentSeedEvent,
-    DeploymentStatus, DeploymentTrigger, DeploymentView, FieldUpdate, MetadataUpdate,
-    UpdateDeploymentCommand,
+    DeploymentRunLease, DeploymentRunRecord, DeploymentRunScope, DeploymentRunView,
+    DeploymentSchedule, DeploymentSeedEvent, DeploymentStatus, DeploymentTrigger, DeploymentView,
+    FieldUpdate, MetadataUpdate, UpdateDeploymentCommand,
 };
-pub use schedule::Cron;
+pub use schedule::{Cron, CronRunPreview};
 
 /// A secret-free Deployment or DeploymentRun lifecycle fact committed in the
 /// same transaction as the aggregate write that caused it. Its stable id is the
@@ -72,6 +73,17 @@ pub enum ScheduledRunClaimOutcome {
     Claimed,
     AlreadyClaimed,
     StaleDeployment,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingRunLeaseOutcome {
+    /// This replica acquired or renewed an exclusive launch lease with the
+    /// returned monotonic fencing epoch.
+    Claimed { fencing_token: Epoch },
+    /// Another replica currently holds an unexpired launch lease on this run.
+    ActiveElsewhere,
+    /// The run is missing or already terminal (`session_id` or `error` set).
+    NotPending,
 }
 
 #[async_trait]
@@ -118,6 +130,36 @@ pub trait DeploymentRepository: Send + Sync {
         run: DeploymentRunView,
         lifecycle: DeploymentLifecycleFact,
     ) -> Result<ScheduledRunClaimOutcome, DeploymentRepositoryError>;
+
+    /// Atomically acquire (or take over after expiry) an exclusive launch lease
+    /// on an existing pending DeploymentRun before invoking the launcher.
+    async fn claim_pending_run_lease(
+        &self,
+        run_id: &str,
+        owner: &str,
+        now_ms: u64,
+        lease_until_ms: u64,
+    ) -> Result<PendingRunLeaseOutcome, DeploymentRepositoryError>;
+
+    /// Release an active pending launch lease held by `(owner, fencing_token)`
+    /// when a transient launch failure leaves the run pending for immediate
+    /// recovery on the next tick.
+    async fn release_pending_run_lease(
+        &self,
+        run_id: &str,
+        owner: &str,
+        fencing_token: Epoch,
+    ) -> Result<(), DeploymentRepositoryError>;
+
+    /// Commit a terminal DeploymentRun update fenced by `(owner, fencing_token)`
+    /// so a stalled replica whose lease expired cannot overwrite a takeover.
+    async fn finish_leased_deployment_run(
+        &self,
+        run: DeploymentRunView,
+        owner: &str,
+        fencing_token: Epoch,
+        lifecycle: Option<DeploymentLifecycleFact>,
+    ) -> Result<DeploymentWriteOutcome, DeploymentRepositoryError>;
 }
 
 /// Coordinator lifecycle command consumed after an Agent is archived.

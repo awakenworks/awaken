@@ -74,6 +74,9 @@ ISOLATED_DEPENDENCIES: dict[str, str] = {
     # The provider SDK (genai and its pinned HTTP client): only the crates that
     # turn a materialized endpoint into an executor link it.
     "awaken-provider-genai": "provider SDK",
+    # The Runtime execution engine: isolated to the dispatch application facade
+    # so SQL/HTTP/registry/transport dispatch crates never link the runtime loop.
+    "awaken-runtime": "runtime execution engine",
     "chacha20poly1305": "AEAD cipher",
     "sqlx": "database driver",
     # SQLx 0.9's facade does not export the transaction/depth manager trait.
@@ -112,6 +115,7 @@ EXTERNAL_PROTOCOLS: dict[str, str] = {
     "managed-agents": "Anthropic Managed Agents API",
     "awaken-http": "Awaken HTTP extensions under /v1/awaken",
     "git-smart-http": "Git Smart-HTTP transfer protocol",
+    "llm-gateway": "Stateless Anthropic Messages and OpenAI Chat/Responses LLM Gateway",
 }
 
 # Crates without a checkable reason when the rule was adopted. Only shrinks.

@@ -729,3 +729,205 @@ async fn s6_s7_settled_assignments_are_revoked_and_the_first_failure_is_kept() {
     );
     assert!(matches!(error.error, TerminalRecoveryError::Projection(_)));
 }
+
+#[tokio::test]
+async fn round_robin_cursor_prevents_poison_head_starvation_beyond_sweep_bound() {
+    // S8 cause-effect regression: MAX_ASSIGNMENTS_PER_RECOVERY_SWEEP (64)
+    // failing historical poison sessions sit ahead of tail session #65.
+    // Sweep 1 hits the sweep bound on poison sessions #00..#63 and advances
+    // the process-local cursor to #63; Sweep 2 starts strictly after #63,
+    // reconciles tail session #64 cleanly, and wraps the cursor back to None.
+    let total = MAX_ASSIGNMENTS_PER_RECOVERY_SWEEP + 1;
+    let ids: Vec<String> = (0..total).map(|i| format!("session-{i:04}")).collect();
+    let id_refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+    let tail_id = ids[total - 1].clone();
+
+    let mut work = VecDeque::with_capacity(MAX_ASSIGNMENTS_PER_RECOVERY_SWEEP);
+    for _ in 0..MAX_ASSIGNMENTS_PER_RECOVERY_SWEEP {
+        work.push_back(Err(SessionRealizationControlFailure::Unavailable(
+            "pruned historical ledger 503".into(),
+        )));
+    }
+    let control = ScriptedControl {
+        claims: claims(&id_refs),
+        work: Mutex::new(work),
+        ..ScriptedControl::default()
+    };
+    let projections = RecordingProjections::default();
+    let mut cursor = None;
+    let boundary_id = ids[MAX_ASSIGNMENTS_PER_RECOVERY_SWEEP - 1].clone();
+
+    // Sweep 1: claims first 64 poison sessions, returns Err, and advances cursor to #0063.
+    let first = recover_terminal_cleanup_assignments_from_cursor(
+        target(),
+        participants(&control, &projections),
+        &mut cursor,
+    )
+    .await;
+    assert!(first.is_err(), "S8 sweep 1 surfaces poison head failure");
+    assert_eq!(
+        cursor,
+        Some(SessionId::from(boundary_id.as_str())),
+        "S8 sweep 1 must advance cursor past the 64th session instead of resetting to None"
+    );
+
+    // Sweep 2: resumes strictly after #0063, reaches & reconciles tail session #0064, wraps to None.
+    let second = recover_terminal_cleanup_assignments_from_cursor(
+        target(),
+        participants(&control, &projections),
+        &mut cursor,
+    )
+    .await
+    .expect("S8 sweep 2 must reach tail session without starvation");
+    assert_eq!(second, 1, "S8 sweep 2 reconciles the 65th tail session");
+    assert_eq!(
+        cursor, None,
+        "S8 sweep 2 wraps cursor to None on exhaustion"
+    );
+    let events = control.events();
+    assert!(
+        events.contains(&format!("claim-after:{boundary_id}")),
+        "S8 sweep 2 must resume strictly after the 64th boundary session"
+    );
+    assert!(
+        events.contains(&format!("work:{tail_id}")),
+        "S8 tail session must be reconciled"
+    );
+}
+
+#[tokio::test]
+async fn round_robin_cursor_retains_progress_when_later_claim_errors() {
+    // S9 cause-effect regression: Sweep 1 claims 2 sessions then Claim #3 fails
+    // with a transient Control error (e.g. Conflict/Unavailable). The cursor
+    // must retain session-b rather than resetting to None so Sweep 2 resumes
+    // strictly after session-b instead of looping forever on head sessions.
+    let mut queue = claims(&["session-a", "session-b"]).into_inner().unwrap();
+    queue.push_back(Err(SessionRealizationControlFailure::Conflict));
+    queue.extend(claims(&["session-c"]).into_inner().unwrap());
+    queue.push_back(Ok(None));
+    let control = ScriptedControl {
+        claims: Mutex::new(queue),
+        ..ScriptedControl::default()
+    };
+    let projections = RecordingProjections::default();
+    let mut cursor = None;
+
+    let first = recover_terminal_cleanup_assignments_from_cursor(
+        target(),
+        participants(&control, &projections),
+        &mut cursor,
+    )
+    .await;
+    assert!(first.is_err(), "S9 sweep 1 surfaces transient claim error");
+    assert_eq!(
+        cursor,
+        Some(SessionId::from("session-b")),
+        "S9 sweep 1 must retain forward cursor progress after claim error"
+    );
+
+    let second = recover_terminal_cleanup_assignments_from_cursor(
+        target(),
+        participants(&control, &projections),
+        &mut cursor,
+    )
+    .await
+    .expect("S9 sweep 2 resumes cleanly after session-b");
+    assert_eq!(second, 1);
+    assert_eq!(cursor, None, "S9 sweep 2 wraps to None on exhaustion");
+    assert!(
+        control.events().contains(&"claim-after:session-b".into()),
+        "S9 sweep 2 must pass session-b as cursor"
+    );
+}
+
+#[tokio::test]
+async fn poison_session_quarantine_suppresses_503_storms_and_self_heals_after_backoff() {
+    // S10 cause-effect & BVA matrix for TerminalCleanupSweepState:
+    //   B1: Failures 1..3 remain unsuppressed (immediate transient retry).
+    //   B2: Failure 4 crosses POISON_QUARANTINE_THRESHOLD -> quarantined=true,
+    //       60s backoff; subsequent sweep skips poison and reconciles healthy tail
+    //       without driving the poison session.
+    //   B3: After backoff expires (now_ms >= retry_after_ms), poison session is
+    //       re-probed once and clears backoff immediately on success (self-heal).
+    //   B4: Pruned-ledger permanent marker quarantines immediately on failure #1
+    //       for 1h; map stays strictly bounded at MAX_POISON_BACKOFF_ENTRIES.
+    let mut state = TerminalCleanupSweepState::default();
+    let poison = SessionId::from("session-00-poison");
+    let healthy = SessionId::from("session-01-healthy");
+    let t0 = 1_000_000u64;
+
+    // B1: Failures 1..3 allow immediate retry (not quarantined yet)
+    for attempt in 1..POISON_QUARANTINE_THRESHOLD {
+        let entry = state.record_failure(&poison, t0, "transient control unavailable");
+        assert_eq!(entry.consecutive_failures, attempt);
+        assert!(!entry.quarantined);
+        assert!(!state.is_suppressed(&poison, t0));
+    }
+
+    // B2: Failure 4 triggers quarantine (60s backoff)
+    let q_entry = state.record_failure(&poison, t0, "transient control unavailable");
+    assert_eq!(q_entry.consecutive_failures, POISON_QUARANTINE_THRESHOLD);
+    assert!(q_entry.quarantined);
+    assert_eq!(q_entry.retry_after_ms, t0 + 60_000);
+    assert!(state.is_suppressed(&poison, t0 + 59_999));
+    assert!(!state.is_suppressed(&poison, t0 + 60_000));
+
+    // Sweep during suppression window skips poison and drives healthy tail cleanly
+    let control = ScriptedControl {
+        claims: claims(&["session-00-poison", "session-01-healthy"]),
+        ..ScriptedControl::default()
+    };
+    let projections = RecordingProjections::default();
+    let recovered = recover_terminal_cleanup_assignments_with_state(
+        target(),
+        participants(&control, &projections),
+        &mut state,
+        t0 + 10_000,
+    )
+    .await
+    .expect("suppressed poison must not fail or starve healthy tail");
+    assert_eq!(recovered, 1);
+    let events = control.events();
+    assert!(
+        !events.contains(&format!("work:{poison}")),
+        "quarantined poison session must not trigger remote work RPC during backoff"
+    );
+    assert!(
+        events.contains(&format!("work:{healthy}")),
+        "healthy tail session must still be reconciled"
+    );
+
+    // B3: Once backoff expires, poison is re-probed and clears quarantine on success
+    let control_after = ScriptedControl {
+        claims: claims(&["session-00-poison"]),
+        ..ScriptedControl::default()
+    };
+    let recovered_after = recover_terminal_cleanup_assignments_with_state(
+        target(),
+        participants(&control_after, &projections),
+        &mut state,
+        t0 + 60_000,
+    )
+    .await
+    .expect("re-probed session heals cleanly once underlying cause resolves");
+    assert_eq!(recovered_after, 1);
+    assert_eq!(state.entry(&poison), None);
+    assert_eq!(state.quarantined_count(), 0);
+
+    // B4: Pruned-ledger marker quarantines immediately on failure #1 for 1h
+    let pruned = SessionId::from("session-pruned");
+    let p_entry = state.record_failure(
+        &pruned,
+        t0,
+        "old Worker Create ledger ConfigMap was not found (pruned or deleted)",
+    );
+    assert!(p_entry.quarantined);
+    assert_eq!(p_entry.retry_after_ms, t0 + 3_600_000);
+
+    // Bounded capacity invariant: inserting MAX + 10 entries never exceeds cap
+    for idx in 0..(MAX_POISON_BACKOFF_ENTRIES + 10) {
+        let sid = SessionId::from(format!("session-cap-{idx:05}"));
+        state.record_failure(&sid, t0 + idx as u64, "transient");
+    }
+    assert!(state.tracked_count() <= MAX_POISON_BACKOFF_ENTRIES);
+}

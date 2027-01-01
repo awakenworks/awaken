@@ -104,7 +104,8 @@ impl WorkerTransport {
         }
     }
 
-    pub(crate) fn is_local_process(&self) -> bool {
+    #[must_use]
+    pub fn is_local_process(&self) -> bool {
         self.local_process_bound
     }
 

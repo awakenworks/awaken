@@ -3684,17 +3684,17 @@ async fn assert_resource_root_cas_rule(index: usize, rule: ResourceCasRule) {
         ResourceCasRule::AttemptConflictOnce => repo.conflict_on_next(2),
         ResourceCasRule::SettlementConflictOnce => repo.conflict_on_next(3),
         ResourceCasRule::AttemptConflictsExhausted => {
-            repo.conflicts_on_next(&[2, 3, 4]);
+            repo.conflicts_on_next(&[2, 3, 4, 5, 6, 7]);
         }
         ResourceCasRule::SettlementConflictsExhausted => {
-            repo.conflicts_on_next(&[3, 4, 5]);
+            repo.conflicts_on_next(&[3, 4, 5, 6, 7, 8]);
         }
         ResourceCasRule::RollbackSettlementConflictOnce => {
             fail_next.store(true, std::sync::atomic::Ordering::SeqCst);
             repo.conflict_on_next(3);
         }
         ResourceCasRule::ConcurrentUnattemptedResourceChange => repo.resource_change_on_next(1),
-        ResourceCasRule::PrepareConflictsExhausted => repo.conflicts_on_next(&[1, 2, 3]),
+        ResourceCasRule::PrepareConflictsExhausted => repo.conflicts_on_next(&[1, 2, 3, 4, 5, 6]),
     }
 
     let result = state

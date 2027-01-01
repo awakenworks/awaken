@@ -1,7 +1,7 @@
 // @formal surface requirement=product.admin_console.console_workflows
 // @formal reason: Setting search reports navigation intent to the existing editor, with no commands.
 import { useState, type RefObject } from "react";
-import { Button, Dialog, useCommandPalette } from "@awaken/ui";
+import { Button, Dialog, useCommandPalette } from "@awaken/ui/core";
 import { Search } from "@awaken/ui/icons";
 import type { AgentConfig, PluginCap } from "../../lib/api/types";
 import { text as uiText, useTranslationUpdates } from "../../i18n";

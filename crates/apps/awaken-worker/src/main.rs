@@ -63,6 +63,14 @@ fn parse_worker_args(mut args: impl Iterator<Item = String>) -> Result<WorkerCli
     Ok(WorkerCliAction::Run { config, server })
 }
 
+struct ObservabilityShutdownGuard;
+
+impl Drop for ObservabilityShutdownGuard {
+    fn drop(&mut self) {
+        awaken_observability::shutdown();
+    }
+}
+
 async fn run() -> Result<(), String> {
     let (config, server) = match parse_worker_args(std::env::args().skip(1))? {
         WorkerCliAction::Help => {
@@ -77,14 +85,13 @@ async fn run() -> Result<(), String> {
         awaken_worker::PodIdentity::installed(),
     )?;
     awaken_observability::init(&deployment.observability);
-    let result = deployment
+    let _observability_shutdown = ObservabilityShutdownGuard;
+    deployment
         .build()
         .await?
         .run_until_shutdown()
         .await
-        .map_err(|error| error.to_string());
-    awaken_observability::shutdown();
-    result
+        .map_err(|error| error.to_string())
 }
 
 #[cfg(test)]

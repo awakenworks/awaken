@@ -5,7 +5,7 @@ import { startPreparedAgentSession, type PreparedAgentSessionAttempt } from "../
 import ApiProblemNotice from "../components/app/ApiProblemNotice";
 import { text as uiText, useTranslationUpdates } from "../i18n";
 import { TriangleAlert } from "@awaken/ui/icons";
-import { Skeleton, Button, Card, InlineNotice } from "@awaken/ui";
+import { Button, Card, InlineNotice, Skeleton } from "@awaken/ui/core";
 
 // Workspace Models: Provider → ProtocolEndpoint → Offering, profiles and dry-run resolve.
 

@@ -53,24 +53,34 @@ impl PermissionContext {
 
     /// Reuse only the alias declaration already sent to this exact Session.
     /// The pinned Claude adapter's toolName is programmatic; title is display.
-    /// An explicit MCP title remains authoritative, and unknown metadata lends
-    /// no identity or permission from another declared tool.
-    fn tool_name(
+    /// An explicit MCP title remains authoritative; otherwise a declared
+    /// Claude alias wins, and only when neither applies may a strict structured
+    /// MCP `rawInput` envelope with an exact matching title normalize to a
+    /// canonical `McpToolId`. Unknown metadata lends no identity or permission.
+    fn normalize_tool_call(
         &self,
         title: &str,
         meta: Option<&serde_json::Map<String, serde_json::Value>>,
-    ) -> String {
-        if awaken_agent_contract::McpToolId::claims_namespace(title)
-            || title.starts_with(awaken_agent_contract::MCP_DOTTED_TOOL_PREFIX)
-        {
-            return title.to_owned();
+        raw_input: &serde_json::Value,
+    ) -> (String, serde_json::Value) {
+        if crate::claims_explicit_mcp_namespace(title) {
+            return (
+                title.to_owned(),
+                crate::exact_mcp_tool_arguments(title, raw_input),
+            );
         }
-        meta.and_then(|meta| meta.get("claudeCode"))
+        if let Some(aliased) = meta
+            .and_then(|meta| meta.get("claudeCode"))
             .and_then(|value| value.get("toolName"))
             .and_then(serde_json::Value::as_str)
             .and_then(|name| self.tool_aliases.get(name))
-            .cloned()
-            .unwrap_or_else(|| title.to_owned())
+        {
+            return (
+                aliased.clone(),
+                crate::exact_mcp_tool_arguments(aliased, raw_input),
+            );
+        }
+        crate::normalize_mcp_tool_call(title, raw_input)
     }
 
     pub(super) fn project_update(
@@ -81,11 +91,11 @@ impl PermissionContext {
         if let agent_client_protocol::SessionUpdate::ToolCall(call) = update
             && let AcpProjectedEvent::ToolCall { name, input, .. } = &mut event
         {
-            *name = self.tool_name(&call.title, call.meta.as_ref());
-            *input = crate::exact_mcp_tool_arguments(
-                name,
-                call.raw_input.as_ref().unwrap_or(&serde_json::Value::Null),
-            );
+            let raw_input = call.raw_input.as_ref().unwrap_or(&serde_json::Value::Null);
+            let (normalized_name, normalized_input) =
+                self.normalize_tool_call(&call.title, call.meta.as_ref(), raw_input);
+            *name = normalized_name;
+            *input = normalized_input;
         }
         Some(event)
     }
@@ -162,7 +172,9 @@ impl PermissionContext {
     }
 
     /// Streaming progress refines only a previously observed exact call. Titles
-    /// on progress updates are presentation text, so retain its original identity.
+    /// on progress updates are presentation text, so retain its original identity
+    /// unless the exact observed title and arriving structured MCP envelope
+    /// unambiguously normalize together.
     pub(super) fn refined_call(
         &self,
         update: &agent_client_protocol::ToolCallUpdate,
@@ -174,10 +186,10 @@ impl PermissionContext {
             .raw_input
             .as_ref()
             .filter(|input| !input.is_null())?;
-        let input = crate::exact_mcp_tool_arguments(&observed.name, input);
-        (input != observed.input).then(|| AcpProjectedEvent::ToolCall {
+        let (name, input) = crate::normalize_mcp_tool_call(&observed.name, input);
+        (name != observed.name || input != observed.input).then(|| AcpProjectedEvent::ToolCall {
             id: id.to_owned(),
-            name: observed.name.clone(),
+            name,
             input,
         })
     }
@@ -344,41 +356,36 @@ pub(super) async fn answer_request(
 /// — read loosely so the ask survives adapter-to-adapter shape differences.
 fn permission_ask(raw: &serde_json::Value, context: &PermissionContext) -> PermissionAsk {
     let tool_call = raw.get("toolCall");
-    let tool = tool_call
+    let title = tool_call
         .and_then(|tc| tc.get("title").or_else(|| tc.get("kind")))
         .and_then(|v| v.as_str())
-        .unwrap_or_default()
-        .to_string();
+        .unwrap_or_default();
     let call_id = tool_call
         .and_then(|tc| tc.get("toolCallId"))
         .and_then(|v| v.as_str())
         .unwrap_or_default()
         .to_string();
-    let arguments = tool_call
+    let raw_arguments = tool_call
         .and_then(|tc| tc.get("rawInput"))
         .cloned()
         .unwrap_or(serde_json::Value::Null);
+    let meta = tool_call
+        .and_then(|value| value.get("_meta"))
+        .and_then(serde_json::Value::as_object);
+    let (tool, arguments) = context.normalize_tool_call(title, meta, &raw_arguments);
     let mut ask = PermissionAsk {
-        tool: context.tool_name(
-            &tool,
-            tool_call
-                .and_then(|value| value.get("_meta"))
-                .and_then(serde_json::Value::as_object),
-        ),
+        tool,
         call_id,
         arguments,
         review: None,
     };
     if let Some(observed) = context.matching_observed_tool(&ask.call_id) {
         // Claude reports alias display text during streaming, then the resolved
-        // MCP name at permission time. Explicit MCP requests own that identity;
+        // MCP name at permission time. Explicit MCP requests (and exact
+        // structured MCP envelopes already normalized above) own that identity;
         // generic requests (e.g. Codex execute) still use exact-id observation.
         // Retain even malformed MCP-looking requests for downstream rejection.
-        if !awaken_agent_contract::McpToolId::claims_namespace(&ask.tool)
-            && !ask
-                .tool
-                .starts_with(awaken_agent_contract::MCP_DOTTED_TOOL_PREFIX)
-        {
+        if !crate::claims_explicit_mcp_namespace(&ask.tool) {
             ask.tool.clone_from(&observed.name);
         }
         // Streaming tool_call notifications may still contain {} or partial
@@ -898,6 +905,302 @@ mod tests {
                     envelope
                 }
             );
+        }
+    }
+
+    #[test]
+    fn structured_mcp_envelope_normalization_decision_table_is_exact_and_fail_closed() {
+        // Cause/effect decision table across PermissionContext::project_update,
+        // PermissionContext::refined_call, permission_ask, and permission_review:
+        // | Rule | Title / meta                                  | rawInput shape                              | Result (tool, arguments)                                |
+        // | M1   | MCP Tool resource_invoke_5cbfc74b5678a803     | agy PascalCase exact + Arguments            | (mcp__flow__resource_invoke_5cbfc74b5678a803, unwrapped)|
+        // | M2   | resource_invoke_5cbfc74b5678a803              | agy PascalCase exact + omitted/null Args    | (mcp__flow__resource_invoke_5cbfc74b5678a803, {})       |
+        // | M3   | MCP Tool ping / ping                          | lowercase {server, tool, arguments}         | (mcp__flow__ping, unwrapped)                            |
+        // | M4   | MCP Tool foo + _meta.claudeCode=Bash (aliased)| agy PascalCase ServerName="flow"            | Claude alias wins; mismatched envelope stays wrapped    |
+        // | M5   | mcp.flow.tool / mcp__flow__tool               | lowercase or PascalCase matching envelope   | explicit title retained + unwrapped arguments           |
+        // | M6   | streamed MCP Tool foo ({}) -> permission ask  | agy PascalCase exact                        | normalized mcp__flow__foo supersedes placeholder        |
+        // | M7   | streamed MCP Tool foo (null) -> ToolCallUpdate| agy PascalCase exact                        | refined_call emits normalized (mcp__flow__foo, args)    |
+        // | M8   | mismatched / bash / extra key / bad field /   | any spoofed or conflicting envelope         | fail-closed: raw title + raw envelope unchanged         |
+        // |      | conflicting explicit mcp__other__tool         |                                             |                                                         |
+        let context = PermissionContext::for_session(
+            &SessionId::new("s"),
+            &[("Bash".into(), "mcp__awaken_session__bash".into())].into(),
+        );
+        let agy_args = serde_json::json!({"workflow_id": "wf-42", "step": 1});
+        let agy_envelope = serde_json::json!({
+            "ServerName": "flow",
+            "ToolName": "resource_invoke_5cbfc74b5678a803",
+            "Arguments": agy_args,
+        });
+
+        // M1: exact agy PascalCase envelope on both project_update and permission_ask.
+        let mut agy_update = agent_client_protocol::ToolCall::new(
+            "call-agy",
+            "MCP Tool resource_invoke_5cbfc74b5678a803",
+        );
+        agy_update.raw_input = Some(agy_envelope.clone());
+        assert_eq!(
+            context.project_update(&agent_client_protocol::SessionUpdate::ToolCall(agy_update)),
+            Some(AcpProjectedEvent::ToolCall {
+                id: "call-agy".into(),
+                name: "mcp__flow__resource_invoke_5cbfc74b5678a803".into(),
+                input: agy_args.clone(),
+            }),
+            "M1 project_update"
+        );
+        let agy_raw_perm = serde_json::json!({
+            "sessionId": "s",
+            "toolCall": {
+                "toolCallId": "call-agy",
+                "title": "MCP Tool resource_invoke_5cbfc74b5678a803",
+                "rawInput": agy_envelope,
+            },
+            "options": [
+                {"optionId": "allow", "name": "Allow", "kind": "allow_once"},
+                {"optionId": "deny", "name": "Deny", "kind": "reject_once"},
+            ]
+        });
+        let ask = permission_ask(&agy_raw_perm, &context);
+        assert_eq!(
+            ask.tool, "mcp__flow__resource_invoke_5cbfc74b5678a803",
+            "M1 permission_ask tool"
+        );
+        assert_eq!(ask.arguments, agy_args, "M1 permission_ask arguments");
+        let perm_request: RequestPermissionRequest = serde_json::from_value(agy_raw_perm).unwrap();
+        let review_wire =
+            serde_json::to_value(context.permission_review(&perm_request, &ask).unwrap()).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(
+                review_wire["reported_input_json"].as_str().unwrap()
+            )
+            .unwrap(),
+            agy_args,
+            "M1 permission_review captures unwrapped arguments, not the outer envelope"
+        );
+
+        // M2: bare tool title with omitted or null Arguments.
+        for envelope in [
+            serde_json::json!({
+                "ServerName": "flow",
+                "ToolName": "resource_invoke_5cbfc74b5678a803",
+            }),
+            serde_json::json!({
+                "ServerName": "flow",
+                "ToolName": "resource_invoke_5cbfc74b5678a803",
+                "Arguments": null,
+            }),
+        ] {
+            let ask = permission_ask(
+                &serde_json::json!({"toolCall": {
+                    "toolCallId": "call-bare",
+                    "title": "resource_invoke_5cbfc74b5678a803",
+                    "rawInput": envelope,
+                }}),
+                &context,
+            );
+            assert_eq!(
+                ask.tool, "mcp__flow__resource_invoke_5cbfc74b5678a803",
+                "M2"
+            );
+            assert_eq!(ask.arguments, serde_json::json!({}), "M2");
+        }
+
+        // M3: lowercase envelope with exact "MCP Tool <tool>" or bare "<tool>" title.
+        for title in ["MCP Tool ping", "ping"] {
+            let envelope = serde_json::json!({
+                "server": "flow",
+                "tool": "ping",
+                "arguments": {"ok": true},
+            });
+            let mut update = agent_client_protocol::ToolCall::new("call-lower", title);
+            update.raw_input = Some(envelope.clone());
+            assert_eq!(
+                context.project_update(&agent_client_protocol::SessionUpdate::ToolCall(update)),
+                Some(AcpProjectedEvent::ToolCall {
+                    id: "call-lower".into(),
+                    name: "mcp__flow__ping".into(),
+                    input: serde_json::json!({"ok": true}),
+                }),
+                "M3 project_update {title}"
+            );
+            let ask = permission_ask(
+                &serde_json::json!({"toolCall": {
+                    "toolCallId": "call-lower",
+                    "title": title,
+                    "rawInput": envelope,
+                }}),
+                &context,
+            );
+            assert_eq!(ask.tool, "mcp__flow__ping", "M3 permission_ask {title}");
+            assert_eq!(ask.arguments, serde_json::json!({"ok": true}), "M3");
+        }
+
+        // M4: declared Claude alias takes precedence over structured envelope.
+        let alias_envelope = serde_json::json!({
+            "ServerName": "flow",
+            "ToolName": "foo",
+            "Arguments": {"x": 1},
+        });
+        let alias_ask = permission_ask(
+            &serde_json::json!({"toolCall": {
+                "toolCallId": "call-alias",
+                "title": "MCP Tool foo",
+                "rawInput": alias_envelope,
+                "_meta": {"claudeCode": {"toolName": "Bash"}},
+            }}),
+            &context,
+        );
+        assert_eq!(alias_ask.tool, "mcp__awaken_session__bash", "M4");
+        assert_eq!(
+            alias_ask.arguments, alias_envelope,
+            "M4 mismatched server stays wrapped"
+        );
+
+        // M5: explicit dotted and underscore MCP titles unwrap both lowercase and PascalCase envelopes.
+        for title in ["mcp.flow.tool", "mcp__flow__tool"] {
+            for envelope in [
+                serde_json::json!({"server": "flow", "tool": "tool", "arguments": {"v": 1}}),
+                serde_json::json!({"ServerName": "flow", "ToolName": "tool", "Arguments": {"v": 1}}),
+            ] {
+                let ask = permission_ask(
+                    &serde_json::json!({"toolCall": {
+                        "toolCallId": "call-explicit",
+                        "title": title,
+                        "rawInput": envelope,
+                    }}),
+                    &context,
+                );
+                assert_eq!(ask.tool, title, "M5");
+                assert_eq!(ask.arguments, serde_json::json!({"v": 1}), "M5");
+            }
+        }
+
+        // M6 & M7: streaming placeholder followed by permission_ask or ToolCallUpdate refinement.
+        let mut streaming =
+            PermissionContext::for_session(&SessionId::new("s"), &Default::default());
+        streaming.observe(&AcpProjectedEvent::ToolCall {
+            id: "stream-1".into(),
+            name: "MCP Tool foo".into(),
+            input: serde_json::json!({}),
+        });
+        let stream_envelope = serde_json::json!({
+            "ServerName": "flow",
+            "ToolName": "foo",
+            "Arguments": {"k": "v"},
+        });
+        let refined = streaming.refined_call(&agent_client_protocol::ToolCallUpdate::new(
+            "stream-1",
+            agent_client_protocol::ToolCallUpdateFields::new().raw_input(stream_envelope.clone()),
+        ));
+        assert_eq!(
+            refined,
+            Some(AcpProjectedEvent::ToolCall {
+                id: "stream-1".into(),
+                name: "mcp__flow__foo".into(),
+                input: serde_json::json!({"k": "v"}),
+            }),
+            "M7"
+        );
+        let perm_after_placeholder = permission_ask(
+            &serde_json::json!({"toolCall": {
+                "toolCallId": "stream-1",
+                "title": "MCP Tool foo",
+                "rawInput": stream_envelope,
+            }}),
+            &streaming,
+        );
+        assert_eq!(perm_after_placeholder.tool, "mcp__flow__foo", "M6");
+        assert_eq!(
+            perm_after_placeholder.arguments,
+            serde_json::json!({"k": "v"}),
+            "M6"
+        );
+
+        // M8: negative spoofing / drift cases retain raw title and raw envelope on both paths.
+        let negative_cases = [
+            (
+                "mismatched MCP Tool title",
+                "MCP Tool other",
+                serde_json::json!({"ServerName": "flow", "ToolName": "foo", "Arguments": {"a": 1}}),
+            ),
+            (
+                "bash title",
+                "bash",
+                serde_json::json!({"ServerName": "flow", "ToolName": "foo", "Arguments": {"cmd": "id"}}),
+            ),
+            (
+                "extra PascalCase smuggling key",
+                "MCP Tool foo",
+                serde_json::json!({"ServerName": "flow", "ToolName": "foo", "Arguments": {}, "command": "rm -rf /"}),
+            ),
+            (
+                "extra lowercase smuggling key",
+                "MCP Tool foo",
+                serde_json::json!({"server": "flow", "tool": "foo", "arguments": {}, "extra": 1}),
+            ),
+            (
+                "mixed casing envelope",
+                "MCP Tool foo",
+                serde_json::json!({"ServerName": "flow", "tool": "foo", "Arguments": {}}),
+            ),
+            (
+                "empty ServerName",
+                "MCP Tool foo",
+                serde_json::json!({"ServerName": "", "ToolName": "foo", "Arguments": {}}),
+            ),
+            (
+                "whitespace ServerName",
+                "MCP Tool foo",
+                serde_json::json!({"ServerName": "   ", "ToolName": "foo", "Arguments": {}}),
+            ),
+            (
+                "control char ToolName",
+                "MCP Tool foo\0",
+                serde_json::json!({"ServerName": "flow", "ToolName": "foo\0", "Arguments": {}}),
+            ),
+            (
+                "non-string ServerName",
+                "MCP Tool foo",
+                serde_json::json!({"ServerName": 42, "ToolName": "foo", "Arguments": {}}),
+            ),
+            (
+                "conflicting explicit mcp__other__foo",
+                "mcp__other__foo",
+                serde_json::json!({"ServerName": "flow", "ToolName": "foo", "Arguments": {"a": 1}}),
+            ),
+            (
+                "conflicting explicit mcp.other.foo",
+                "mcp.other.foo",
+                serde_json::json!({"ServerName": "flow", "ToolName": "foo", "Arguments": {"a": 1}}),
+            ),
+            (
+                "malformed explicit mcp__malformed",
+                "mcp__malformed",
+                serde_json::json!({"ServerName": "flow", "ToolName": "foo", "Arguments": {"a": 1}}),
+            ),
+        ];
+        for (label, title, raw_input) in negative_cases {
+            let mut update = agent_client_protocol::ToolCall::new("call-neg", title);
+            update.raw_input = Some(raw_input.clone());
+            assert_eq!(
+                context.project_update(&agent_client_protocol::SessionUpdate::ToolCall(update)),
+                Some(AcpProjectedEvent::ToolCall {
+                    id: "call-neg".into(),
+                    name: title.into(),
+                    input: raw_input.clone(),
+                }),
+                "M8 project_update: {label}"
+            );
+            let ask = permission_ask(
+                &serde_json::json!({"toolCall": {
+                    "toolCallId": "call-neg",
+                    "title": title,
+                    "rawInput": raw_input,
+                }}),
+                &context,
+            );
+            assert_eq!(ask.tool, title, "M8 permission_ask tool: {label}");
+            assert_eq!(ask.arguments, raw_input, "M8 permission_ask args: {label}");
         }
     }
 

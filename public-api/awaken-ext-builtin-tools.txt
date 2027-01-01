@@ -10,12 +10,27 @@ pub awaken_ext_builtin_tools::AgentMessageTarget::ExistingThread
 pub awaken_ext_builtin_tools::AgentMessageTarget::ExistingThread::session_thread_id: alloc::string::String
 pub awaken_ext_builtin_tools::AgentMessageTarget::Spawn
 pub awaken_ext_builtin_tools::AgentMessageTarget::Spawn::agent_id: alloc::string::String
+pub enum awaken_ext_builtin_tools::ContentScreeningDecision
+pub awaken_ext_builtin_tools::ContentScreeningDecision::Allow
+pub awaken_ext_builtin_tools::ContentScreeningDecision::Annotate
+pub awaken_ext_builtin_tools::ContentScreeningDecision::Annotate::sanitized_text: alloc::string::String
+pub awaken_ext_builtin_tools::ContentScreeningDecision::Annotate::signals: alloc::vec::Vec<awaken_ext_builtin_tools::WebContentSafetySignal>
+pub awaken_ext_builtin_tools::ContentScreeningDecision::Block
+pub awaken_ext_builtin_tools::ContentScreeningDecision::Block::reason_code: alloc::string::String
+pub awaken_ext_builtin_tools::ContentScreeningDecision::Block::signals: alloc::vec::Vec<awaken_ext_builtin_tools::WebContentSafetySignal>
+pub awaken_ext_builtin_tools::ContentScreeningDecision::Redact
+pub awaken_ext_builtin_tools::ContentScreeningDecision::Redact::sanitized_text: alloc::string::String
+pub awaken_ext_builtin_tools::ContentScreeningDecision::Redact::signals: alloc::vec::Vec<awaken_ext_builtin_tools::WebContentSafetySignal>
 pub enum awaken_ext_builtin_tools::ManagedWebRouteError
 pub awaken_ext_builtin_tools::ManagedWebRouteError::Forbidden
 pub awaken_ext_builtin_tools::ManagedWebRouteError::Invalid
 pub awaken_ext_builtin_tools::ManagedWebRouteError::Unavailable
 impl core::fmt::Display for awaken_ext_builtin_tools::ManagedWebRouteError
 pub fn awaken_ext_builtin_tools::ManagedWebRouteError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub enum awaken_ext_builtin_tools::NativeDomainEnforcement
+pub awaken_ext_builtin_tools::NativeDomainEnforcement::AllowAndBlock
+pub awaken_ext_builtin_tools::NativeDomainEnforcement::AllowOnly
+pub awaken_ext_builtin_tools::NativeDomainEnforcement::None
 pub enum awaken_ext_builtin_tools::ReadOutput
 pub awaken_ext_builtin_tools::ReadOutput::Image
 pub awaken_ext_builtin_tools::ReadOutput::Image::data: alloc::string::String
@@ -26,15 +41,61 @@ pub enum awaken_ext_builtin_tools::Toolset
 pub awaken_ext_builtin_tools::Toolset::Coordination
 pub awaken_ext_builtin_tools::Toolset::Delegation
 pub awaken_ext_builtin_tools::Toolset::Hand
+pub enum awaken_ext_builtin_tools::WebContentSafetyCategory
+pub awaken_ext_builtin_tools::WebContentSafetyCategory::CredentialOrSecretLeak
+pub awaken_ext_builtin_tools::WebContentSafetyCategory::HiddenTextOrUnicodeSmuggling
+pub awaken_ext_builtin_tools::WebContentSafetyCategory::PolicyBlockedContent
+pub awaken_ext_builtin_tools::WebContentSafetyCategory::PromptInjectionAttempt
+pub enum awaken_ext_builtin_tools::WebContentSafetyMode
+pub awaken_ext_builtin_tools::WebContentSafetyMode::Annotate
+pub awaken_ext_builtin_tools::WebContentSafetyMode::Block
+pub awaken_ext_builtin_tools::WebContentSafetyMode::Off
+pub awaken_ext_builtin_tools::WebContentSafetyMode::Redact
+pub enum awaken_ext_builtin_tools::WebContentSafetySeverity
+pub awaken_ext_builtin_tools::WebContentSafetySeverity::High
+pub awaken_ext_builtin_tools::WebContentSafetySeverity::Low
+pub awaken_ext_builtin_tools::WebContentSafetySeverity::Medium
+pub enum awaken_ext_builtin_tools::WebFallbackReason
+pub awaken_ext_builtin_tools::WebFallbackReason::ApprovalGateRequired
+pub awaken_ext_builtin_tools::WebFallbackReason::ContentSafetyGuardRequired
+pub awaken_ext_builtin_tools::WebFallbackReason::DomainPolicyNotEnforceableNatively
+pub awaken_ext_builtin_tools::WebFallbackReason::MaxContentTokensNotSupportedNatively
+pub awaken_ext_builtin_tools::WebFallbackReason::ModelLacksNativeCapability
+pub awaken_ext_builtin_tools::WebFallbackReason::ModelLacksNativeCapability::api_dialect: alloc::string::String
+pub awaken_ext_builtin_tools::WebFallbackReason::ModelLacksNativeCapability::provider_kind: alloc::string::String
+pub awaken_ext_builtin_tools::WebFallbackReason::NoActiveModelRoute
+pub awaken_ext_builtin_tools::WebFallbackReason::PreferNativeDisabled
+pub awaken_ext_builtin_tools::WebFallbackReason::UrlSourcesGuardRequired
+pub awaken_ext_builtin_tools::WebFallbackReason::UserLocationNotSupportedNatively
+pub enum awaken_ext_builtin_tools::WebFetchExtractMode
+pub awaken_ext_builtin_tools::WebFetchExtractMode::Auto
+pub awaken_ext_builtin_tools::WebFetchExtractMode::Markdown
+pub awaken_ext_builtin_tools::WebFetchExtractMode::Raw
+pub awaken_ext_builtin_tools::WebFetchExtractMode::Text
+pub enum awaken_ext_builtin_tools::WebRoutingDecision
+pub awaken_ext_builtin_tools::WebRoutingDecision::HostFallback
+pub awaken_ext_builtin_tools::WebRoutingDecision::HostFallback::reason: awaken_ext_builtin_tools::WebFallbackReason
+pub awaken_ext_builtin_tools::WebRoutingDecision::ProviderNative
+pub awaken_ext_builtin_tools::WebRoutingDecision::ProviderNative::projection: awaken_runtime_contract::resolved::ProviderServerTool
+pub awaken_ext_builtin_tools::WebRoutingDecision::ProviderNative::provider_server_id: &'static str
 pub enum awaken_ext_builtin_tools::WebSearchCredentialRequirement
 pub awaken_ext_builtin_tools::WebSearchCredentialRequirement::Exact(awaken_agent_contract::credential::usage::CredentialUsage)
 pub awaken_ext_builtin_tools::WebSearchCredentialRequirement::None
+pub awaken_ext_builtin_tools::WebSearchCredentialRequirement::Optional(awaken_agent_contract::credential::usage::CredentialUsage)
 pub enum awaken_ext_builtin_tools::WebSearchRegistryError
 pub awaken_ext_builtin_tools::WebSearchRegistryError::DuplicateProvider(alloc::string::String)
 pub awaken_ext_builtin_tools::WebSearchRegistryError::InvalidDescriptor
 impl core::error::Error for awaken_ext_builtin_tools::WebSearchRegistryError
 impl core::fmt::Display for awaken_ext_builtin_tools::WebSearchRegistryError
 pub fn awaken_ext_builtin_tools::WebSearchRegistryError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub struct awaken_ext_builtin_tools::ActiveModelRoute
+pub awaken_ext_builtin_tools::ActiveModelRoute::api_dialect: alloc::string::String
+pub awaken_ext_builtin_tools::ActiveModelRoute::provider_kind: alloc::string::String
+pub awaken_ext_builtin_tools::ActiveModelRoute::requires_approval: bool
+impl awaken_ext_builtin_tools::ActiveModelRoute
+pub fn awaken_ext_builtin_tools::ActiveModelRoute::from_candidate(&awaken_runtime_contract::resolved::ResolvedModelCandidate, bool) -> core::option::Option<Self>
+pub fn awaken_ext_builtin_tools::ActiveModelRoute::new(impl core::convert::Into<alloc::string::String>, impl core::convert::Into<alloc::string::String>) -> Self
+pub const fn awaken_ext_builtin_tools::ActiveModelRoute::with_requires_approval(self, bool) -> Self
 pub struct awaken_ext_builtin_tools::AgentListRequest
 pub awaken_ext_builtin_tools::AgentListRequest::source_run_id: alloc::string::String
 pub awaken_ext_builtin_tools::AgentListRequest::source_thread_id: alloc::string::String
@@ -55,15 +116,39 @@ pub awaken_ext_builtin_tools::AgentRosterEntry::name: alloc::string::String
 pub struct awaken_ext_builtin_tools::AgentRunArgs
 pub awaken_ext_builtin_tools::AgentRunArgs::agent_id: alloc::string::String
 pub awaken_ext_builtin_tools::AgentRunArgs::input: alloc::string::String
+pub struct awaken_ext_builtin_tools::AutoFetchProviderOverrides
+pub awaken_ext_builtin_tools::AutoFetchProviderOverrides::openrouter: core::option::Option<awaken_runtime_contract::resolved::OpenRouterWebFetchParameters>
+pub struct awaken_ext_builtin_tools::AutoSearchProviderOverrides
+pub awaken_ext_builtin_tools::AutoSearchProviderOverrides::openai: core::option::Option<awaken_ext_builtin_tools::OpenAiWebSearchOverrides>
+pub awaken_ext_builtin_tools::AutoSearchProviderOverrides::openrouter: core::option::Option<awaken_runtime_contract::resolved::OpenRouterWebSearchParameters>
+pub struct awaken_ext_builtin_tools::AutoWebFetchOptions
+pub awaken_ext_builtin_tools::AutoWebFetchOptions::prefer_provider_native: bool
+pub awaken_ext_builtin_tools::AutoWebFetchOptions::provider_overrides: awaken_ext_builtin_tools::AutoFetchProviderOverrides
+impl core::default::Default for awaken_ext_builtin_tools::AutoWebFetchOptions
+pub fn awaken_ext_builtin_tools::AutoWebFetchOptions::default() -> Self
+pub struct awaken_ext_builtin_tools::AutoWebSearchOptions
+pub awaken_ext_builtin_tools::AutoWebSearchOptions::prefer_provider_native: bool
+pub awaken_ext_builtin_tools::AutoWebSearchOptions::provider_overrides: awaken_ext_builtin_tools::AutoSearchProviderOverrides
+impl core::default::Default for awaken_ext_builtin_tools::AutoWebSearchOptions
+pub fn awaken_ext_builtin_tools::AutoWebSearchOptions::default() -> Self
 pub struct awaken_ext_builtin_tools::AuxiliaryAgentInput
 pub awaken_ext_builtin_tools::AuxiliaryAgentInput::agent_id: alloc::string::String
 pub awaken_ext_builtin_tools::AuxiliaryAgentInput::seed: alloc::vec::Vec<awaken_agent_contract::agent::message::Message>
 pub struct awaken_ext_builtin_tools::AwakenDirectFetchProvider
+impl awaken_ext_builtin_tools::AwakenDirectFetchProvider
+pub fn awaken_ext_builtin_tools::AwakenDirectFetchProvider::new() -> Self
+pub fn awaken_ext_builtin_tools::AwakenDirectFetchProvider::with_js_render_fallback(self, alloc::sync::Arc<dyn awaken_ext_builtin_tools::WebFetchProvider>) -> Self
+pub fn awaken_ext_builtin_tools::AwakenDirectFetchProvider::with_limits(awaken_outbound_http::web_fetch::WebFetchLimits) -> Self
 impl awaken_ext_builtin_tools::WebFetchProvider for awaken_ext_builtin_tools::AwakenDirectFetchProvider
 pub fn awaken_ext_builtin_tools::AwakenDirectFetchProvider::descriptor(&self) -> awaken_ext_builtin_tools::WebFetchProviderDescriptor
 pub fn awaken_ext_builtin_tools::AwakenDirectFetchProvider::enforces_domain_filter(&self) -> bool
 pub fn awaken_ext_builtin_tools::AwakenDirectFetchProvider::fetch<'life0, 'life1, 'life2, 'async_trait>(&'life0 self, awaken_ext_builtin_tools::WebFetchRequest, core::option::Option<&'life1 awaken_agent_contract::credential::outbound::Credential>, &'life2 [awaken_web_policy_contract::configuration::WebDomainFilter]) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<alloc::string::String, awaken_tool_contract::tool::ToolError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait
+pub fn awaken_ext_builtin_tools::AwakenDirectFetchProvider::try_fetch_extracted<'life0, 'life1, 'life2, 'life3, 'async_trait>(&'life0 self, &'life1 awaken_ext_builtin_tools::WebFetchRequest, core::option::Option<&'life2 awaken_agent_contract::credential::outbound::Credential>, &'life3 [awaken_web_policy_contract::configuration::WebDomainFilter]) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<core::option::Option<awaken_ext_builtin_tools::ExtractedWebContent>, awaken_tool_contract::tool::ToolError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait, 'life3: 'async_trait
 pub fn awaken_ext_builtin_tools::AwakenDirectFetchProvider::validate_options(&self, &serde_json::value::Value) -> core::result::Result<(), alloc::string::String>
+impl core::default::Default for awaken_ext_builtin_tools::AwakenDirectFetchProvider
+pub fn awaken_ext_builtin_tools::AwakenDirectFetchProvider::default() -> Self
+impl core::fmt::Debug for awaken_ext_builtin_tools::AwakenDirectFetchProvider
+pub fn awaken_ext_builtin_tools::AwakenDirectFetchProvider::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct awaken_ext_builtin_tools::BashArgs
 pub awaken_ext_builtin_tools::BashArgs::command: alloc::string::String
 pub awaken_ext_builtin_tools::BashArgs::restart: bool
@@ -77,6 +162,12 @@ pub type awaken_ext_builtin_tools::BashTool::Output = alloc::string::String
 pub const awaken_ext_builtin_tools::BashTool::DESCRIPTION: &'static str
 pub const awaken_ext_builtin_tools::BashTool::ID: &'static str
 pub fn awaken_ext_builtin_tools::BashTool::call<'life0, 'async_trait>(&'life0 self, awaken_ext_builtin_tools::BashArgs) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<alloc::string::String, awaken_tool_contract::tool::ToolError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
+pub fn awaken_ext_builtin_tools::BashTool::concurrency(&self, &awaken_ext_builtin_tools::BashArgs) -> awaken_tool_contract::tool::ToolConcurrency
+pub struct awaken_ext_builtin_tools::BochaSearchProvider
+impl awaken_ext_builtin_tools::WebSearchProvider for awaken_ext_builtin_tools::BochaSearchProvider
+pub fn awaken_ext_builtin_tools::BochaSearchProvider::descriptor(&self) -> awaken_ext_builtin_tools::WebSearchProviderDescriptor
+pub fn awaken_ext_builtin_tools::BochaSearchProvider::search<'life0, 'life1, 'async_trait>(&'life0 self, awaken_ext_builtin_tools::WebSearchRequest, core::option::Option<&'life1 awaken_agent_contract::credential::outbound::Credential>) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<alloc::vec::Vec<awaken_ext_builtin_tools::WebSearchResult>, awaken_tool_contract::tool::ToolError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn awaken_ext_builtin_tools::BochaSearchProvider::validate_options(&self, &serde_json::value::Value) -> core::result::Result<(), alloc::string::String>
 pub struct awaken_ext_builtin_tools::BraveSearchProvider
 impl awaken_ext_builtin_tools::WebSearchProvider for awaken_ext_builtin_tools::BraveSearchProvider
 pub fn awaken_ext_builtin_tools::BraveSearchProvider::descriptor(&self) -> awaken_ext_builtin_tools::WebSearchProviderDescriptor
@@ -87,6 +178,16 @@ impl awaken_ext_builtin_tools::BuiltinTool
 pub const fn awaken_ext_builtin_tools::BuiltinTool::descriptor(&self) -> &awaken_runtime_contract::resolved::ToolDescriptor
 pub fn awaken_ext_builtin_tools::BuiltinTool::into_descriptor(self) -> awaken_runtime_contract::resolved::ToolDescriptor
 pub const fn awaken_ext_builtin_tools::BuiltinTool::toolset(&self) -> awaken_ext_builtin_tools::Toolset
+pub struct awaken_ext_builtin_tools::CodingToolset
+impl awaken_ext_builtin_tools::CodingToolset
+pub fn awaken_ext_builtin_tools::CodingToolset::descriptors(&self) -> alloc::vec::Vec<awaken_runtime_contract::resolved::ToolDescriptor>
+pub fn awaken_ext_builtin_tools::CodingToolset::in_workdir(impl core::convert::Into<std::path::PathBuf>) -> Self
+pub fn awaken_ext_builtin_tools::CodingToolset::tool_executor(&self) -> alloc::sync::Arc<awaken_tool_contract::tool::RawToolRegistry>
+pub fn awaken_ext_builtin_tools::CodingToolset::tools(&self) -> &[alloc::sync::Arc<dyn awaken_tool_contract::tool::RawTool>]
+pub fn awaken_ext_builtin_tools::CodingToolset::with_context(awaken_ext_builtin_tools::HandToolContext) -> Self
+pub struct awaken_ext_builtin_tools::DefaultWebContentScreener
+impl awaken_ext_builtin_tools::WebContentScreener for awaken_ext_builtin_tools::DefaultWebContentScreener
+pub fn awaken_ext_builtin_tools::DefaultWebContentScreener::screen<'life0, 'life1, 'life2, 'async_trait>(&'life0 self, &'life1 awaken_ext_builtin_tools::WebContentScreeningInput<'life2>) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<awaken_ext_builtin_tools::ContentScreeningDecision, awaken_tool_contract::tool::ToolError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait
 pub struct awaken_ext_builtin_tools::DuckDuckGoProvider
 impl awaken_ext_builtin_tools::WebSearchProvider for awaken_ext_builtin_tools::DuckDuckGoProvider
 pub fn awaken_ext_builtin_tools::DuckDuckGoProvider::descriptor(&self) -> awaken_ext_builtin_tools::WebSearchProviderDescriptor
@@ -106,6 +207,15 @@ pub type awaken_ext_builtin_tools::EditTool::Output = alloc::string::String
 pub const awaken_ext_builtin_tools::EditTool::DESCRIPTION: &'static str
 pub const awaken_ext_builtin_tools::EditTool::ID: &'static str
 pub fn awaken_ext_builtin_tools::EditTool::call<'life0, 'async_trait>(&'life0 self, awaken_ext_builtin_tools::EditArgs) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<alloc::string::String, awaken_tool_contract::tool::ToolError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
+pub fn awaken_ext_builtin_tools::EditTool::concurrency(&self, &awaken_ext_builtin_tools::EditArgs) -> awaken_tool_contract::tool::ToolConcurrency
+pub struct awaken_ext_builtin_tools::ExtractedWebContent
+pub awaken_ext_builtin_tools::ExtractedWebContent::format_label: &'static str
+pub awaken_ext_builtin_tools::ExtractedWebContent::hidden_elements_stripped: usize
+pub awaken_ext_builtin_tools::ExtractedWebContent::js_shell_detected: bool
+pub awaken_ext_builtin_tools::ExtractedWebContent::media_type: alloc::string::String
+pub awaken_ext_builtin_tools::ExtractedWebContent::text: alloc::string::String
+pub awaken_ext_builtin_tools::ExtractedWebContent::title: core::option::Option<alloc::string::String>
+pub awaken_ext_builtin_tools::ExtractedWebContent::was_html_converted: bool
 pub struct awaken_ext_builtin_tools::GlobArgs
 pub awaken_ext_builtin_tools::GlobArgs::path: core::option::Option<alloc::string::String>
 pub awaken_ext_builtin_tools::GlobArgs::pattern: alloc::string::String
@@ -162,6 +272,7 @@ impl awaken_ext_builtin_tools::WebFetchProvider for awaken_ext_builtin_tools::Ma
 pub fn awaken_ext_builtin_tools::ManagedGatewayWebProvider::descriptor(&self) -> awaken_ext_builtin_tools::WebFetchProviderDescriptor
 pub fn awaken_ext_builtin_tools::ManagedGatewayWebProvider::enforces_domain_filter(&self) -> bool
 pub fn awaken_ext_builtin_tools::ManagedGatewayWebProvider::fetch<'life0, 'life1, 'life2, 'async_trait>(&'life0 self, awaken_ext_builtin_tools::WebFetchRequest, core::option::Option<&'life1 awaken_agent_contract::credential::outbound::Credential>, &'life2 [awaken_web_policy_contract::configuration::WebDomainFilter]) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<alloc::string::String, awaken_tool_contract::tool::ToolError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait
+pub fn awaken_ext_builtin_tools::ManagedGatewayWebProvider::try_fetch_extracted<'life0, 'life1, 'life2, 'life3, 'async_trait>(&'life0 self, &'life1 awaken_ext_builtin_tools::WebFetchRequest, core::option::Option<&'life2 awaken_agent_contract::credential::outbound::Credential>, &'life3 [awaken_web_policy_contract::configuration::WebDomainFilter]) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<core::option::Option<awaken_ext_builtin_tools::ExtractedWebContent>, awaken_tool_contract::tool::ToolError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait, 'life3: 'async_trait
 pub fn awaken_ext_builtin_tools::ManagedGatewayWebProvider::validate_options(&self, &serde_json::value::Value) -> core::result::Result<(), alloc::string::String>
 impl awaken_ext_builtin_tools::WebSearchProvider for awaken_ext_builtin_tools::ManagedGatewayWebProvider
 pub fn awaken_ext_builtin_tools::ManagedGatewayWebProvider::descriptor(&self) -> awaken_ext_builtin_tools::WebSearchProviderDescriptor
@@ -171,6 +282,20 @@ pub struct awaken_ext_builtin_tools::ManagedWebGatewayEndpoint
 pub awaken_ext_builtin_tools::ManagedWebGatewayEndpoint::gateway_base_url: alloc::string::String
 pub awaken_ext_builtin_tools::ManagedWebGatewayEndpoint::lease_token: awaken_agent_contract::secret::RedactedString
 pub awaken_ext_builtin_tools::ManagedWebGatewayEndpoint::route_ref: alloc::string::String
+pub struct awaken_ext_builtin_tools::NativeWebCapabilities
+pub awaken_ext_builtin_tools::NativeWebCapabilities::approval_gate_per_call: bool
+pub awaken_ext_builtin_tools::NativeWebCapabilities::content_safety_screener: bool
+pub awaken_ext_builtin_tools::NativeWebCapabilities::fetch_domains: awaken_ext_builtin_tools::NativeDomainEnforcement
+pub awaken_ext_builtin_tools::NativeWebCapabilities::max_content_tokens: bool
+pub awaken_ext_builtin_tools::NativeWebCapabilities::provider_server_id: &'static str
+pub awaken_ext_builtin_tools::NativeWebCapabilities::search_domains: awaken_ext_builtin_tools::NativeDomainEnforcement
+pub awaken_ext_builtin_tools::NativeWebCapabilities::url_sources: bool
+pub awaken_ext_builtin_tools::NativeWebCapabilities::user_location: bool
+pub awaken_ext_builtin_tools::NativeWebCapabilities::web_fetch: bool
+pub awaken_ext_builtin_tools::NativeWebCapabilities::web_search: bool
+pub struct awaken_ext_builtin_tools::OpenAiWebSearchOverrides
+pub awaken_ext_builtin_tools::OpenAiWebSearchOverrides::external_web_access: core::option::Option<bool>
+pub awaken_ext_builtin_tools::OpenAiWebSearchOverrides::search_context_size: core::option::Option<awaken_runtime_contract::resolved::OpenRouterSearchContextSize>
 pub struct awaken_ext_builtin_tools::ReadArgs
 pub awaken_ext_builtin_tools::ReadArgs::path: alloc::string::String
 pub awaken_ext_builtin_tools::ReadArgs::view_range: core::option::Option<[i64; 2]>
@@ -186,6 +311,11 @@ pub type awaken_ext_builtin_tools::ReadTool::Output = awaken_ext_builtin_tools::
 pub const awaken_ext_builtin_tools::ReadTool::DESCRIPTION: &'static str
 pub const awaken_ext_builtin_tools::ReadTool::ID: &'static str
 pub fn awaken_ext_builtin_tools::ReadTool::call<'life0, 'async_trait>(&'life0 self, awaken_ext_builtin_tools::ReadArgs) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<awaken_ext_builtin_tools::ReadOutput, awaken_tool_contract::tool::ToolError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
+pub struct awaken_ext_builtin_tools::SearxngSearchProvider
+impl awaken_ext_builtin_tools::WebSearchProvider for awaken_ext_builtin_tools::SearxngSearchProvider
+pub fn awaken_ext_builtin_tools::SearxngSearchProvider::descriptor(&self) -> awaken_ext_builtin_tools::WebSearchProviderDescriptor
+pub fn awaken_ext_builtin_tools::SearxngSearchProvider::search<'life0, 'life1, 'async_trait>(&'life0 self, awaken_ext_builtin_tools::WebSearchRequest, core::option::Option<&'life1 awaken_agent_contract::credential::outbound::Credential>) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<alloc::vec::Vec<awaken_ext_builtin_tools::WebSearchResult>, awaken_tool_contract::tool::ToolError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn awaken_ext_builtin_tools::SearxngSearchProvider::validate_options(&self, &serde_json::value::Value) -> core::result::Result<(), alloc::string::String>
 pub struct awaken_ext_builtin_tools::SendMessageArgs
 pub awaken_ext_builtin_tools::SendMessageArgs::agent_id: core::option::Option<alloc::string::String>
 pub awaken_ext_builtin_tools::SendMessageArgs::message: alloc::string::String
@@ -202,14 +332,39 @@ pub const awaken_ext_builtin_tools::SendMessageTool::DESCRIPTION: &'static str
 pub const awaken_ext_builtin_tools::SendMessageTool::ID: &'static str
 pub fn awaken_ext_builtin_tools::SendMessageTool::call<'life0, 'async_trait>(&'life0 self, Self::Args) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<Self::Output, awaken_tool_contract::tool::ToolError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
 pub fn awaken_ext_builtin_tools::SendMessageTool::recovery_capability(&self) -> awaken_tool_contract::tool::ToolRecoveryCapability
+pub struct awaken_ext_builtin_tools::SerperSearchProvider
+impl awaken_ext_builtin_tools::WebSearchProvider for awaken_ext_builtin_tools::SerperSearchProvider
+pub fn awaken_ext_builtin_tools::SerperSearchProvider::descriptor(&self) -> awaken_ext_builtin_tools::WebSearchProviderDescriptor
+pub fn awaken_ext_builtin_tools::SerperSearchProvider::search<'life0, 'life1, 'async_trait>(&'life0 self, awaken_ext_builtin_tools::WebSearchRequest, core::option::Option<&'life1 awaken_agent_contract::credential::outbound::Credential>) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<alloc::vec::Vec<awaken_ext_builtin_tools::WebSearchResult>, awaken_tool_contract::tool::ToolError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn awaken_ext_builtin_tools::SerperSearchProvider::validate_options(&self, &serde_json::value::Value) -> core::result::Result<(), alloc::string::String>
+pub struct awaken_ext_builtin_tools::TavilySearchProvider
+impl awaken_ext_builtin_tools::WebSearchProvider for awaken_ext_builtin_tools::TavilySearchProvider
+pub fn awaken_ext_builtin_tools::TavilySearchProvider::descriptor(&self) -> awaken_ext_builtin_tools::WebSearchProviderDescriptor
+pub fn awaken_ext_builtin_tools::TavilySearchProvider::search<'life0, 'life1, 'async_trait>(&'life0 self, awaken_ext_builtin_tools::WebSearchRequest, core::option::Option<&'life1 awaken_agent_contract::credential::outbound::Credential>) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<alloc::vec::Vec<awaken_ext_builtin_tools::WebSearchResult>, awaken_tool_contract::tool::ToolError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn awaken_ext_builtin_tools::TavilySearchProvider::validate_options(&self, &serde_json::value::Value) -> core::result::Result<(), alloc::string::String>
+pub struct awaken_ext_builtin_tools::WebContentSafetySignal
+pub awaken_ext_builtin_tools::WebContentSafetySignal::category: awaken_ext_builtin_tools::WebContentSafetyCategory
+pub awaken_ext_builtin_tools::WebContentSafetySignal::pattern_id: alloc::string::String
+pub awaken_ext_builtin_tools::WebContentSafetySignal::severity: awaken_ext_builtin_tools::WebContentSafetySeverity
+pub awaken_ext_builtin_tools::WebContentSafetySignal::summary: alloc::string::String
+pub struct awaken_ext_builtin_tools::WebContentScreeningInput<'a>
+pub awaken_ext_builtin_tools::WebContentScreeningInput::content_type: core::option::Option<&'a str>
+pub awaken_ext_builtin_tools::WebContentScreeningInput::hidden_elements_stripped: usize
+pub awaken_ext_builtin_tools::WebContentScreeningInput::mode: awaken_ext_builtin_tools::WebContentSafetyMode
+pub awaken_ext_builtin_tools::WebContentScreeningInput::text: &'a str
+pub awaken_ext_builtin_tools::WebContentScreeningInput::url: &'a str
 pub struct awaken_ext_builtin_tools::WebFetchArgs
 pub awaken_ext_builtin_tools::WebFetchArgs::url: alloc::string::String
 pub struct awaken_ext_builtin_tools::WebFetchPlugin
 impl awaken_ext_builtin_tools::WebFetchPlugin
 pub fn awaken_ext_builtin_tools::WebFetchPlugin::configured_tool(&self, core::option::Option<&serde_json::value::Value>) -> core::result::Result<(awaken_runtime_contract::resolved::ToolDescriptor, alloc::sync::Arc<dyn awaken_tool_contract::tool::RawTool>), awaken_runtime_contract::plugin::contributions::PluginConfigError>
+pub fn awaken_ext_builtin_tools::WebFetchPlugin::decide_auto_route(&self, core::option::Option<&serde_json::value::Value>) -> core::result::Result<core::option::Option<awaken_ext_builtin_tools::WebRoutingDecision>, awaken_runtime_contract::plugin::contributions::PluginConfigError>
 pub fn awaken_ext_builtin_tools::WebFetchPlugin::default_config() -> serde_json::value::Value
 pub fn awaken_ext_builtin_tools::WebFetchPlugin::new(awaken_ext_builtin_tools::WebSearchProviderRegistry, core::option::Option<alloc::sync::Arc<dyn awaken_ext_builtin_tools::WebSearchCredentialResolver>>) -> Self
 pub fn awaken_ext_builtin_tools::WebFetchPlugin::validate_config(&self, core::option::Option<&serde_json::value::Value>) -> core::result::Result<(), awaken_runtime_contract::plugin::contributions::PluginConfigError>
+pub fn awaken_ext_builtin_tools::WebFetchPlugin::with_active_model_route(self, core::option::Option<awaken_ext_builtin_tools::ActiveModelRoute>) -> Self
+pub fn awaken_ext_builtin_tools::WebFetchPlugin::with_content_screener(self, alloc::sync::Arc<dyn awaken_ext_builtin_tools::WebContentScreener>) -> Self
+pub fn awaken_ext_builtin_tools::WebFetchPlugin::with_default_safety_mode(self, awaken_ext_builtin_tools::WebContentSafetyMode) -> Self
 pub fn awaken_ext_builtin_tools::WebFetchPlugin::with_execution_configuration(self, core::option::Option<awaken_web_policy_contract::configuration::WebFetchExecutionConfiguration>) -> Self
 pub fn awaken_ext_builtin_tools::WebFetchPlugin::with_inherited_execution_configuration(self, core::option::Option<awaken_web_policy_contract::configuration::WebFetchExecutionConfiguration>, &awaken_agent_contract::toolset::InheritedToolsets) -> core::result::Result<Self, alloc::string::String>
 pub fn awaken_ext_builtin_tools::WebFetchPlugin::with_tool_source_catalogue(self, &[awaken_runtime_contract::resolved::ToolDescriptor]) -> Self
@@ -242,8 +397,10 @@ pub awaken_ext_builtin_tools::WebSearchConfig::provider_id: alloc::string::Strin
 pub struct awaken_ext_builtin_tools::WebSearchPlugin
 impl awaken_ext_builtin_tools::WebSearchPlugin
 pub fn awaken_ext_builtin_tools::WebSearchPlugin::configured_tool(&self, core::option::Option<&serde_json::value::Value>) -> core::result::Result<(awaken_runtime_contract::resolved::ToolDescriptor, alloc::sync::Arc<dyn awaken_tool_contract::tool::RawTool>), awaken_runtime_contract::plugin::contributions::PluginConfigError>
+pub fn awaken_ext_builtin_tools::WebSearchPlugin::decide_auto_route(&self, core::option::Option<&serde_json::value::Value>) -> core::result::Result<core::option::Option<awaken_ext_builtin_tools::WebRoutingDecision>, awaken_runtime_contract::plugin::contributions::PluginConfigError>
 pub fn awaken_ext_builtin_tools::WebSearchPlugin::new(awaken_ext_builtin_tools::WebSearchProviderRegistry, core::option::Option<alloc::sync::Arc<dyn awaken_ext_builtin_tools::WebSearchCredentialResolver>>) -> Self
 pub fn awaken_ext_builtin_tools::WebSearchPlugin::validate_config(&self, core::option::Option<&serde_json::value::Value>) -> core::result::Result<(), awaken_runtime_contract::plugin::contributions::PluginConfigError>
+pub fn awaken_ext_builtin_tools::WebSearchPlugin::with_active_model_route(self, core::option::Option<awaken_ext_builtin_tools::ActiveModelRoute>) -> Self
 pub fn awaken_ext_builtin_tools::WebSearchPlugin::with_execution_configuration(self, core::option::Option<awaken_web_policy_contract::configuration::WebSearchExecutionConfiguration>) -> Self
 pub fn awaken_ext_builtin_tools::WebSearchPlugin::with_inherited_execution_configuration(self, core::option::Option<awaken_web_policy_contract::configuration::WebSearchExecutionConfiguration>, &awaken_agent_contract::toolset::InheritedToolsets) -> core::result::Result<Self, alloc::string::String>
 impl awaken_runtime_contract::plugin::contributions::Plugin for awaken_ext_builtin_tools::WebSearchPlugin
@@ -269,6 +426,7 @@ pub fn awaken_ext_builtin_tools::WebSearchProviderRegistry::server_builtins() ->
 pub fn awaken_ext_builtin_tools::WebSearchProviderRegistry::try_new(impl core::iter::traits::collect::IntoIterator<Item = alloc::sync::Arc<dyn awaken_ext_builtin_tools::WebSearchProvider>>) -> core::result::Result<Self, awaken_ext_builtin_tools::WebSearchRegistryError>
 pub struct awaken_ext_builtin_tools::WebSearchRequest
 pub awaken_ext_builtin_tools::WebSearchRequest::count: usize
+pub awaken_ext_builtin_tools::WebSearchRequest::domain_filters: alloc::vec::Vec<awaken_web_policy_contract::configuration::WebDomainFilter>
 pub awaken_ext_builtin_tools::WebSearchRequest::options: serde_json::value::Value
 pub awaken_ext_builtin_tools::WebSearchRequest::query: alloc::string::String
 pub awaken_ext_builtin_tools::WebSearchRequest::user_location: core::option::Option<awaken_web_policy_contract::configuration::WebSearchUserLocation>
@@ -291,12 +449,16 @@ pub type awaken_ext_builtin_tools::WriteTool::Output = alloc::string::String
 pub const awaken_ext_builtin_tools::WriteTool::DESCRIPTION: &'static str
 pub const awaken_ext_builtin_tools::WriteTool::ID: &'static str
 pub fn awaken_ext_builtin_tools::WriteTool::call<'life0, 'async_trait>(&'life0 self, awaken_ext_builtin_tools::WriteArgs) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<alloc::string::String, awaken_tool_contract::tool::ToolError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
+pub fn awaken_ext_builtin_tools::WriteTool::concurrency(&self, &awaken_ext_builtin_tools::WriteArgs) -> awaken_tool_contract::tool::ToolConcurrency
 pub const awaken_ext_builtin_tools::AGENT_RUN: &str
 pub const awaken_ext_builtin_tools::ANTHROPIC_PROVIDER_ID: &str
+pub const awaken_ext_builtin_tools::AUTO_PROVIDER_ID: &str
 pub const awaken_ext_builtin_tools::AUXILIARY_AGENT: &str
 pub const awaken_ext_builtin_tools::AWAKEN_CLOUD_PROVIDER_ID: &str
 pub const awaken_ext_builtin_tools::AWAKEN_DIRECT_PROVIDER_ID: &str
+pub const awaken_ext_builtin_tools::BOCHA_PROVIDER_ID: &str
 pub const awaken_ext_builtin_tools::BRAVE_PROVIDER_ID: &str
+pub const awaken_ext_builtin_tools::CODING_HAND_TOOL_IDS: &[&str]
 pub const awaken_ext_builtin_tools::DEEPSEEK_ANTHROPIC_PROVIDER_ID: &str
 pub const awaken_ext_builtin_tools::DEEPSEEK_RESPONSES_PROVIDER_ID: &str
 pub const awaken_ext_builtin_tools::DUCKDUCKGO_PROVIDER_ID: &str
@@ -304,7 +466,10 @@ pub const awaken_ext_builtin_tools::GEMINI_PROVIDER_ID: &str
 pub const awaken_ext_builtin_tools::LIST_AGENTS: &str
 pub const awaken_ext_builtin_tools::OPENAI_PROVIDER_ID: &str
 pub const awaken_ext_builtin_tools::OPENROUTER_PROVIDER_ID: &str
+pub const awaken_ext_builtin_tools::SEARXNG_PROVIDER_ID: &str
 pub const awaken_ext_builtin_tools::SEND_MESSAGE: &str
+pub const awaken_ext_builtin_tools::SERPER_PROVIDER_ID: &str
+pub const awaken_ext_builtin_tools::TAVILY_PROVIDER_ID: &str
 pub const awaken_ext_builtin_tools::VERTEX_PROVIDER_ID: &str
 pub const awaken_ext_builtin_tools::WEB_FETCH_PLUGIN_ID: &str
 pub const awaken_ext_builtin_tools::WEB_FETCH_TOOL_ID: &str
@@ -315,20 +480,27 @@ pub fn awaken_ext_builtin_tools::AgentCoordinator::list_agents<'life0, 'async_tr
 pub fn awaken_ext_builtin_tools::AgentCoordinator::send_message<'life0, 'async_trait>(&'life0 self, awaken_ext_builtin_tools::AgentMessageRequest) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<awaken_ext_builtin_tools::AgentMessageReceipt, awaken_tool_contract::tool::ToolError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
 pub trait awaken_ext_builtin_tools::ManagedWebRouteResolver: core::marker::Send + core::marker::Sync
 pub fn awaken_ext_builtin_tools::ManagedWebRouteResolver::resolve<'life0, 'life1, 'life2, 'life3, 'async_trait>(&'life0 self, &'life1 awaken_tool_contract::tool::ToolOperationContext, &'life2 str, &'life3 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<awaken_ext_builtin_tools::ManagedWebGatewayEndpoint, awaken_ext_builtin_tools::ManagedWebRouteError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait, 'life3: 'async_trait
+pub trait awaken_ext_builtin_tools::WebContentScreener: core::marker::Send + core::marker::Sync
+pub fn awaken_ext_builtin_tools::WebContentScreener::screen<'life0, 'life1, 'life2, 'async_trait>(&'life0 self, &'life1 awaken_ext_builtin_tools::WebContentScreeningInput<'life2>) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<awaken_ext_builtin_tools::ContentScreeningDecision, awaken_tool_contract::tool::ToolError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait
+impl awaken_ext_builtin_tools::WebContentScreener for awaken_ext_builtin_tools::DefaultWebContentScreener
+pub fn awaken_ext_builtin_tools::DefaultWebContentScreener::screen<'life0, 'life1, 'life2, 'async_trait>(&'life0 self, &'life1 awaken_ext_builtin_tools::WebContentScreeningInput<'life2>) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<awaken_ext_builtin_tools::ContentScreeningDecision, awaken_tool_contract::tool::ToolError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait
 pub trait awaken_ext_builtin_tools::WebFetchProvider: core::marker::Send + core::marker::Sync
 pub fn awaken_ext_builtin_tools::WebFetchProvider::descriptor(&self) -> awaken_ext_builtin_tools::WebFetchProviderDescriptor
 pub fn awaken_ext_builtin_tools::WebFetchProvider::enforces_domain_filter(&self) -> bool
 pub fn awaken_ext_builtin_tools::WebFetchProvider::fetch<'life0, 'life1, 'life2, 'async_trait>(&'life0 self, awaken_ext_builtin_tools::WebFetchRequest, core::option::Option<&'life1 awaken_agent_contract::credential::outbound::Credential>, &'life2 [awaken_web_policy_contract::configuration::WebDomainFilter]) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<alloc::string::String, awaken_tool_contract::tool::ToolError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait
+pub fn awaken_ext_builtin_tools::WebFetchProvider::try_fetch_extracted<'life0, 'life1, 'life2, 'life3, 'async_trait>(&'life0 self, &'life1 awaken_ext_builtin_tools::WebFetchRequest, core::option::Option<&'life2 awaken_agent_contract::credential::outbound::Credential>, &'life3 [awaken_web_policy_contract::configuration::WebDomainFilter]) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<core::option::Option<awaken_ext_builtin_tools::ExtractedWebContent>, awaken_tool_contract::tool::ToolError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait, 'life3: 'async_trait
 pub fn awaken_ext_builtin_tools::WebFetchProvider::validate_options(&self, &serde_json::value::Value) -> core::result::Result<(), alloc::string::String>
 impl awaken_ext_builtin_tools::WebFetchProvider for awaken_ext_builtin_tools::AwakenDirectFetchProvider
 pub fn awaken_ext_builtin_tools::AwakenDirectFetchProvider::descriptor(&self) -> awaken_ext_builtin_tools::WebFetchProviderDescriptor
 pub fn awaken_ext_builtin_tools::AwakenDirectFetchProvider::enforces_domain_filter(&self) -> bool
 pub fn awaken_ext_builtin_tools::AwakenDirectFetchProvider::fetch<'life0, 'life1, 'life2, 'async_trait>(&'life0 self, awaken_ext_builtin_tools::WebFetchRequest, core::option::Option<&'life1 awaken_agent_contract::credential::outbound::Credential>, &'life2 [awaken_web_policy_contract::configuration::WebDomainFilter]) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<alloc::string::String, awaken_tool_contract::tool::ToolError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait
+pub fn awaken_ext_builtin_tools::AwakenDirectFetchProvider::try_fetch_extracted<'life0, 'life1, 'life2, 'life3, 'async_trait>(&'life0 self, &'life1 awaken_ext_builtin_tools::WebFetchRequest, core::option::Option<&'life2 awaken_agent_contract::credential::outbound::Credential>, &'life3 [awaken_web_policy_contract::configuration::WebDomainFilter]) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<core::option::Option<awaken_ext_builtin_tools::ExtractedWebContent>, awaken_tool_contract::tool::ToolError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait, 'life3: 'async_trait
 pub fn awaken_ext_builtin_tools::AwakenDirectFetchProvider::validate_options(&self, &serde_json::value::Value) -> core::result::Result<(), alloc::string::String>
 impl awaken_ext_builtin_tools::WebFetchProvider for awaken_ext_builtin_tools::ManagedGatewayWebProvider
 pub fn awaken_ext_builtin_tools::ManagedGatewayWebProvider::descriptor(&self) -> awaken_ext_builtin_tools::WebFetchProviderDescriptor
 pub fn awaken_ext_builtin_tools::ManagedGatewayWebProvider::enforces_domain_filter(&self) -> bool
 pub fn awaken_ext_builtin_tools::ManagedGatewayWebProvider::fetch<'life0, 'life1, 'life2, 'async_trait>(&'life0 self, awaken_ext_builtin_tools::WebFetchRequest, core::option::Option<&'life1 awaken_agent_contract::credential::outbound::Credential>, &'life2 [awaken_web_policy_contract::configuration::WebDomainFilter]) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<alloc::string::String, awaken_tool_contract::tool::ToolError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait
+pub fn awaken_ext_builtin_tools::ManagedGatewayWebProvider::try_fetch_extracted<'life0, 'life1, 'life2, 'life3, 'async_trait>(&'life0 self, &'life1 awaken_ext_builtin_tools::WebFetchRequest, core::option::Option<&'life2 awaken_agent_contract::credential::outbound::Credential>, &'life3 [awaken_web_policy_contract::configuration::WebDomainFilter]) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<core::option::Option<awaken_ext_builtin_tools::ExtractedWebContent>, awaken_tool_contract::tool::ToolError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait, 'life3: 'async_trait
 pub fn awaken_ext_builtin_tools::ManagedGatewayWebProvider::validate_options(&self, &serde_json::value::Value) -> core::result::Result<(), alloc::string::String>
 pub trait awaken_ext_builtin_tools::WebSearchCredentialResolver: core::marker::Send + core::marker::Sync
 pub fn awaken_ext_builtin_tools::WebSearchCredentialResolver::resolve<'life0, 'life1, 'life2, 'async_trait>(&'life0 self, &'life1 awaken_agent_contract::credential::reference::CredentialAccess, &'life2 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<awaken_agent_contract::credential::outbound::Credential, alloc::string::String>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait
@@ -336,6 +508,10 @@ pub trait awaken_ext_builtin_tools::WebSearchProvider: core::marker::Send + core
 pub fn awaken_ext_builtin_tools::WebSearchProvider::descriptor(&self) -> awaken_ext_builtin_tools::WebSearchProviderDescriptor
 pub fn awaken_ext_builtin_tools::WebSearchProvider::search<'life0, 'life1, 'async_trait>(&'life0 self, awaken_ext_builtin_tools::WebSearchRequest, core::option::Option<&'life1 awaken_agent_contract::credential::outbound::Credential>) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<alloc::vec::Vec<awaken_ext_builtin_tools::WebSearchResult>, awaken_tool_contract::tool::ToolError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
 pub fn awaken_ext_builtin_tools::WebSearchProvider::validate_options(&self, &serde_json::value::Value) -> core::result::Result<(), alloc::string::String>
+impl awaken_ext_builtin_tools::WebSearchProvider for awaken_ext_builtin_tools::BochaSearchProvider
+pub fn awaken_ext_builtin_tools::BochaSearchProvider::descriptor(&self) -> awaken_ext_builtin_tools::WebSearchProviderDescriptor
+pub fn awaken_ext_builtin_tools::BochaSearchProvider::search<'life0, 'life1, 'async_trait>(&'life0 self, awaken_ext_builtin_tools::WebSearchRequest, core::option::Option<&'life1 awaken_agent_contract::credential::outbound::Credential>) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<alloc::vec::Vec<awaken_ext_builtin_tools::WebSearchResult>, awaken_tool_contract::tool::ToolError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn awaken_ext_builtin_tools::BochaSearchProvider::validate_options(&self, &serde_json::value::Value) -> core::result::Result<(), alloc::string::String>
 impl awaken_ext_builtin_tools::WebSearchProvider for awaken_ext_builtin_tools::BraveSearchProvider
 pub fn awaken_ext_builtin_tools::BraveSearchProvider::descriptor(&self) -> awaken_ext_builtin_tools::WebSearchProviderDescriptor
 pub fn awaken_ext_builtin_tools::BraveSearchProvider::search<'life0, 'life1, 'async_trait>(&'life0 self, awaken_ext_builtin_tools::WebSearchRequest, core::option::Option<&'life1 awaken_agent_contract::credential::outbound::Credential>) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<alloc::vec::Vec<awaken_ext_builtin_tools::WebSearchResult>, awaken_tool_contract::tool::ToolError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
@@ -348,12 +524,28 @@ impl awaken_ext_builtin_tools::WebSearchProvider for awaken_ext_builtin_tools::M
 pub fn awaken_ext_builtin_tools::ManagedGatewayWebProvider::descriptor(&self) -> awaken_ext_builtin_tools::WebSearchProviderDescriptor
 pub fn awaken_ext_builtin_tools::ManagedGatewayWebProvider::search<'life0, 'life1, 'async_trait>(&'life0 self, awaken_ext_builtin_tools::WebSearchRequest, core::option::Option<&'life1 awaken_agent_contract::credential::outbound::Credential>) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<alloc::vec::Vec<awaken_ext_builtin_tools::WebSearchResult>, awaken_tool_contract::tool::ToolError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
 pub fn awaken_ext_builtin_tools::ManagedGatewayWebProvider::validate_options(&self, &serde_json::value::Value) -> core::result::Result<(), alloc::string::String>
+impl awaken_ext_builtin_tools::WebSearchProvider for awaken_ext_builtin_tools::SearxngSearchProvider
+pub fn awaken_ext_builtin_tools::SearxngSearchProvider::descriptor(&self) -> awaken_ext_builtin_tools::WebSearchProviderDescriptor
+pub fn awaken_ext_builtin_tools::SearxngSearchProvider::search<'life0, 'life1, 'async_trait>(&'life0 self, awaken_ext_builtin_tools::WebSearchRequest, core::option::Option<&'life1 awaken_agent_contract::credential::outbound::Credential>) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<alloc::vec::Vec<awaken_ext_builtin_tools::WebSearchResult>, awaken_tool_contract::tool::ToolError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn awaken_ext_builtin_tools::SearxngSearchProvider::validate_options(&self, &serde_json::value::Value) -> core::result::Result<(), alloc::string::String>
+impl awaken_ext_builtin_tools::WebSearchProvider for awaken_ext_builtin_tools::SerperSearchProvider
+pub fn awaken_ext_builtin_tools::SerperSearchProvider::descriptor(&self) -> awaken_ext_builtin_tools::WebSearchProviderDescriptor
+pub fn awaken_ext_builtin_tools::SerperSearchProvider::search<'life0, 'life1, 'async_trait>(&'life0 self, awaken_ext_builtin_tools::WebSearchRequest, core::option::Option<&'life1 awaken_agent_contract::credential::outbound::Credential>) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<alloc::vec::Vec<awaken_ext_builtin_tools::WebSearchResult>, awaken_tool_contract::tool::ToolError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn awaken_ext_builtin_tools::SerperSearchProvider::validate_options(&self, &serde_json::value::Value) -> core::result::Result<(), alloc::string::String>
+impl awaken_ext_builtin_tools::WebSearchProvider for awaken_ext_builtin_tools::TavilySearchProvider
+pub fn awaken_ext_builtin_tools::TavilySearchProvider::descriptor(&self) -> awaken_ext_builtin_tools::WebSearchProviderDescriptor
+pub fn awaken_ext_builtin_tools::TavilySearchProvider::search<'life0, 'life1, 'async_trait>(&'life0 self, awaken_ext_builtin_tools::WebSearchRequest, core::option::Option<&'life1 awaken_agent_contract::credential::outbound::Credential>) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<alloc::vec::Vec<awaken_ext_builtin_tools::WebSearchResult>, awaken_tool_contract::tool::ToolError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn awaken_ext_builtin_tools::TavilySearchProvider::validate_options(&self, &serde_json::value::Value) -> core::result::Result<(), alloc::string::String>
 pub fn awaken_ext_builtin_tools::all_hand_tools() -> alloc::vec::Vec<alloc::sync::Arc<dyn awaken_tool_contract::tool::RawTool>>
 pub fn awaken_ext_builtin_tools::all_hand_tools_in(awaken_ext_builtin_tools::HandToolContext) -> alloc::vec::Vec<alloc::sync::Arc<dyn awaken_tool_contract::tool::RawTool>>
 pub fn awaken_ext_builtin_tools::builtin_tools() -> alloc::vec::Vec<awaken_ext_builtin_tools::BuiltinTool>
 pub fn awaken_ext_builtin_tools::coordination_tools(alloc::sync::Arc<dyn awaken_ext_builtin_tools::AgentCoordinator>) -> alloc::vec::Vec<alloc::sync::Arc<dyn awaken_tool_contract::tool::RawTool>>
+pub fn awaken_ext_builtin_tools::decide_auto_fetch(&awaken_ext_builtin_tools::AutoWebFetchOptions, core::option::Option<&awaken_ext_builtin_tools::ActiveModelRoute>, core::option::Option<&awaken_web_policy_contract::configuration::EffectiveWebFetchConfiguration>, awaken_ext_builtin_tools::WebContentSafetyMode, bool) -> awaken_ext_builtin_tools::WebRoutingDecision
+pub fn awaken_ext_builtin_tools::decide_auto_search(&awaken_ext_builtin_tools::AutoWebSearchOptions, core::option::Option<&awaken_ext_builtin_tools::ActiveModelRoute>, core::option::Option<&awaken_web_policy_contract::configuration::EffectiveWebSearchConfiguration>) -> awaken_ext_builtin_tools::WebRoutingDecision
+pub fn awaken_ext_builtin_tools::extract_web_content(&str, core::option::Option<&str>, &[u8], awaken_ext_builtin_tools::WebFetchExtractMode) -> awaken_ext_builtin_tools::ExtractedWebContent
 pub async fn awaken_ext_builtin_tools::invoke_auxiliary_agent(&dyn awaken_tool_contract::tool::RawTool, impl core::convert::Into<alloc::string::String>, awaken_ext_builtin_tools::AuxiliaryAgentInput, core::option::Option<&tokio_util::sync::cancellation_token::CancellationToken>) -> core::result::Result<awaken_tool_contract::tool::ToolOutput, awaken_tool_contract::tool::ToolError>
 pub fn awaken_ext_builtin_tools::managed_web_route_ref<'a>(&str, &'a serde_json::value::Value) -> core::option::Option<&'a str>
+pub fn awaken_ext_builtin_tools::native_web_capabilities(&str, &str) -> core::option::Option<awaken_ext_builtin_tools::NativeWebCapabilities>
 pub fn awaken_ext_builtin_tools::web_fetch_descriptor() -> awaken_runtime_contract::resolved::ToolDescriptor
 pub fn awaken_ext_builtin_tools::web_fetch_execution_configuration(&[awaken_agent_contract::toolset::ToolsetPolicy]) -> core::result::Result<core::option::Option<awaken_web_policy_contract::configuration::WebFetchExecutionConfiguration>, alloc::string::String>
 pub fn awaken_ext_builtin_tools::web_search_descriptor() -> awaken_runtime_contract::resolved::ToolDescriptor

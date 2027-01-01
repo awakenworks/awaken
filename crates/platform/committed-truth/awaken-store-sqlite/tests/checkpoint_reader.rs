@@ -316,13 +316,8 @@ async fn lifecycle_feed_observes_peer_commits_and_backfills_exclusively() {
     // historical spelling normalization belongs exclusively to that migration.
     // Decision rule: S1 and S2 cover unpaged and paged reads, including exclusive
     // backfill and Resumed folding after canonicalization.
-    let dir = std::env::temp_dir().join(format!(
-        "awaken_store_sqlite_lifecycle_{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("mkdir");
-    let path = dir.join("commit.db");
+    let temp = tempfile::tempdir().expect("mkdir");
+    let path = temp.path().join("commit.db");
     let path = path.to_str().expect("utf8 path");
     let thread = ThreadId("lifecycle-thread".into());
     let run = RunId("lifecycle-run".into());
@@ -418,7 +413,6 @@ async fn lifecycle_feed_observes_peer_commits_and_backfills_exclusively() {
         "S2/E3 encoded/source domains"
     );
     assert!(second.next_cursor > first.next_cursor);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -428,13 +422,8 @@ async fn recovery_snapshot_observes_peer_committed_transcript_and_state() {
     // prefix yields a fresh snapshot with that reply and its own commit head.
     // R3 a peer commits only on a different Thread, so this Thread's prefix
     // remains reusable while the database-wide cursor advances.
-    let dir = std::env::temp_dir().join(format!(
-        "awaken_store_sqlite_peer_recovery_{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("mkdir");
-    let path = dir.join("commit.db");
+    let temp = tempfile::tempdir().expect("mkdir");
+    let path = temp.path().join("commit.db");
     let path = path.to_str().expect("utf8 path");
     let thread = ThreadId("peer-recovery-thread".into());
     let run = RunId("peer-recovery-run".into());
@@ -517,7 +506,6 @@ async fn recovery_snapshot_observes_peer_committed_transcript_and_state() {
     assert_eq!(reused.run_id, run);
     assert_eq!(reused.next_commit_ordinal, snapshot.next_commit_ordinal);
     assert!(reused.store_cursor > prefix.last_commit);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -531,13 +519,8 @@ async fn open_wait_tracks_only_the_latest_run_across_reopen() {
      * C1+C2+C3+C4 => E1; R4 C1+C2+!C3+C5 => E2 for the new latest Run. This
      * prevents a historical tool wait from blocking a later Run.
      */
-    let dir = std::env::temp_dir().join(format!(
-        "awaken_store_sqlite_latest_wait_{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("mkdir");
-    let path = dir.join("commit.db");
+    let temp = tempfile::tempdir().expect("mkdir");
+    let path = temp.path().join("commit.db");
     let path = path.to_str().expect("utf8 path");
     let thread = ThreadId("latest-wait-thread".into());
     let old_run = RunId("old-awaiting-run".into());
@@ -629,7 +612,6 @@ async fn open_wait_tracks_only_the_latest_run_across_reopen() {
         Some((latest_run, latest_ticket)),
         "R4: the exact latest awaiting Run remains resumable"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]

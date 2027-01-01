@@ -23,6 +23,8 @@ impl PersistedSession {
         let Some(opened_revision) = self.revision.0.checked_add(1).map(SessionRevision) else {
             return false;
         };
+        let admitted_after_commit_cursor =
+            admitted_after_commit_cursor.max(self.recorded_runtime_commit_cursor());
         self.running_interval = Some(crate::state::SessionRuntimeIntervalStart {
             interval_id: crate::state::stable_fingerprint(&(
                 "session-runtime-interval-v1",
@@ -38,18 +40,40 @@ impl PersistedSession {
         true
     }
 
-    /// The latest Runtime commit cursor this root has recorded: a retained
-    /// batch's admission anchor or an interval observation. Every Runtime
-    /// commit an interval opened now owns follows it; a composition that opens
-    /// an interval without reading the Runtime anchors it here.
+    /// The latest Runtime commit cursor this root has recorded across all
+    /// durable batch anchors, settled event observations, ToolReply fences,
+    /// interval admission/observation coordinates, and terminal cleanup. Every
+    /// Runtime commit an interval opened now owns strictly follows it.
     #[must_use]
     pub fn recorded_runtime_commit_cursor(&self) -> u64 {
-        let anchors = self
+        let batch_admission_anchors = self
             .event_batches
             .iter()
             .filter_map(|batch| batch.admission_projection_anchor)
             .map(|anchor| anchor.source_commit_cursor);
-        let observations = self
+        let entry_projection_anchors = self
+            .event_batches
+            .iter()
+            .flat_map(|batch| &batch.events)
+            .filter_map(|entry| entry.projection_anchor)
+            .map(|anchor| anchor.source_commit_cursor);
+        let entry_settlement_anchors = self
+            .event_batches
+            .iter()
+            .flat_map(|batch| &batch.events)
+            .filter_map(|entry| entry.dispatch_settlement.as_ref())
+            .map(|receipt| receipt.commit_observation_anchor.source_commit_cursor);
+        let tool_reply_anchors = self
+            .event_batches
+            .iter()
+            .flat_map(|batch| &batch.events)
+            .filter_map(|entry| match &entry.event {
+                crate::event::SessionEventCommand::ToolReply { reply, .. } => {
+                    reply.answered_pending_commit_cursor
+                }
+                _ => None,
+            });
+        let interval_observations = self
             .closed_runtime_intervals
             .iter()
             .flat_map(|interval| &interval.observations)
@@ -59,7 +83,24 @@ impl PersistedSession {
                     .flat_map(|interval| &interval.observations),
             )
             .map(|observation| observation.source_commit_cursor);
-        anchors.chain(observations).fold(0, u64::max)
+        let interval_admissions = self
+            .closed_runtime_intervals
+            .iter()
+            .filter_map(|interval| interval.admitted_after_commit_cursor)
+            .chain(
+                self.running_interval
+                    .iter()
+                    .filter_map(|interval| interval.admitted_after_commit_cursor),
+            );
+        let cleanup_cursor = self.terminal_cleanup.runtime_commit_cursor().into_iter();
+        batch_admission_anchors
+            .chain(entry_projection_anchors)
+            .chain(entry_settlement_anchors)
+            .chain(tool_reply_anchors)
+            .chain(interval_observations)
+            .chain(interval_admissions)
+            .chain(cleanup_cursor)
+            .fold(0, u64::max)
     }
 
     /// A Runtime boundary already committed when this interval was admitted
@@ -407,5 +448,86 @@ mod tests {
         assert_eq!(never_opened.begin_activity_epoch(), Some(1));
         assert!(!never_opened.begin_runtime_interval(1_000, 0), "X3/E3");
         assert!(never_opened.running_interval.is_none(), "X3/E3");
+    }
+
+    #[test]
+    fn recorded_runtime_commit_cursor_covers_pre_interval_settlements_and_monotone_floor() {
+        // Cause/effect graph for pre-realization settled Runtime commits:
+        // C1 batch admission anchor=0, but entry settled before any interval opened
+        //    with entry.projection_anchor=1 and dispatch_settlement=1;
+        // C2 entry has a later projection_anchor=3 without dispatch_settlement;
+        // C3 a ToolReply carries answered_pending_commit_cursor=5;
+        // C4 a prior closed interval carried admitted_after_commit_cursor=7 with
+        //    no observations;
+        // C5 caller opens a new interval passing stale admitted_after=0.
+        // Effects: E1 recorded_runtime_commit_cursor returns the exact maximum
+        // across all retained Runtime commit coordinates; E2 begin_runtime_interval
+        // clamps admitted_after_commit_cursor upward to at least that maximum so
+        // no newly opened interval can retroactively swallow an already-settled
+        // fallback boundary.
+        let mut session =
+            super::super::mutation_tests::session("pre-realization-cursor", SessionRevision(10));
+        let mut batch = crate::event::SessionEventBatch::compile(
+            &session.session_id,
+            "batch-1",
+            vec![crate::event::SessionEventInput::UserMessage {
+                content: vec![awaken_agent_contract::agent::content::ContentBlock::text(
+                    "cancelled before ready",
+                )],
+            }],
+        )
+        .unwrap();
+        batch.admitted_revision = SessionRevision(14);
+        batch.admission_projection_anchor = Some(crate::event::SessionEventProjectionAnchor {
+            source_commit_cursor: 0,
+        });
+        batch.events[0].processed = true;
+        batch.events[0].projection_anchor = Some(crate::event::SessionEventProjectionAnchor {
+            source_commit_cursor: 1,
+        });
+        batch.events[0].dispatch_settlement =
+            Some(crate::event::SessionEventDispatchSettlementReceipt {
+                session_activity_epoch: 15,
+                commit_observation_anchor: crate::event::SessionEventProjectionAnchor {
+                    source_commit_cursor: 1,
+                },
+            });
+        session.event_batches.push(batch);
+        assert_eq!(session.recorded_runtime_commit_cursor(), 1, "C1/E1");
+
+        session.event_batches[0].events[0].projection_anchor =
+            Some(crate::event::SessionEventProjectionAnchor {
+                source_commit_cursor: 3,
+            });
+        assert_eq!(session.recorded_runtime_commit_cursor(), 3, "C2/E1");
+
+        session
+            .closed_runtime_intervals
+            .push(crate::state::SessionRuntimeInterval {
+                interval_id: "unobserved-prior".into(),
+                activity_epoch: 16,
+                started_at_unix_ms: 100,
+                ended_at_unix_ms: 200,
+                opened_revision: SessionRevision(16),
+                closed_revision: SessionRevision(17),
+                admitted_after_commit_cursor: Some(7),
+                observations: Vec::new(),
+                usage: Default::default(),
+                max_list_cost_minor: None,
+            });
+        assert_eq!(session.recorded_runtime_commit_cursor(), 7, "C4/E1");
+
+        session.execution = SessionExecutionState::Running;
+        assert_eq!(session.begin_activity_epoch(), Some(1));
+        assert!(session.begin_runtime_interval(1_000, 0), "C5/E2");
+        assert_eq!(
+            session
+                .running_interval
+                .as_ref()
+                .unwrap()
+                .admitted_after_commit_cursor,
+            Some(7),
+            "C5/E2 begin_runtime_interval must never regress below recorded cursor"
+        );
     }
 }

@@ -858,12 +858,17 @@ impl SessionEnvironmentFacts {
                 // at its upload; it stays Resident for the next activity.
                 let due = match (generation, idle_since_unix_ms, policy) {
                     (Some(generation), Some(idle_since), Some(policy)) => {
+                        let effective_suspend_secs =
+                            crate::state::session_retention_policy(session)
+                                .and_then(
+                                    crate::state::SessionRetentionPolicy::idle_suspend_after_secs,
+                                )
+                                .unwrap_or(policy.checkpoint_after_secs);
                         policy.mode == crate::state::SandboxIdleRetentionMode::CheckpointAndRelease
                             && !generation.expired_at(now_unix_ms)
                             && now_unix_ms
-                                >= idle_since.saturating_add(
-                                    policy.checkpoint_after_secs.saturating_mul(1_000),
-                                )
+                                >= idle_since
+                                    .saturating_add(effective_suspend_secs.saturating_mul(1_000))
                     }
                     _ => false,
                 };

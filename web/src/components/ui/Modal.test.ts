@@ -5,7 +5,7 @@ import Modal from "./Modal";
 import Drawer from "./Drawer";
 
 let change: (open: boolean) => unknown;
-vi.mock("@awaken/ui", () => ({
+vi.mock("@awaken/ui/core", () => ({
   Dialog: (props: { onOpenChange: typeof change }) => {
     change = props.onOpenChange;
     return createElement("div", null, "shared-dialog");

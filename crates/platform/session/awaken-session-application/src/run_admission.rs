@@ -1394,6 +1394,154 @@ impl OwnedRuns for SessionRunApplication {
         };
         Ok(Some(outcome.with_run_id(observed.run_id)))
     }
+
+    async fn list_child_threads_for_owner(
+        &self,
+        owner_scope: &str,
+        session_id: &str,
+    ) -> Result<Vec<awaken_runtime_contract::runs::ChildThreadSummary>, RunError> {
+        let sid = awaken_session_types::SessionId::from(session_id);
+        let _access = self.admissions.queries.authorize(owner_scope, &sid).await?;
+        let links = self.coordination.coordinated_threads(&sid).await?;
+        Ok(links
+            .into_iter()
+            .filter(|link| link.session_id == sid && link.thread_id.0 != session_id)
+            .map(|link| {
+                let (target_kind, agent_id) = match &link.target {
+                    awaken_session_execution_contract::CoordinatedThreadTarget::Agent {
+                        agent_id,
+                    } => ("agent".to_owned(), Some(agent_id.clone())),
+                    awaken_session_execution_contract::CoordinatedThreadTarget::Advisor {
+                        model,
+                    } => ("advisor".to_owned(), Some(model.clone())),
+                };
+                awaken_runtime_contract::runs::ChildThreadSummary {
+                    id: link.thread_id.0,
+                    parent_thread_id: session_id.to_owned(),
+                    target_kind,
+                    agent_id,
+                    latest_run_id: link.latest_run_id.map(|id| id.0),
+                }
+            })
+            .collect())
+    }
+
+    async fn history_child_thread_for_owner(
+        &self,
+        owner_scope: &str,
+        session_id: &str,
+        child_thread_id: &str,
+    ) -> Result<Vec<Message>, RunError> {
+        if !self
+            .owns_child_thread(owner_scope, session_id, child_thread_id)
+            .await?
+        {
+            return Err(RunError::bad_request(
+                "Agent Thread was not found in this Session",
+            ));
+        }
+        self.runtime.history(child_thread_id).await
+    }
+
+    async fn stop_child_thread_for_owner(
+        &self,
+        owner_scope: &str,
+        session_id: &str,
+        child_thread_id: &str,
+    ) -> Result<awaken_runtime_contract::runs::StopReceipt, RunError> {
+        let sid = awaken_session_types::SessionId::from(session_id);
+        let _access = self.admissions.queries.authorize(owner_scope, &sid).await?;
+        self.coordination
+            .interrupt_owned_child_thread(
+                &sid,
+                &awaken_agent_contract::agent::thread::Id(child_thread_id.to_owned()),
+            )
+            .await?;
+        Ok(awaken_runtime_contract::runs::StopReceipt::issue(
+            child_thread_id,
+        ))
+    }
+
+    async fn observe_in_flight_child_thread_for_owner(
+        &self,
+        owner_scope: &str,
+        session_id: &str,
+        child_thread_id: &str,
+        after_message_id: Option<&str>,
+        observer: Arc<awaken_runtime_contract::runs::EventForwardingSink>,
+    ) -> Result<Option<StepOutcome>, RunError> {
+        if !self
+            .owns_child_thread(owner_scope, session_id, child_thread_id)
+            .await?
+        {
+            return Ok(None);
+        }
+        let access = match self
+            .admissions
+            .queries
+            .authorize(
+                owner_scope,
+                &awaken_session_types::SessionId::from(session_id),
+            )
+            .await
+        {
+            Ok(access) => access,
+            Err(crate::SessionAccessError::NotFound) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let Some(observed) = self
+            .coordination
+            .observe_in_flight_owned_child_thread_run(
+                &access,
+                child_thread_id,
+                after_message_id,
+                observer,
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+        let outcome = match observed.state {
+            awaken_agent_contract::agent::run::RunState::Awaiting => StepOutcome::awaiting(
+                observed.new_messages,
+                self.runtime.pending(child_thread_id).await?,
+            ),
+            awaken_agent_contract::agent::run::RunState::Ended(cause) => {
+                StepOutcome::ended(observed.new_messages, cause)
+            }
+            awaken_agent_contract::agent::run::RunState::Running => {
+                return Err(RunError::internal(
+                    "an observed child Run settled while still running",
+                ));
+            }
+        };
+        Ok(Some(outcome.with_run_id(observed.run_id)))
+    }
+}
+
+impl SessionRunApplication {
+    /// Return `Ok(true)` iff `child_thread_id` is a coordinated child Thread
+    /// belonging to `session_id` within `owner_scope`.
+    pub async fn owns_child_thread(
+        &self,
+        owner_scope: &str,
+        session_id: &str,
+        child_thread_id: &str,
+    ) -> Result<bool, RunError> {
+        if child_thread_id.trim().is_empty() || child_thread_id == session_id {
+            return Ok(false);
+        }
+        let sid = awaken_session_types::SessionId::from(session_id);
+        match self.admissions.queries.authorize(owner_scope, &sid).await {
+            Ok(_) => {}
+            Err(crate::SessionAccessError::NotFound) => return Ok(false),
+            Err(error) => return Err(error.into()),
+        }
+        let links = self.coordination.coordinated_threads(&sid).await?;
+        Ok(links
+            .iter()
+            .any(|link| link.session_id == sid && link.thread_id.0 == child_thread_id))
+    }
 }
 
 #[async_trait::async_trait]

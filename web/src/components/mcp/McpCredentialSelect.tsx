@@ -4,7 +4,7 @@
 // @formal reason: formal evidence.
 import { text as uiText, useTranslationUpdates } from "../../i18n";
 import ApiProblemNotice from "../app/ApiProblemNotice";
-import { Button } from "@awaken/ui";
+import { Button } from "@awaken/ui/core";
 import { useId, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import Drawer from "../ui/Drawer";

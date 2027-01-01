@@ -128,6 +128,9 @@ impl HttpManagedCredentialRolloutTarget {
     }
 }
 
+const ROLLOUT_ATTEMPTS: usize = 3;
+const ROLLOUT_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(25);
+
 #[async_trait::async_trait]
 impl ManagedCredentialRolloutTarget for HttpManagedCredentialRolloutTarget {
     async fn rollout(
@@ -139,33 +142,86 @@ impl ManagedCredentialRolloutTarget for HttpManagedCredentialRolloutTarget {
                 "Managed credential rollout delivery failed");
             ManagedCredentialAdoptionError::Unavailable(cause)
         };
-        let token =
-            awaken_service_auth_contract::resolve_service_bearer_token(self.token_source.as_ref())
-                .map_err(|error| {
-                    unavailable(ManagedCredentialAdoptionUnavailable::ServiceToken, &error)
-                })?;
         let body = serde_json::to_string(event)
             .map_err(|error| unavailable(ManagedCredentialAdoptionUnavailable::Encoding, &error))?;
-        let response = self
-            .client
-            .send(
-                &awaken_outbound_http::JsonRequest::post(&self.endpoint)
-                    .bearer(token.as_ref())
-                    .json_body(body),
+        let mut last_error = ManagedCredentialAdoptionUnavailable::Transport;
+        for attempt in 1..=ROLLOUT_ATTEMPTS {
+            let token = awaken_service_auth_contract::resolve_service_bearer_token(
+                self.token_source.as_ref(),
             )
-            .await
             .map_err(|error| {
-                unavailable(ManagedCredentialAdoptionUnavailable::Transport, &error)
+                unavailable(ManagedCredentialAdoptionUnavailable::ServiceToken, &error)
             })?;
-        if response.status() == StatusCode::NO_CONTENT.as_u16() {
-            Ok(ManagedCredentialAdoptionProgress::Converged)
-        } else if response.status() == StatusCode::ACCEPTED.as_u16() {
-            Ok(ManagedCredentialAdoptionProgress::Pending)
-        } else {
-            Err(ManagedCredentialAdoptionError::Unavailable(
-                ManagedCredentialAdoptionUnavailable::Status(response.status()),
-            ))
+            let response = match self
+                .client
+                .send(
+                    &awaken_outbound_http::JsonRequest::post(&self.endpoint)
+                        .bearer(token.as_ref())
+                        .json_body(body.clone()),
+                )
+                .await
+            {
+                Ok(response) => response,
+                Err(error) => {
+                    tracing::warn!(
+                        rollout_id = %event.id,
+                        attempt,
+                        %error,
+                        "Managed credential rollout transport failed"
+                    );
+                    last_error = ManagedCredentialAdoptionUnavailable::Transport;
+                    if attempt < ROLLOUT_ATTEMPTS {
+                        tokio::time::sleep(ROLLOUT_RETRY_DELAY).await;
+                        continue;
+                    }
+                    break;
+                }
+            };
+            let status = response.status();
+            match crate::internal_http_retry::classify_internal_http_status(status, false) {
+                crate::internal_http_retry::InternalHttpStatusDecision::Success => {
+                    if status == StatusCode::NO_CONTENT.as_u16() {
+                        return Ok(ManagedCredentialAdoptionProgress::Converged);
+                    }
+                    if status == StatusCode::ACCEPTED.as_u16() {
+                        return Ok(ManagedCredentialAdoptionProgress::Pending);
+                    }
+                    return Err(ManagedCredentialAdoptionError::Unavailable(
+                        ManagedCredentialAdoptionUnavailable::Status(status),
+                    ));
+                }
+                crate::internal_http_retry::InternalHttpStatusDecision::Unauthorized => {
+                    let rotated = awaken_service_auth_contract::service_bearer_token_rotated(
+                        self.token_source.as_ref(),
+                        token.as_ref(),
+                    )
+                    .map_err(|error| {
+                        unavailable(ManagedCredentialAdoptionUnavailable::ServiceToken, &error)
+                    })?;
+                    if attempt < ROLLOUT_ATTEMPTS && rotated {
+                        continue;
+                    }
+                    return Err(ManagedCredentialAdoptionError::Unavailable(
+                        ManagedCredentialAdoptionUnavailable::Status(status),
+                    ));
+                }
+                crate::internal_http_retry::InternalHttpStatusDecision::TerminalClientError
+                | crate::internal_http_retry::InternalHttpStatusDecision::AbsentConflict => {
+                    return Err(ManagedCredentialAdoptionError::Unavailable(
+                        ManagedCredentialAdoptionUnavailable::Status(status),
+                    ));
+                }
+                crate::internal_http_retry::InternalHttpStatusDecision::RetryServerError => {
+                    last_error = ManagedCredentialAdoptionUnavailable::Status(status);
+                    if attempt < ROLLOUT_ATTEMPTS {
+                        tokio::time::sleep(ROLLOUT_RETRY_DELAY).await;
+                        continue;
+                    }
+                    break;
+                }
+            }
         }
+        Err(ManagedCredentialAdoptionError::Unavailable(last_error))
     }
 }
 

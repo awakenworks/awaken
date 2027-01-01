@@ -1287,6 +1287,7 @@ struct ApiState {
     projected_lists: usize,
     projected_deleted: Arc<Semaphore>,
     release_conflict: bool,
+    acquire_conflicts: usize,
     delete_conflicts: usize,
     read_failure: Option<u16>,
 }
@@ -1383,6 +1384,23 @@ impl ApiState {
                         json!({"kind":"Status", "apiVersion":"v1", "status":"Failure", "reason":"Conflict", "message":"retry CAS", "code":409}),
                     );
                 }
+                if !releasing && !releasing_original && self.acquire_conflicts > 0 {
+                    self.acquire_conflicts -= 1;
+                    if let Some(pod) = self.pod.as_mut() {
+                        let version: u64 = pod
+                            .metadata
+                            .resource_version
+                            .as_deref()
+                            .unwrap_or("1")
+                            .parse()
+                            .unwrap_or(1);
+                        pod.metadata.resource_version = Some((version + 1).to_string());
+                    }
+                    return (
+                        409,
+                        json!({"kind":"Status", "apiVersion":"v1", "status":"Failure", "reason":"Conflict", "message":"Operation cannot be fulfilled on pods: the object has been modified; please apply your changes to the latest version and try again", "code":409}),
+                    );
+                }
                 self.writes.push(call);
                 let version: u64 = old
                     .metadata
@@ -1453,9 +1471,15 @@ impl ApiState {
                 );
                 metadata.deletion_timestamp =
                     Some(serde_json::from_value(json!("2026-09-07T00:00:00Z")).unwrap());
+                let no_finalizers = metadata.finalizers.as_ref().is_none_or(Vec::is_empty);
                 self.writes.push(call);
-                if resource == "pods" && metadata.finalizers.as_ref().is_none_or(Vec::is_empty) {
+                if resource == "pods" && no_finalizers {
                     self.pod = None;
+                } else if resource == "persistentvolumeclaims"
+                    && self.pod.is_none()
+                    && no_finalizers
+                {
+                    self.claim = None;
                 }
                 (
                     200,
@@ -1755,6 +1779,7 @@ async fn fixture_with_cut(
         projected_lists: 0,
         projected_deleted: Arc::new(Semaphore::new(0)),
         release_conflict: conflict,
+        acquire_conflicts: 0,
         delete_conflicts: 0,
         read_failure: None,
     }));

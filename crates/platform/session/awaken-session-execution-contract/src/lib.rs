@@ -157,6 +157,7 @@ pub use coordination::{
 };
 pub use durable_run_operations::{
     ApplicationError, ApplicationErrorKind, DurableDispatchStatus, DurableRunOperations,
+    OperatorQuarantineOperations,
 };
 pub use resource_operation_fence::ResourceOperationFence;
 pub use run_admission::{
@@ -179,8 +180,8 @@ pub use session::{
     SessionExecutionRoleSelection, SessionExecutionRoles, SessionExecutionToolOperation,
     SessionInputAdmission, SessionModelRequestObservation, SessionPlacementRoles,
     SessionProjectionPrefix, SessionProjectionReadTimings, SessionProjectionSource,
-    SessionRecoveryPreparationReference, SessionRunExecutionObservation, SessionRuns,
-    SessionSandboxCheckpointObservation, SessionSourceDispatchObservation,
+    SessionRecoveryPreparationReference, SessionRunDispatchReads, SessionRunExecutionObservation,
+    SessionRuns, SessionSandboxCheckpointObservation, SessionSourceDispatchObservation,
     SessionThreadLiveSubscription, SessionToolUseObservation, StreamingRuns, TerminalCleanup,
     ThreadLiveObservation, ThreadReads, committed_lifecycle_prefix, drain_mcp_generation_receipt,
     outcome_terminal_commit_cursor, projection_validation_needs_trailing_root,

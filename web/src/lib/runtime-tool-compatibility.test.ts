@@ -19,9 +19,11 @@ const acp = (bridge: "supported" | "conditional" | "unavailable", provider = bri
 });
 
 describe("Runtime tool compatibility", () => {
-  it("keeps native, bridged, and provider-server execution ownership distinct", () => {
+  it("keeps native, bridged, auto_adaptive, and provider-server execution ownership distinct", () => {
     expect(runtimeToolCompatibility({ mode: "auto" }, undefined)).toMatchObject({ owner: "awaken", support: "supported", approval: "supported" });
+    expect(runtimeToolCompatibility({ mode: "auto" }, undefined, "auto_adaptive")).toMatchObject({ owner: "awaken", support: "supported", approval: "supported" });
     expect(runtimeToolCompatibility({ mode: "backend_default", backend_ref: "acp:codex" }, acp("supported"))).toMatchObject({ owner: "awaken_bridge", support: "supported", approval: "supported" });
+    expect(runtimeToolCompatibility({ mode: "backend_default", backend_ref: "acp:codex" }, acp("supported"), "auto_adaptive")).toMatchObject({ owner: "awaken_bridge", support: "supported", approval: "supported" });
     expect(runtimeToolCompatibility({ mode: "backend_default", backend_ref: "acp:codex" }, acp("supported"), "provider_server")).toMatchObject({ owner: "model_provider", support: "supported", approval: "unsupported" });
   });
 

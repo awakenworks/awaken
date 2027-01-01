@@ -4,7 +4,7 @@
 import { text as uiText, useTranslationUpdates, RichText as UiText } from "../../i18n";
 import McpCredentialSelect from "../mcp/McpCredentialSelect";
 import { ExternalLink, Info, Plus, X } from "@awaken/ui/icons";
-import { InlineNotice, Button, Card, Switch } from "@awaken/ui";
+import { Button, Card, InlineNotice, Switch } from "@awaken/ui/core";
 // Managed-Agent integration fields that were previously reachable only through the
 // API: direct MCP servers, Skill references, metadata, and multi-agent topology.
 // Common shapes get compact controls; the full Agent JSON view remains the lossless
@@ -203,9 +203,10 @@ export default function AgentIntegrationsEditor({
               <label className="ui-field">
                 <span>{uiText("Default permission")}</span>
                 <select aria-label={uiText("Default permission")} className="ui-input" value={defaults?.permission_policy?.type ?? "always_ask"} onChange={(event) => updateToolset({
-                  default_config: { ...defaults, permission_policy: { type: event.target.value as "always_allow" | "always_ask" } },
+                  default_config: { ...defaults, permission_policy: { type: event.target.value as "always_allow" | "always_ask" | "auto" } },
                 })}>
                   <option value="always_ask">{uiText("Ask before use")}</option>
+                  <option value="auto">{uiText("Auto")}</option>
                   <option value="always_allow">{uiText("Allow without asking")}</option>
                 </select>
               </label>
@@ -218,7 +219,7 @@ export default function AgentIntegrationsEditor({
             {configs.map((entry, configIndex) => (
               <div className="agent-integration-row mcp-tool-override" key={`${entry.name}-${configIndex}`}>
                 <TextField label={uiText("Named tool override")} mono value={entry.name} onChange={(event) => updateToolset({ configs: configs.map((item, current) => current === configIndex ? { ...item, name: event.target.value } : item) })} />
-                <label className="ui-field"><span>{uiText("Tool permission")}</span><select aria-label={uiText("Tool permission")} className="ui-input" value={entry.permission_policy?.type ?? defaults?.permission_policy?.type ?? "always_ask"} onChange={(event) => updateToolset({ configs: configs.map((item, current) => current === configIndex ? { ...item, permission_policy: { type: event.target.value as "always_allow" | "always_ask" } } : item) })}><option value="always_ask">{uiText("Ask")}</option><option value="always_allow">{uiText("Allow")}</option></select></label>
+                <label className="ui-field"><span>{uiText("Tool permission")}</span><select aria-label={uiText("Tool permission")} className="ui-input" value={entry.permission_policy?.type ?? defaults?.permission_policy?.type ?? "always_ask"} onChange={(event) => updateToolset({ configs: configs.map((item, current) => current === configIndex ? { ...item, permission_policy: { type: event.target.value as "always_allow" | "always_ask" | "auto" } } : item) })}><option value="always_ask">{uiText("Ask")}</option><option value="auto">{uiText("Auto")}</option><option value="always_allow">{uiText("Allow")}</option></select></label>
                 <label className="ui-field compact-switch"><span>{uiText("Available")}</span><Switch checked={entry.enabled !== false} onChange={(event) => updateToolset({ configs: configs.map((item, current) => current === configIndex ? { ...item, enabled: event.target.checked } : item) })} /></label>
                 <Button aria-label={uiText("Remove named override")} variant="ghost" onClick={() => updateToolset({ configs: configs.filter((_, current) => current !== configIndex) })}><X /></Button>
               </div>

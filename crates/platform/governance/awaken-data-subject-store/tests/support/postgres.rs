@@ -1,3 +1,5 @@
+#![allow(unreachable_pub)]
+
 use sqlx::Executor as _;
 use sqlx::postgres::{PgPool, PgPoolOptions};
 use std::sync::atomic::{AtomicU64, Ordering};

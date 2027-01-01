@@ -31,6 +31,8 @@ trap cleanup EXIT
 
 echo "=== 1. Ensure Console assets and release binaries ($RELEASE_TAG @ ${REVISION:0:10}) ==="
 if [ ! -f "$REPO_ROOT/web/dist/index.html" ]; then
+  pnpm --filter @awaken/client-auth build
+  pnpm --filter @awaken/ai-sdk-react build
   pnpm --filter @awaken/managed-sdk-oracle build
   pnpm --filter @awaken/managed-session-projection build
   pnpm -C web build

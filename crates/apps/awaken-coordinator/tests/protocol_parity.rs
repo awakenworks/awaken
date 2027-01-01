@@ -230,6 +230,7 @@ fn a_failure_surfaces_as_an_error_wherever_the_wire_can_and_never_as_success() {
         EndCause::Error(Failure::Inference {
             code: "inference_failed".into(),
             message: "upstream is down".into(),
+            retry_after_secs: None,
         }),
     );
     // AI-SDK: an `error` frame plus finish("error") — never finish("stop").

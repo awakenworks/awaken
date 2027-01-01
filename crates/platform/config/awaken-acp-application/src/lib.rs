@@ -103,6 +103,7 @@ mod tests {
             model_api_dialects: Vec::new(),
             model_selection: AcpModelSelectionSupport::DefaultOnly,
             model_delivery_credential_environments: None,
+            tool_restriction: awaken_acp_contract::AcpToolRestrictionCapability::Opaque,
         }
     }
 

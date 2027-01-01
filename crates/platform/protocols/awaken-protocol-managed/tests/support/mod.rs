@@ -1,3 +1,5 @@
+#![allow(unreachable_pub)]
+
 pub mod resources;
 
 /// The Vault surface over `secrets` and `credentials` on the test's host clock.

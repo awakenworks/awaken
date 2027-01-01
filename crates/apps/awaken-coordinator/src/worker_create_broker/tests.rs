@@ -803,6 +803,185 @@ async fn private_seal_route_keeps_identity_liveness_and_transport_fences() {
 }
 
 #[tokio::test]
+async fn create_route_propagates_trace_span_into_spawned_forward_and_logs_503_reason() {
+    use tracing::Instrument as _;
+    use tracing::instrument::WithSubscriber as _;
+
+    // Initialize production observability WITHOUT any OTLP sink to also verify the
+    // sinkless propagation-only tracer preserves W3C trace_id across `tokio::spawn`.
+    awaken_observability::init(&awaken_observability::ObservabilityConfig::default());
+
+    struct SpanSpyEffects {
+        inner: Arc<dyn K8sCreateBrokerEffects>,
+        observed_traceparents: Arc<Mutex<Vec<Option<String>>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl K8sCreateBrokerEffects for SpanSpyEffects {
+        fn control_namespace(&self) -> &str {
+            self.inner.control_namespace()
+        }
+        fn configuration_fingerprint(&self) -> &str {
+            self.inner.configuration_fingerprint()
+        }
+        async fn admit_request(
+            &self,
+            binding: K8sLedgerBinding<'_>,
+            request: &CreateTicketRequest,
+        ) -> Result<(TicketAdmission, CreateReplyProfile), awaken_container_contract::RuntimeError>
+        {
+            self.inner.admit_request(binding, request).await
+        }
+        async fn ticket_for(
+            &self,
+            binding: K8sLedgerBinding<'_>,
+            request: &CreateTicketRequest,
+        ) -> Result<
+            Option<awaken_container_contract::CreateTicket>,
+            awaken_container_contract::RuntimeError,
+        > {
+            self.inner.ticket_for(binding, request).await
+        }
+        async fn finish_request(
+            &self,
+            binding: K8sLedgerBinding<'_>,
+            request: &CreateTicketRequest,
+            result: &TicketResult,
+        ) -> Result<(), awaken_container_contract::RuntimeError> {
+            self.inner.finish_request(binding, request, result).await
+        }
+        async fn seal_group_and_join(
+            &self,
+            binding: K8sLedgerBinding<'_>,
+            group: &str,
+        ) -> Result<RequestJoin, awaken_container_contract::RuntimeError> {
+            self.inner.seal_group_and_join(binding, group).await
+        }
+        async fn reserve_terminal_claim_pod_and_join(
+            &self,
+            binding: K8sLedgerBinding<'_>,
+            group: &str,
+            scope: &str,
+            expected_pod_name: &str,
+        ) -> Result<RequestJoin, awaken_container_contract::RuntimeError> {
+            self.inner
+                .reserve_terminal_claim_pod_and_join(binding, group, scope, expected_pod_name)
+                .await
+        }
+        async fn seal_worker(
+            &self,
+            binding: K8sLedgerBinding<'_>,
+        ) -> Result<(), awaken_container_contract::RuntimeError> {
+            self.inner.seal_worker(binding).await
+        }
+        async fn read_original(
+            &self,
+            path: &str,
+            profile: CreateReplyProfile,
+        ) -> Result<OriginalReadback, RawCreateFailurePhase> {
+            self.inner.read_original(path, profile).await
+        }
+        async fn post_create(
+            &self,
+            path: &str,
+            body: Vec<u8>,
+            profile: CreateReplyProfile,
+        ) -> Result<(u16, Vec<u8>), RawCreateFailurePhase> {
+            self.observed_traceparents
+                .lock()
+                .unwrap()
+                .push(awaken_observability::current_traceparent());
+            self.inner.post_create(path, body, profile).await
+        }
+    }
+
+    let observed_tps = Arc::new(Mutex::new(Vec::new()));
+    let fixture::BrokerFixture {
+        ledger,
+        directory,
+        clock,
+        identity,
+        create,
+        release,
+        ..
+    } = fixture::broker_fixture(|_| {}).await;
+    let spy_broker = K8sCreateBroker::new(
+        Arc::new(SpanSpyEffects {
+            inner: ledger,
+            observed_traceparents: Arc::clone(&observed_tps),
+        }),
+        "workers-ns",
+        "sandbox-ns",
+        "provider-a",
+    );
+    release.notify_one();
+
+    let parent_trace_id = async {
+        let parent_tp = awaken_observability::current_traceparent()
+            .expect("parent span must carry an active W3C traceparent even without OTLP sink");
+        let parent_tid = parent_tp.split('-').nth(1).unwrap().to_owned();
+        let _reply = spy_broker
+            .create(directory, clock, identity, create)
+            .await
+            .expect("broker create succeeds");
+        parent_tid
+    }
+    .instrument(tracing::info_span!("worker.create.http_parent"))
+    .await;
+
+    let recorded = observed_tps.lock().unwrap().clone();
+    assert_eq!(recorded.len(), 1, "post_create must have executed once");
+    let child_tid = recorded[0]
+        .as_deref()
+        .and_then(|tp| tp.split('-').nth(1))
+        .expect("spawned forward_and_record must inherit non-empty W3C traceparent");
+    assert_eq!(
+        child_tid, parent_trace_id,
+        "spawned forward_and_record task lost parent trace_id (missing .in_current_span())"
+    );
+
+    // 2. Verify Anti-Swallow Gate: 503 rejection on POST /v1/worker/k8s/create emits
+    // a structured WARN log containing `error_reason`.
+    let captured = awaken_reliability_testkit::events::CapturedEvents::default();
+    let (route_fixture, route_identity) = fixture::ready_route_fixture().await;
+    let wire = K8sCreateWire {
+        wire_version: K8S_CREATE_WIRE_VERSION,
+        identity: route_identity.clone(),
+        create: K8sCreateRequest {
+            path: "/api/v1/namespaces/sandbox-ns/pods".into(),
+            object: json!({
+                "metadata": {
+                    "name": "target",
+                    "namespace": "sandbox-ns",
+                    "annotations": {"awaken.dev/realization-digest": "a".repeat(64)}
+                }
+            }),
+        },
+    };
+    let req = fixture::route_request(
+        PATH,
+        serde_json::to_vec(&wire).unwrap(),
+        Some(route_identity.worker_id.as_str()),
+    );
+    let resp = route_fixture
+        .router
+        .oneshot(req)
+        .with_subscriber(captured.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "missing frozen ledger must return 503"
+    );
+    let events = captured.snapshot();
+    assert!(
+        events.iter().any(|ev| ev.contains_key("error_reason")),
+        "503 broker rejection must emit structured WARN with error_reason, got {events:?}"
+    );
+}
+
+#[tokio::test]
 async fn mutated_create_replay_returns_terminal_409_instead_of_retryable_503() {
     let fixture::BrokerFixture {
         broker,

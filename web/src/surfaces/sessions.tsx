@@ -5,8 +5,17 @@
 import { useUnsavedGuard } from "../lib/useUnsavedGuard";
 import { text as uiText, useTranslationUpdates } from "../i18n";
 import ApiProblemNotice from "../components/app/ApiProblemNotice";
-import { ArrowRight, ExternalLink, Plus, X } from "@awaken/ui/icons";
-import { InlineNotice, Button, Card, SegmentedControl as Segmented } from "@awaken/ui";
+import { ArrowLeft, ArrowRight, ExternalLink, Plus, X } from "@awaken/ui/icons";
+import {
+  Button,
+  Card,
+  Combobox,
+  type ComboboxOption,
+  InlineNotice,
+  SearchField,
+  SegmentedControl as Segmented,
+  StatusPill as SharedStatusPill,
+} from "@awaken/ui/core";
 
 // Workspace · Sessions: the scoped session list (GET /v1/sessions,
 // tenant-scoped via ws()). Human titles stay primary; technical ids remain
@@ -19,7 +28,7 @@ import {
   managedSessionStatusPresentation,
 } from "@awaken/managed-session-projection";
 import { useEffect, useRef, useState } from "react";
-import { Link, useNavigate, useParams } from "react-router";
+import { Link, useNavigate, useParams, useSearchParams } from "react-router";
 import VaultPicker from "../components/session/VaultPicker";
 import SessionEnvironmentPicker from "../components/session/SessionEnvironmentPicker";
 import { useDefaultEnvironment, useSessionEnvironments, sessionEnvironmentAvailable } from "../lib/session-environments";
@@ -53,10 +62,10 @@ export function StatusPill({ session }: { session: Session }) {
   const status = managedSessionStatusPresentation(session.status);
   if (status === "running") {
     return (
-      <span className="ui-status-pill ui-status-pill--agent">
+      <SharedStatusPill tone="info">
         <span className="dot pulse" style={{ background: "var(--agent)" }} />
         {uiText("running")}
-      </span>
+      </SharedStatusPill>
     );
   }
   if (status === "idle") {
@@ -242,6 +251,13 @@ export function isDraftTrialSession(session: { agent: { id: string } }): boolean
   return session.agent.id.startsWith("preview-");
 }
 
+const SESSIONS_PAGE_SIZE = 20;
+type SessionFilter = "all" | "running" | "draft" | "archived";
+
+function parseSessionFilter(raw: string | null): SessionFilter {
+  return raw === "running" || raw === "draft" || raw === "archived" ? raw : "all";
+}
+
 export default function SessionsSurface() {
   useTranslationUpdates();
   const app = useApp();
@@ -250,10 +266,32 @@ export default function SessionsSurface() {
   const confirm = useConfirm();
   const toast = useToast();
   const { ws: wsId = "default" } = useParams();
+  const [searchParams, setSearchParams] = useSearchParams();
   const [creating, setCreating] = useState(false);
   const [openId, setOpenId] = useState("");
-  // Anthropic's ListSessions is not server-filtered; scope by status client-side.
-  const [filter, setFilter] = useState<"all" | "running" | "draft" | "archived">("all");
+  const [page, setPage] = useState(1);
+  // Anthropic's ListSessions is not server-filtered; scope by status/agent/query via URL params.
+  const filter = parseSessionFilter(searchParams.get("status"));
+  const agentFilter = searchParams.get("agent") || null;
+  const searchQuery = searchParams.get("q") ?? "";
+
+  const updateFilterParams = (patch: { status?: SessionFilter; agent?: string | null; q?: string }) => {
+    const next = new URLSearchParams(searchParams);
+    if ("status" in patch) {
+      if (patch.status && patch.status !== "all") next.set("status", patch.status);
+      else next.delete("status");
+    }
+    if ("agent" in patch) {
+      if (patch.agent) next.set("agent", patch.agent);
+      else next.delete("agent");
+    }
+    if ("q" in patch) {
+      if (patch.q?.trim()) next.set("q", patch.q);
+      else next.delete("q");
+    }
+    setPage(1);
+    setSearchParams(next, { replace: true });
+  };
 
   const sessions = useQuery({
     queryKey: ["sessions", wsId],
@@ -276,33 +314,95 @@ export default function SessionsSurface() {
     });
     if (approved) archive.mutate(sid);
   };
-  const rows = (sessions.data?.data ?? []).filter((s) =>
-    filter === "all"
+  const allSessions = sessions.data?.data ?? [];
+  const runningCount = allSessions.filter((s) => isManagedSessionActiveStatus(s.status) && !s.archived_at).length;
+  const draftCount = allSessions.filter((s) => isDraftTrialSession(s)).length;
+  const archivedCount = allSessions.filter((s) => Boolean(s.archived_at)).length;
+
+  const agentOptions: ComboboxOption[] = Array.from(
+    new Map(
+      allSessions.map((s) => [
+        s.agent.id,
+        {
+          value: s.agent.id,
+          label: entityDisplayName(s.agent.name, identifierLabel(s.agent.id)),
+          description: s.agent.id,
+          keywords: [s.agent.id, s.agent.name ?? ""],
+        },
+      ]),
+    ).values(),
+  ).sort((a, b) => a.label.localeCompare(b.label));
+
+  const queryNeedle = searchQuery.trim().toLowerCase();
+  const rows = allSessions.filter((s) => {
+    const matchesStatus = filter === "all"
       ? true
       : filter === "archived"
         ? !!s.archived_at
         : filter === "draft"
           ? isDraftTrialSession(s)
-          : isManagedSessionActiveStatus(s.status) && !s.archived_at,
-  );
+          : isManagedSessionActiveStatus(s.status) && !s.archived_at;
+    if (!matchesStatus) return false;
+    if (agentFilter && s.agent.id !== agentFilter) return false;
+    if (!queryNeedle) return true;
+    return [
+      sessionDisplayTitle(s.title, s.agent.id, app.locale),
+      s.id,
+      s.agent.name ?? "",
+      s.agent.id,
+    ].some((value) => value.toLowerCase().includes(queryNeedle));
+  });
+
+  const totalPages = Math.max(1, Math.ceil(rows.length / SESSIONS_PAGE_SIZE));
+  const currentPage = Math.min(page, totalPages);
+  const pageStart = (currentPage - 1) * SESSIONS_PAGE_SIZE;
+  const pagedRows = rows.slice(pageStart, pageStart + SESSIONS_PAGE_SIZE);
+  const hasActiveFilters = filter !== "all" || Boolean(agentFilter) || Boolean(queryNeedle);
 
   return (
     <>
-      <div className="row" style={{ justifyContent: "space-between" }}>
+      <div className="row sessions-toolbar" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: 10 }}>
         <Segmented
-            value={filter}
-            onChange={setFilter}
-            options={[
-              { value: "all", label: uiText("All") },
-              { value: "running", label: uiText("Running") },
-              { value: "draft", label: uiText("Draft trial runs") },
-              { value: "archived", label: uiText("Archived") },
-            ]}
-          />
+          value={filter}
+          onChange={(next) => updateFilterParams({ status: next as SessionFilter })}
+          options={[
+            { value: "all", label: uiText("{value0} ({value1})", { values: { value0: uiText("All"), value1: allSessions.length } }) },
+            { value: "running", label: uiText("{value0} ({value1})", { values: { value0: uiText("Running"), value1: runningCount } }) },
+            { value: "draft", label: uiText("{value0} ({value1})", { values: { value0: uiText("Draft trial runs"), value1: draftCount } }) },
+            { value: "archived", label: uiText("{value0} ({value1})", { values: { value0: uiText("Archived"), value1: archivedCount } }) },
+          ]}
+        />
         <Button variant="primary" onClick={() => setCreating(true)}>
           <Plus /> {uiText("New session")}
         </Button>
       </div>
+      {allSessions.length > 0 ? (
+        <div className="row sessions-filter-controls">
+          <SearchField
+            className="sessions-search-field"
+            value={searchQuery}
+            onSearch={(next) => updateFilterParams({ q: next })}
+            debounceMs={150}
+            placeholder={uiText("Filter sessions…")}
+          />
+          {agentOptions.length > 1 ? (
+            <Combobox
+              className="sessions-agent-combobox"
+              options={agentOptions}
+              value={agentFilter}
+              onValueChange={(nextValue) => updateFilterParams({ agent: nextValue })}
+              clearable={Boolean(agentFilter)}
+              placeholder={uiText("All agents")}
+              labels={{ resultsLabel: uiText("Filter by Agent"), toggle: uiText("Filter by Agent") }}
+            />
+          ) : null}
+          {hasActiveFilters ? (
+            <Button variant="ghost" size="sm" onClick={() => updateFilterParams({ status: "all", agent: null, q: "" })}>
+              {uiText("Reset")}
+            </Button>
+          ) : null}
+        </div>
+      ) : null}
       {sessions.error instanceof Error && <ApiProblemNotice intent="read" error={sessions.error} actions={<Button onClick={() => void sessions.refetch()}>{uiText("Try again")}</Button>} />}
       <Card className="responsive-table-card" style={{ padding: 0 }}>
         <table className="ui-data-grid__table">
@@ -315,10 +415,10 @@ export default function SessionsSurface() {
             </tr>
           </thead>
           <tbody>
-            {rows.map((s) => (
+            {pagedRows.map((s) => (
               <tr key={s.id}>
                 <td data-label={uiText("Session")}>
-                  <Link to={`/w/${encodeURIComponent(wsId)}/sessions/${encodeURIComponent(s.id)}`}><strong>{sessionDisplayTitle(s.title, s.agent.id, app.locale)}</strong></Link>
+                  <Link to={`/w/${encodeURIComponent(wsId)}/sessions/${encodeURIComponent(s.id)}?from=sessions`}><strong>{sessionDisplayTitle(s.title, s.agent.id, app.locale)}</strong></Link>
                   <TechnicalId value={s.id} />
                 </td>
                 <td data-label="Agent">
@@ -327,7 +427,7 @@ export default function SessionsSurface() {
                 <td data-label={uiText("Status")}>
                   <StatusPill session={s} />
                 </td>
-                <td className="responsive-table-actions" style={{ textAlign: "right" }}>
+                <td className="responsive-table-actions" style={{ textAlign: "end" }}>
                   {!s.archived_at && (
                     <Button
                       variant="ghost"
@@ -347,13 +447,34 @@ export default function SessionsSurface() {
             {!sessions.error && rows.length === 0 && (
               <tr>
                 <td colSpan={4} className="mut">
-                  {(sessions.isLoading ? "…" : (filter === "all" ? uiText("No Sessions yet. Publish an Agent, then use New session to give it real work.") : uiText("No Sessions in this state. Switch to All to review the complete history.")))}
-                  {!sessions.isLoading && filter === "all" && <PageNextStep />}
+                  {(sessions.isLoading ? "…" : (!hasActiveFilters ? uiText("No Sessions yet. Publish an Agent, then use New session to give it real work.") : uiText("No Sessions in this state. Switch to All to review the complete history.")))}
+                  {!sessions.isLoading && !hasActiveFilters && <PageNextStep />}
                 </td>
               </tr>
             )}
           </tbody>
         </table>
+        {totalPages > 1 ? (
+          <div className="row" style={{ justifyContent: "space-between", padding: "10px 14px", borderTop: "1px solid var(--line)" }}>
+            <span className="mut">
+              {uiText("{value0}–{value1} of {value2}", {
+                values: {
+                  value0: pageStart + 1,
+                  value1: Math.min(pageStart + SESSIONS_PAGE_SIZE, rows.length),
+                  value2: rows.length,
+                },
+              })}
+            </span>
+            <span className="row" style={{ gap: 6 }}>
+              <Button variant="ghost" size="sm" disabled={currentPage <= 1} onClick={() => setPage(currentPage - 1)}>
+                <ArrowLeft /> {uiText("Prev")}
+              </Button>
+              <Button variant="ghost" size="sm" disabled={currentPage >= totalPages} onClick={() => setPage(currentPage + 1)}>
+                {uiText("Next")} <ArrowRight />
+              </Button>
+            </span>
+          </div>
+        ) : null}
       </Card>
       <details>
         <summary>{uiText("Open a Session by ID")}</summary>

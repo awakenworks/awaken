@@ -19,45 +19,58 @@ use crate::agent::SUMMARIZE_PROMPT;
 use crate::backend::{CompactArtifact, CompactBackend, CompactRequest};
 use crate::config::CompactConfig;
 use crate::fold::{prefetch_fold_point, token_fold_point};
+use crate::tokens::estimate_tokens_with_prunes;
+#[cfg(test)]
+use crate::tokens::{IMAGE_ESTIMATE_CHARS, estimate_tokens, image_count};
 use async_trait::async_trait;
-use awaken_agent_contract::agent::content::{ContentBlock, elide_tool_result_images};
+#[cfg(test)]
+use awaken_agent_contract::agent::content::ContentBlock;
+use awaken_agent_contract::agent::content::elide_tool_result_images;
 use awaken_agent_contract::agent::message::{Id as MessageId, Message, Role};
 use awaken_agent_contract::agent::state::{StateKey, Store};
 use awaken_agent_contract::content_fingerprint;
 use awaken_runtime_contract::compaction::RunCompactionMarker;
 use awaken_runtime_contract::plugin::{
     CapabilityBound, ContextMessages, ContextWindow, ContextWindowPlan, Contributions,
-    HookReaction, IdBound, PhaseContext, PhaseHook, PhaseHookPoint, Plugin, PluginConfigError,
-    PluginManifest,
+    HookReaction, IdBound, LastPromptUsage, PhaseContext, PhaseHook, PhaseHookPoint, Plugin,
+    PluginConfigError, PluginManifest, ToolResultPruneMap,
 };
 
-/// A rough, deterministic token estimate (~4 chars/token) over a message slice.
-/// Cheap enough to run every `BeforeInference` without a real tokenizer; it drives
-/// the publication-frozen token-aware compaction trigger (`max_tokens`). An image
-/// has no text but costs real context, so each counts as [`IMAGE_ESTIMATE_CHARS`];
-/// otherwise a conversation of screenshots would never reach the trigger.
-fn estimate_tokens(messages: &[Message]) -> u64 {
-    let chars: usize = messages
-        .iter()
-        .map(|m| m.text_content().len() + image_count(&m.content) * IMAGE_ESTIMATE_CHARS)
-        .sum();
-    (chars / 4) as u64
+/// Calibrate the heuristic token estimate against the last observed
+/// provider-reported `prompt_tokens` when present in thread state.
+///
+/// The provider report captures tokenizer nuances plus system-prompt and
+/// tool-schema overhead that transcript-only heuristics cannot observe. When
+/// micro-compaction newly pruned messages inside the already-measured prefix
+/// before a post-prune usage report arrived, subtract the exact prefix savings
+/// so `effective_tokens` never rebounds. Taking `max(heuristic, calibrated)`
+/// preserves fail-closed compaction if a mock/under-reporting provider emits
+/// tiny usage while lifting the estimate to real billing truth on production
+/// models.
+fn calibrated_tokens(
+    conversation: &[Message],
+    prunes: &BTreeMap<String, String>,
+    state: &Store,
+) -> u64 {
+    let heuristic = estimate_tokens_with_prunes(conversation, prunes);
+    let Ok(snap) = LastPromptUsage::load(state) else {
+        return heuristic;
+    };
+    if snap.prompt_tokens == 0 || snap.transcript_len > conversation.len() {
+        return heuristic;
+    }
+    let adjusted_base = if prunes.len() > snap.pruned_tool_results {
+        let prefix = &conversation[..snap.transcript_len];
+        let unpruned = crate::tokens::estimate_tokens(prefix);
+        let pruned = estimate_tokens_with_prunes(prefix, prunes);
+        snap.prompt_tokens
+            .saturating_sub(unpruned.saturating_sub(pruned))
+    } else {
+        snap.prompt_tokens
+    };
+    let delta = estimate_tokens_with_prunes(&conversation[snap.transcript_len..], prunes);
+    heuristic.max(adjusted_base.saturating_add(delta))
 }
-
-fn image_count(blocks: &[ContentBlock]) -> usize {
-    blocks
-        .iter()
-        .map(|block| match block {
-            ContentBlock::Image { .. } => 1,
-            ContentBlock::ToolResult { content, .. } => image_count(content),
-            _ => 0,
-        })
-        .sum()
-}
-
-/// A full-size image costs about 1600×1600/750 ≈ 3400 tokens on the provider
-/// published scale. Round up to 4000 tokens because this also sets the trigger.
-const IMAGE_ESTIMATE_CHARS: usize = 4_000 * 4;
 
 /// What the summarizer sees in place of a tool's image: the base64 belongs to the
 /// raw transcript, and the summarizing model may not accept images at all.
@@ -128,6 +141,7 @@ impl CompactPlugin {
         let mut contributions = Contributions::new(COMPACT_PLUGIN_ID);
         contributions.declare_state_key(ContextMessages::KEY);
         contributions.declare_state_key(ContextWindow::KEY);
+        contributions.declare_state_key(ToolResultPruneMap::KEY);
         contributions.register_hook(Arc::new(CompactHook {
             config,
             backend: self.backend.clone(),
@@ -147,6 +161,7 @@ impl Plugin for CompactPlugin {
                 state_keys: IdBound::Exact(vec![
                     ContextMessages::KEY.into(),
                     ContextWindow::KEY.into(),
+                    ToolResultPruneMap::KEY.into(),
                 ]),
                 ..Default::default()
             },
@@ -199,13 +214,17 @@ const fn artifact_is_usable(
 }
 
 impl CompactHook {
-    fn fold_to(&self, conversation: &[Message]) -> Option<usize> {
+    fn fold_to_with_tokens(
+        &self,
+        conversation: &[Message],
+        estimated_tokens: u64,
+    ) -> Option<usize> {
         // Config publication already derived the one effective token window.
         // Absent means there is no trigger basis; Runtime never invents a
         // message-count fallback or a second ratio.
         self.config.max_tokens.and_then(|max_tokens| {
             token_fold_point(
-                estimate_tokens(conversation),
+                estimated_tokens,
                 max_tokens,
                 conversation.len(),
                 self.config.keep_last,
@@ -347,7 +366,35 @@ impl PhaseHook for CompactHook {
         if ContextMessages::load_or_default(state).contains_key(COMPACT_PLUGIN_ID) {
             return Ok(HookReaction::default());
         }
-        let Some(fold_to) = self.fold_to(conversation) else {
+
+        // Zero-LLM-token micro-compaction: prune bulky stale tool results in
+        // request view before deciding whether expensive full LLM compaction
+        // is still necessary. Freeze the prune map once per Run so multi-step
+        // tool loops never trigger staged-state key conflicts and keep the
+        // model's Prompt Cache prefix stable across steps.
+        let existing_prunes = if self.config.micro_compact.is_some() {
+            ToolResultPruneMap::load_or_default(state)
+        } else {
+            BTreeMap::new()
+        };
+        let mut effective_tokens = calibrated_tokens(conversation, &existing_prunes, state);
+        let mut micro_state_cmds = Vec::new();
+        if let Some(micro_cfg) = self.config.micro_compact.as_ref()
+            && existing_prunes.is_empty()
+        {
+            let plan = crate::micro_compact::plan_micro_compact(
+                conversation,
+                effective_tokens,
+                self.config.max_tokens,
+                micro_cfg,
+            );
+            if !plan.replacements.is_empty() {
+                effective_tokens = plan.estimated_tokens_after;
+                micro_state_cmds.push(ToolResultPruneMap::write(&plan.replacements));
+            }
+        }
+
+        let Some(fold_to) = self.fold_to_with_tokens(conversation, effective_tokens) else {
             // A soft prefetch is preparation only. It must not write the
             // hard-decision marker, otherwise a later step in this same Run can
             // never cross the hard threshold and consume the prepared artifact.
@@ -355,7 +402,7 @@ impl PhaseHook for CompactHook {
                 && let Some(max_tokens) = self.config.max_tokens
                 && let Some(prefetch_to) = prefetch_fold_point(
                     conversation.len(),
-                    estimate_tokens(conversation),
+                    effective_tokens,
                     max_tokens,
                     self.config.prefetch_ratio,
                     self.config.keep_last,
@@ -365,28 +412,37 @@ impl PhaseHook for CompactHook {
                     .prefetch(self.request(scope, conversation, prefetch_to))
                     .await;
             }
-            return Ok(HookReaction::default());
+            return Ok(HookReaction::state(micro_state_cmds));
         };
         Ok(match self.compute(conversation, fold_to).await {
             // A fold happened: record the summary under this producer in
             // `ContextMessages` (the kernel injects it request-only across steps and
             // a resumed run) *and* stage the durable, protocol-neutral marker the
             // adapter projects into the event.
-            Some(block) => HookReaction::state(vec![
-                ContextMessages::write(&BTreeMap::from([(COMPACT_PLUGIN_ID.to_string(), block)])),
-                ContextWindow::write(&ContextWindowPlan::anchored(
-                    self.config.keep_last,
-                    conversation.len(),
-                )),
-                RunCompactionMarker::command(&ctx.run_id.0),
-            ]),
+            Some(block) => {
+                micro_state_cmds.extend([
+                    ContextMessages::write(&BTreeMap::from([(
+                        COMPACT_PLUGIN_ID.to_string(),
+                        block,
+                    )])),
+                    ContextWindow::write(&ContextWindowPlan::anchored(
+                        self.config.keep_last,
+                        conversation.len(),
+                    )),
+                    RunCompactionMarker::command(&ctx.run_id.0),
+                ]);
+                HookReaction::state(micro_state_cmds)
+            }
             // The hard threshold fired but labor produced no admissible artifact:
             // record that exact hard attempt, so a later step does not start a
             // second compactor Run under the same parent Run.
-            None => HookReaction::state(vec![ContextMessages::write(&BTreeMap::from([(
-                COMPACT_PLUGIN_ID.to_string(),
-                Vec::new(),
-            )]))]),
+            None => {
+                micro_state_cmds.push(ContextMessages::write(&BTreeMap::from([(
+                    COMPACT_PLUGIN_ID.to_string(),
+                    Vec::new(),
+                )])));
+                HookReaction::state(micro_state_cmds)
+            }
         })
     }
 }
@@ -528,6 +584,253 @@ mod tests {
         // The estimate sums text across messages before dividing (6+6 = 12 → 3),
         // not per-message flooring (which would give 1+1 = 2).
         assert_eq!(estimate_tokens(&[msg("abcdef"), msg("ghijkl")]), 3);
+    }
+
+    #[test]
+    fn estimate_tokens_counts_cjk_tool_use_inputs_and_matches_micro_compact_units() {
+        // CJK: 1 non-ASCII char = 1 token (4 quarters), matching content_budget.rs.
+        assert_eq!(estimate_tokens(&[msg("中文测试")]), 4);
+        assert_eq!(estimate_tokens(&[msg("ab中文cd")]), 3);
+
+        // Large ToolUse.input (e.g., `write` file body) must be counted, not 0.
+        let large_write = Message::new(
+            MessageId("a1".into()),
+            Role::Assistant,
+            vec![ContentBlock::tool_use(
+                "call-w1",
+                "write",
+                serde_json::json!({
+                    "file_path": "/tmp/app.rs",
+                    "content": "a".repeat(8_000),
+                }),
+            )],
+        );
+        let write_tokens = estimate_tokens(&[large_write]);
+        assert!(
+            write_tokens >= 2_000,
+            "8000-byte ToolUse input must contribute >= 2000 tokens, got {write_tokens}"
+        );
+
+        // Micro-compact reclamation over CJK tool result uses the exact same
+        // quarter-token scale as estimate_tokens (zero 3x unit mismatch).
+        let cjk_result = "汉".repeat(2_400); // 2,400 tokens
+        let conv = vec![
+            Message::new(
+                MessageId("a-old".into()),
+                Role::Assistant,
+                vec![ContentBlock::tool_use(
+                    "call-old",
+                    "read",
+                    serde_json::json!({"file_path": "/tmp/zh.md"}),
+                )],
+            ),
+            Message::new(
+                MessageId("t-old".into()),
+                Role::Tool,
+                vec![ContentBlock::tool_result(
+                    "call-old",
+                    vec![ContentBlock::text(&cjk_result)],
+                )],
+            ),
+            msg("tail"),
+        ];
+        let before = estimate_tokens(&conv);
+        let plan = crate::micro_compact::plan_micro_compact(
+            &conv,
+            before,
+            Some(2_000),
+            &crate::MicroCompactConfig {
+                enabled: true,
+                trigger_ratio: 0.5,
+                keep_recent_tool_results: 0,
+                min_result_chars: 1_000,
+                ..Default::default()
+            },
+        );
+        assert_eq!(plan.replacements.len(), 1);
+        let after_direct = estimate_tokens_with_prunes(&conv, &plan.replacements);
+        assert!(
+            plan.estimated_tokens_after.abs_diff(after_direct) <= 1,
+            "micro_compact estimate ({}) and post-prune estimate ({}) must agree within 1 token",
+            plan.estimated_tokens_after,
+            after_direct
+        );
+        assert!(
+            after_direct < 200,
+            "pruning 2400-token CJK result must drop tokens below 200, got {after_direct}"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn real_prompt_usage_calibrates_compaction_trigger_for_system_overhead() {
+        use awaken_runtime_contract::plugin::LastPromptUsageSnapshot;
+
+        // Transcript alone is tiny (~10 tokens), but real provider reported
+        // 9_500 prompt_tokens on step 1 (e.g., large system prompt + tool schemas).
+        let conversation = vec![msg("hello"), msg("world"), msg("latest turn")];
+        let mut state = Store::new();
+        state.apply(&LastPromptUsage::write(&LastPromptUsageSnapshot {
+            prompt_tokens: 9_500,
+            transcript_len: 2,
+            pruned_tool_results: 0,
+        }));
+
+        let backend = fake_backend(None);
+        let plugin = CompactPlugin::new(CompactConfig {
+            keep_last: 1,
+            max_tokens: Some(9_000),
+            ..Default::default()
+        })
+        .with_backend("thread-cal", backend.clone());
+        let hook = &plugin.resolve().phase_hooks[0];
+        hook.on_phase(&phase_ctx(), &conversation, &state)
+            .await
+            .unwrap();
+        assert!(
+            !backend.summarized.lock().unwrap().is_empty(),
+            "calibrated real prompt_tokens (9500) must trigger compaction at max_tokens=9000"
+        );
+    }
+
+    #[test]
+    fn estimate_tokens_covers_all_content_block_variants_and_calibration_boundaries() {
+        use awaken_agent_contract::agent::content::{
+            ContentBlock, DocumentSource, SearchResultCitations, SearchResultContent,
+        };
+        use awaken_runtime_contract::plugin::LastPromptUsageSnapshot;
+
+        // Full ContentBlock partition: Document(Text vs Base64), SearchResult,
+        // ToolReference, Thinking, Redacted, nested ToolUse JSON.
+        let doc_text = Message::new(
+            MessageId("d1".into()),
+            Role::User,
+            vec![ContentBlock::Document {
+                source: DocumentSource::Text {
+                    media_type: "text/plain".into(),
+                    data: "文档内容测试".into(), // 6 CJK = 6 tokens
+                },
+                title: Some("abcd".into()),   // 1 token
+                context: Some("efgh".into()), // 1 token
+            }],
+        );
+        assert_eq!(estimate_tokens(&[doc_text]), 8);
+
+        let doc_pdf = Message::new(
+            MessageId("d2".into()),
+            Role::User,
+            vec![ContentBlock::Document {
+                source: DocumentSource::Base64 {
+                    media_type: "application/pdf".into(),
+                    data: "A".repeat(100_000),
+                },
+                title: None,
+                context: None,
+            }],
+        );
+        assert_eq!(estimate_tokens(&[doc_pdf]), 4_000);
+
+        let search = Message::new(
+            MessageId("s1".into()),
+            Role::Tool,
+            vec![ContentBlock::SearchResult {
+                source: "abcd".into(),
+                title: "中文".into(),
+                content: vec![SearchResultContent::text("efghijkl")],
+                citations: SearchResultCitations { enabled: true },
+            }],
+        );
+        assert_eq!(estimate_tokens(&[search]), 1 + 2 + 2);
+
+        let misc = Message::new(
+            MessageId("x1".into()),
+            Role::Assistant,
+            vec![
+                ContentBlock::ToolReference {
+                    tool_name: "abcd".into(),
+                },
+                ContentBlock::Thinking {
+                    text: "思考".into(),
+                    signature: None,
+                },
+                ContentBlock::Redacted,
+            ],
+        );
+        assert_eq!(estimate_tokens(&[misc]), 1 + 2);
+
+        // Calibration boundary matrix:
+        let conv = vec![
+            Message::new(
+                MessageId("a1".into()),
+                Role::Assistant,
+                vec![ContentBlock::tool_use(
+                    "c1",
+                    "read",
+                    serde_json::json!({"path": "a"}),
+                )],
+            ),
+            Message::new(
+                MessageId("t1".into()),
+                Role::Tool,
+                vec![ContentBlock::tool_result(
+                    "c1",
+                    vec![ContentBlock::text("汉".repeat(2_000))], // 2000 tokens
+                )],
+            ),
+            msg("abcd"), // 1 token
+        ];
+        let empty = BTreeMap::new();
+
+        // B1: prompt_tokens == 0 ignored -> heuristic
+        let mut s_zero = Store::new();
+        s_zero.apply(&LastPromptUsage::write(&LastPromptUsageSnapshot {
+            prompt_tokens: 0,
+            transcript_len: 2,
+            pruned_tool_results: 0,
+        }));
+        assert_eq!(
+            calibrated_tokens(&conv, &empty, &s_zero),
+            estimate_tokens(&conv)
+        );
+
+        // B2: transcript_len > conversation.len() -> safe fallback to heuristic (no panic)
+        let mut s_oob = Store::new();
+        s_oob.apply(&LastPromptUsage::write(&LastPromptUsageSnapshot {
+            prompt_tokens: 99_999,
+            transcript_len: 10,
+            pruned_tool_results: 0,
+        }));
+        assert_eq!(
+            calibrated_tokens(&conv, &empty, &s_oob),
+            estimate_tokens(&conv)
+        );
+
+        // B3: under-reporting mock provider (prompt_tokens=10 < heuristic~2005) -> keeps heuristic
+        let mut s_low = Store::new();
+        s_low.apply(&LastPromptUsage::write(&LastPromptUsageSnapshot {
+            prompt_tokens: 10,
+            transcript_len: 2,
+            pruned_tool_results: 0,
+        }));
+        assert_eq!(
+            calibrated_tokens(&conv, &empty, &s_low),
+            estimate_tokens(&conv)
+        );
+
+        // B4: snapshot captured before micro-compact (pruned_tool_results=0) with 3000 overhead,
+        // then c1 is pruned before next usage arrives -> subtracts prefix savings (~1990 tokens)
+        // instead of rebounding to 5000!
+        let mut s_pre_prune = Store::new();
+        s_pre_prune.apply(&LastPromptUsage::write(&LastPromptUsageSnapshot {
+            prompt_tokens: 5_000, // 2000 prefix + 3000 system overhead
+            transcript_len: 2,
+            pruned_tool_results: 0,
+        }));
+        let prunes = BTreeMap::from([("c1".to_owned(), "[cleared]".to_owned())]);
+        let post_prune_calibrated = calibrated_tokens(&conv, &prunes, &s_pre_prune);
+        assert!(
+            (3_000..=3_020).contains(&post_prune_calibrated),
+            "expected ~3003 tokens (3000 overhead + stub + tail), got {post_prune_calibrated}"
+        );
     }
 
     fn tool_image(call: &str, data: &str) -> Message {
@@ -1038,6 +1341,7 @@ mod tests {
             max_tokens: Some(10),
             prefetch_ratio: 0.75,
             instructions: None,
+            micro_compact: None,
         })
         .with_backend("thread-a", backend);
         let hook = &plugin.resolve().phase_hooks[0];
@@ -1068,6 +1372,7 @@ mod tests {
             max_tokens: Some(1_000_000),
             prefetch_ratio: 0.75,
             instructions: None,
+            micro_compact: None,
         })
         .with_backend("thread-a", backend);
         let hook = &plugin.resolve().phase_hooks[0];

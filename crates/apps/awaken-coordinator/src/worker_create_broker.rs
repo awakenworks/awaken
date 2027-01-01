@@ -9,12 +9,16 @@
 //! cannot cancel that task; losing the Coordinator process leaves InFlight and
 //! therefore Unknown rather than manufacturing a cleanup witness.
 
+#![deny(unused_must_use)]
+#![deny(clippy::let_underscore_must_use)]
+
 use awaken_container_contract::{
-    AdmittedCreateStampError, CreateReplyProfile, CreateTicketRequest, ISOLATION_ID_ANNOTATION,
-    ISOLATION_LABEL, K8S_CREATE_WIRE_VERSION, K8sCreateBrokerEffects, K8sLedgerBinding,
-    ORIGINAL_GUARD_FINALIZER, REALIZATION_DIGEST_ANNOTATION, REQUEST_DIGEST_ANNOTATION,
-    RawCreateFailurePhase, RequestJoin, TicketAdmission, TicketResult, create_request_digest,
-    original_request_metadata_matches, stamp_admitted_create,
+    AdmittedCreateStampError, BrokerHttpDisposition, CreateReplyProfile, CreateTicketRequest,
+    ISOLATION_ID_ANNOTATION, ISOLATION_LABEL, K8S_CREATE_WIRE_VERSION, K8sCreateBrokerEffects,
+    K8sLedgerBinding, ORIGINAL_GUARD_FINALIZER, OriginalReadback, REALIZATION_DIGEST_ANNOTATION,
+    REQUEST_DIGEST_ANNOTATION, RawCreateFailurePhase, RequestJoin, TicketAdmission, TicketResult,
+    classify_broker_http_status, create_request_digest, original_request_metadata_matches,
+    stamp_admitted_create,
 };
 use awaken_container_contract::{
     K8S_CREATE_PATH as PATH, K8S_CREATE_SEAL_PATH as SEAL_PATH, K8sCreateRequest,
@@ -40,6 +44,7 @@ use axum::response::{IntoResponse, Response as AxumResponse};
 use axum::routing::post;
 use axum::{Json, Router};
 use serde_json::{Value, json};
+use tracing::Instrument as _;
 
 mod response;
 use response::BrokerCreateReply;
@@ -62,6 +67,129 @@ struct AdmittedCreate {
     create: ValidatedCreate,
     profile: CreateReplyProfile,
 }
+
+/// Non-retryable terminal broker refusals. Compiled through a single mapping
+/// into 4xx HTTP statuses (`400`/`409`) so retired/gone/sealed replays can
+/// never accidentally become retryable `503` storms.
+#[derive(Debug)]
+enum BrokerTerminalRefusal {
+    InvalidRequest(&'static str),
+    InvalidOwnedRequest(String),
+    GroupSealed,
+    TicketIsolated,
+    OriginalObjectGone,
+    ImmutableReplayConflict,
+    LedgerCapacityExhausted,
+}
+
+impl BrokerTerminalRefusal {
+    #[allow(dead_code)]
+    const fn http_status_code(&self) -> u16 {
+        match self {
+            Self::InvalidRequest(_) | Self::InvalidOwnedRequest(_) => 400,
+            Self::GroupSealed
+            | Self::TicketIsolated
+            | Self::OriginalObjectGone
+            | Self::ImmutableReplayConflict
+            | Self::LedgerCapacityExhausted => 409,
+        }
+    }
+}
+
+/// Transient or uncertain broker outcomes mapped strictly to HTTP `503`.
+#[derive(Debug)]
+enum BrokerTransientUncertainty {
+    TicketInFlight,
+    OriginalObjectUnobservable,
+    Unavailable(&'static str),
+    UnavailableOwned(String),
+}
+
+/// Closed broker domain error forcing every `TicketAdmission` and
+/// `OriginalReadback` branch to classify explicitly as `Terminal` (non-retryable
+/// 4xx) or `Transient` (retryable 503).
+#[derive(Debug)]
+enum BrokerCreateError {
+    Terminal(BrokerTerminalRefusal),
+    Transient(BrokerTransientUncertainty),
+    Internal(&'static str),
+    InternalOwned(String),
+}
+
+impl From<BrokerCreateError> for ApplicationError {
+    fn from(error: BrokerCreateError) -> Self {
+        match error {
+            BrokerCreateError::Terminal(BrokerTerminalRefusal::InvalidRequest(msg)) => {
+                ApplicationError::invalid(msg)
+            }
+            BrokerCreateError::Terminal(BrokerTerminalRefusal::InvalidOwnedRequest(msg)) => {
+                ApplicationError::invalid(msg)
+            }
+            BrokerCreateError::Terminal(BrokerTerminalRefusal::GroupSealed) => {
+                ApplicationError::conflict("Worker Create request group is sealed")
+            }
+            BrokerCreateError::Terminal(BrokerTerminalRefusal::TicketIsolated) => {
+                ApplicationError::conflict("isolated Create cannot replay an original object")
+            }
+            BrokerCreateError::Terminal(BrokerTerminalRefusal::OriginalObjectGone) => {
+                ApplicationError::conflict("original Create object is no longer observable")
+            }
+            BrokerCreateError::Terminal(BrokerTerminalRefusal::ImmutableReplayConflict) => {
+                ApplicationError::conflict("Worker Create replay changed immutable request bytes")
+            }
+            BrokerCreateError::Terminal(BrokerTerminalRefusal::LedgerCapacityExhausted) => {
+                ApplicationError::conflict("Worker Create ledger capacity is exhausted")
+            }
+            BrokerCreateError::Transient(BrokerTransientUncertainty::TicketInFlight) => {
+                ApplicationError::unavailable("Worker Create request remains InFlight")
+            }
+            BrokerCreateError::Transient(
+                BrokerTransientUncertainty::OriginalObjectUnobservable,
+            ) => {
+                ApplicationError::unavailable("original Create object is temporarily unobservable")
+            }
+            BrokerCreateError::Transient(BrokerTransientUncertainty::Unavailable(msg)) => {
+                ApplicationError::unavailable(msg)
+            }
+            BrokerCreateError::Transient(BrokerTransientUncertainty::UnavailableOwned(msg)) => {
+                ApplicationError::unavailable(msg)
+            }
+            BrokerCreateError::Internal(msg) => ApplicationError::internal(msg),
+            BrokerCreateError::InternalOwned(msg) => ApplicationError::internal(msg),
+        }
+    }
+}
+
+const _: () = {
+    assert!(matches!(
+        classify_broker_http_status(BrokerTerminalRefusal::GroupSealed.http_status_code()),
+        BrokerHttpDisposition::TerminalRefusal
+    ));
+    assert!(matches!(
+        classify_broker_http_status(BrokerTerminalRefusal::TicketIsolated.http_status_code()),
+        BrokerHttpDisposition::TerminalRefusal
+    ));
+    assert!(matches!(
+        classify_broker_http_status(BrokerTerminalRefusal::OriginalObjectGone.http_status_code()),
+        BrokerHttpDisposition::TerminalRefusal
+    ));
+    assert!(matches!(
+        classify_broker_http_status(
+            BrokerTerminalRefusal::ImmutableReplayConflict.http_status_code()
+        ),
+        BrokerHttpDisposition::TerminalRefusal
+    ));
+    assert!(matches!(
+        classify_broker_http_status(
+            BrokerTerminalRefusal::LedgerCapacityExhausted.http_status_code()
+        ),
+        BrokerHttpDisposition::TerminalRefusal
+    ));
+    assert!(matches!(
+        classify_broker_http_status(503),
+        BrokerHttpDisposition::Retryable
+    ));
+};
 
 #[derive(Clone)]
 struct CreateState {
@@ -283,13 +411,26 @@ pub async fn seal_worker_requests<'a>(
         ));
     }
     let exact = binding(ledger, anchor, pod, worker, provider_id)?;
-    ledger.seal_worker(exact).await.map_err(|_| {
-        ApplicationError::unavailable("old Worker Create ledger could not be sealed")
+    ledger.seal_worker(exact).await.map_err(|error| {
+        if error
+            .to_string()
+            .contains("Create ledger ConfigMap was not found")
+        {
+            ApplicationError::unavailable(
+                "old Worker Create ledger ConfigMap was not found (pruned or deleted)",
+            )
+        } else {
+            ApplicationError::unavailable("old Worker Create ledger could not be sealed")
+        }
     })?;
     let joined = ledger
         .seal_group_and_join(exact, &group_for(worker))
         .await
-        .map_err(|_| ApplicationError::unavailable("old Worker Create requests remain unjoined"))?;
+        .map_err(|error| {
+            ApplicationError::unavailable(format!(
+                "old Worker Create requests remain unjoined: {error}"
+            ))
+        })?;
     Ok((exact, joined))
 }
 
@@ -346,6 +487,7 @@ impl K8sCreateBroker {
             Extension(worker): Extension<VerifiedWorkerContext>,
             Json(request): Json<K8sCreateWire<WorkerIdentity>>,
         ) -> AxumResponse {
+            let worker_id = request.identity.worker_id.clone();
             let result = async {
                 if request.wire_version != K8S_CREATE_WIRE_VERSION {
                     return Err(ApplicationError::invalid(
@@ -368,6 +510,12 @@ impl K8sCreateBroker {
             match result {
                 Ok(response) => response.into_http_response(),
                 Err(error) => {
+                    tracing::warn!(
+                        %worker_id,
+                        error_kind = ?error.kind,
+                        error_reason = %error,
+                        "Worker K8s Create request rejected"
+                    );
                     awaken_dispatch_http::worker_transport_response(Err(error)).into_response()
                 }
             }
@@ -378,6 +526,7 @@ impl K8sCreateBroker {
             Extension(worker): Extension<VerifiedWorkerContext>,
             Json(request): Json<K8sSealWire<WorkerIdentity>>,
         ) -> AxumResponse {
+            let worker_id = request.identity.worker_id.clone();
             let result = async {
                 if request.wire_version != K8S_CREATE_WIRE_VERSION {
                     return Err(ApplicationError::invalid(
@@ -394,6 +543,15 @@ impl K8sCreateBroker {
                         &request.expected_pod_name,
                     )
                     .await?;
+                if matches!(joined, RequestJoin::Unknown) {
+                    tracing::warn!(
+                        %worker_id,
+                        scope = %request.scope,
+                        expected_pod_name = %request.expected_pod_name,
+                        predecessor_owner = %request.predecessor.owner(),
+                        "Worker K8s Seal returned Unknown join (verify ValidatingAdmissionPolicy awaken-create-isolation and pending tickets)"
+                    );
+                }
                 let bytes = CreateReplyProfile::WholeJoin
                     .encode_body(&joined)
                     .map_err(|_| {
@@ -410,6 +568,12 @@ impl K8sCreateBroker {
             match result {
                 Ok(response) => response.into_http_response(),
                 Err(error) => {
+                    tracing::warn!(
+                        %worker_id,
+                        error_kind = ?error.kind,
+                        error_reason = %error,
+                        "Worker K8s Seal request rejected"
+                    );
                     awaken_dispatch_http::worker_transport_response(Err(error)).into_response()
                 }
             }
@@ -437,86 +601,120 @@ impl K8sCreateBroker {
         identity: WorkerIdentity,
         create: K8sCreateRequest,
     ) -> Result<BrokerCreateReply, ApplicationError> {
-        let pod = KubernetesPodIdentity::from_worker_id(&identity.worker_id)
-            .map_err(ApplicationError::invalid)?;
+        self.create_classified(directory, clock, identity, create)
+            .await
+            .map_err(ApplicationError::from)
+    }
+
+    async fn create_classified(
+        &self,
+        directory: Arc<dyn WorkerDirectory>,
+        clock: Arc<dyn WallClock>,
+        identity: WorkerIdentity,
+        create: K8sCreateRequest,
+    ) -> Result<BrokerCreateReply, BrokerCreateError> {
+        let pod = KubernetesPodIdentity::from_worker_id(&identity.worker_id).map_err(|msg| {
+            BrokerCreateError::Terminal(BrokerTerminalRefusal::InvalidOwnedRequest(msg))
+        })?;
         if pod.namespace() != self.worker_namespace || !pod.matches_worker(&identity) {
-            return Err(ApplicationError::invalid(
-                "Worker Create names another physical Pod",
+            return Err(BrokerCreateError::Terminal(
+                BrokerTerminalRefusal::InvalidRequest("Worker Create names another physical Pod"),
             ));
         }
         let record = directory
             .current(&identity.worker_id)
             .await
-            .map_err(|_| ApplicationError::unavailable("Worker Create Registry read unavailable"))?
-            .ok_or_else(|| {
-                ApplicationError::unavailable("Worker Create Registry record missing")
-            })?;
+            .map_err(|_| {
+                BrokerCreateError::Transient(BrokerTransientUncertainty::Unavailable(
+                    "Worker Create Registry read unavailable",
+                ))
+            })?
+            .ok_or(BrokerCreateError::Transient(
+                BrokerTransientUncertainty::Unavailable("Worker Create Registry record missing"),
+            ))?;
         if !current_create_worker(&record, &identity, None, clock.now_ms()) {
-            return Err(ApplicationError::invalid(
-                "Worker Create incarnation is not current and Ready",
+            return Err(BrokerCreateError::Terminal(
+                BrokerTerminalRefusal::InvalidRequest(
+                    "Worker Create incarnation is not current and Ready",
+                ),
             ));
         }
-        let anchor = record.create_ledger.ok_or_else(|| {
-            ApplicationError::unavailable("Worker Create has no frozen physical ledger")
-        })?;
+        let anchor = record.create_ledger.ok_or(BrokerCreateError::Transient(
+            BrokerTransientUncertainty::Unavailable("Worker Create has no frozen physical ledger"),
+        ))?;
         let ledger_binding = binding(
             self.ledger.as_ref(),
             &anchor,
             &pod,
             &identity,
             &self.provider_id,
-        )?;
-        let validated = validate_create(&identity, &self.sandbox_namespace, create)?;
+        )
+        .map_err(|err| {
+            BrokerCreateError::Transient(BrokerTransientUncertainty::UnavailableOwned(err.message))
+        })?;
+        let validated =
+            validate_create(&identity, &self.sandbox_namespace, create).map_err(|err| {
+                BrokerCreateError::Terminal(BrokerTerminalRefusal::InvalidOwnedRequest(err.message))
+            })?;
         let (admission, profile) = self
             .ledger
             .admit_request(ledger_binding, &validated.ticket)
             .await
             .map_err(|error| {
-                let detail = error.to_string();
                 tracing::warn!(
                     worker_id = %identity.worker_id,
                     ticket_name = %validated.ticket.name,
-                    ledger_error = %detail,
+                    ledger_error = %error,
                     "k8s create broker ledger admission failed"
                 );
-                if detail.contains("changed immutable request bytes") {
-                    ApplicationError::conflict(
-                        "Worker Create replay changed immutable request bytes",
-                    )
-                } else if detail.contains("capacity is exhausted") {
-                    ApplicationError::conflict("Worker Create ledger capacity is exhausted")
-                } else {
-                    ApplicationError::unavailable("Worker Create ledger admission unavailable")
-                }
+                classify_ledger_admission_error(error)
             })?;
         match admission {
             TicketAdmission::Forward => {
                 let (sender, receiver) = tokio::sync::oneshot::channel();
                 let broker = self.clone();
-                tokio::spawn(async move {
-                    let result = broker
-                        .forward_and_record(
-                            directory,
-                            clock,
-                            identity,
-                            pod,
-                            anchor,
-                            AdmittedCreate {
-                                create: validated,
-                                profile,
-                            },
-                        )
-                        .await;
-                    let _ = sender.send(result);
-                });
-                receiver.await.map_err(|_| {
-                    ApplicationError::unavailable(
-                        "Worker Create executor stopped before a durable result",
-                    )
-                })?
+                tokio::spawn(
+                    async move {
+                        let result = broker
+                            .forward_and_record(
+                                directory,
+                                clock,
+                                identity,
+                                pod,
+                                anchor,
+                                AdmittedCreate {
+                                    create: validated,
+                                    profile,
+                                },
+                            )
+                            .await;
+                        drop(sender.send(result));
+                    }
+                    .in_current_span(),
+                );
+                receiver
+                    .await
+                    .map_err(|_| {
+                        BrokerCreateError::Transient(BrokerTransientUncertainty::Unavailable(
+                            "Worker Create executor stopped before a durable result",
+                        ))
+                    })?
+                    .map_err(|err| match err.kind {
+                        awaken_session_execution_contract::ApplicationErrorKind::InvalidRequest => {
+                            BrokerCreateError::Terminal(BrokerTerminalRefusal::InvalidOwnedRequest(
+                                err.message,
+                            ))
+                        }
+                        awaken_session_execution_contract::ApplicationErrorKind::Internal => {
+                            BrokerCreateError::InternalOwned(err.message)
+                        }
+                        _ => BrokerCreateError::Transient(
+                            BrokerTransientUncertainty::UnavailableOwned(err.message),
+                        ),
+                    })
             }
-            TicketAdmission::InFlight => Err(ApplicationError::unavailable(
-                "Worker Create request remains InFlight",
+            TicketAdmission::InFlight => Err(BrokerCreateError::Transient(
+                BrokerTransientUncertainty::TicketInFlight,
             )),
             TicketAdmission::Finished(result @ TicketResult::Created { .. }) => {
                 let ticket = self
@@ -524,11 +722,13 @@ impl K8sCreateBroker {
                     .ticket_for(ledger_binding, &validated.ticket)
                     .await
                     .map_err(|_| {
-                        ApplicationError::unavailable("original Create ticket readback unavailable")
+                        BrokerCreateError::Transient(BrokerTransientUncertainty::Unavailable(
+                            "original Create ticket readback unavailable",
+                        ))
                     })?
-                    .ok_or_else(|| {
-                        ApplicationError::unavailable("original Create ticket missing")
-                    })?;
+                    .ok_or(BrokerCreateError::Transient(
+                        BrokerTransientUncertainty::Unavailable("original Create ticket missing"),
+                    ))?;
                 if ticket.isolation_id.is_empty()
                     || ticket.isolation_pending
                     || !matches!(
@@ -537,21 +737,27 @@ impl K8sCreateBroker {
                             if existing == &result
                     )
                 {
-                    return Err(ApplicationError::unavailable(
-                        "original Create result is not joined",
+                    return Err(BrokerCreateError::Transient(
+                        BrokerTransientUncertainty::Unavailable(
+                            "original Create result is not joined",
+                        ),
                     ));
                 }
                 let object = self
-                    .read_original_result(&validated, &result, &ticket.isolation_id, profile)
+                    .read_original_classified(&validated, &result, &ticket.isolation_id, profile)
                     .await?;
                 let current = directory.current(&identity.worker_id).await.map_err(|_| {
-                    ApplicationError::unavailable("original Create Registry readback unavailable")
+                    BrokerCreateError::Transient(BrokerTransientUncertainty::Unavailable(
+                        "original Create Registry readback unavailable",
+                    ))
                 })?;
                 if !current.as_ref().is_some_and(|record| {
                     current_create_worker(record, &identity, Some(&anchor), clock.now_ms())
                 }) {
-                    return Err(ApplicationError::unavailable(
-                        "original Create Worker authority changed during readback",
+                    return Err(BrokerCreateError::Transient(
+                        BrokerTransientUncertainty::Unavailable(
+                            "original Create Worker authority changed during readback",
+                        ),
                     ));
                 }
                 // Same endpoint, original object, no second POST and no new UID
@@ -564,21 +770,31 @@ impl K8sCreateBroker {
                     },
                     profile,
                 )
+                .map_err(|err| {
+                    BrokerCreateError::Transient(BrokerTransientUncertainty::UnavailableOwned(
+                        err.message,
+                    ))
+                })
             }
             TicketAdmission::Finished(
                 TicketResult::Isolated { .. } | TicketResult::CreatedThenIsolated { .. },
-            ) => Err(ApplicationError::unavailable(
-                "isolated Create cannot replay an original object",
+            ) => Err(BrokerCreateError::Terminal(
+                BrokerTerminalRefusal::TicketIsolated,
             )),
             TicketAdmission::Finished(TicketResult::RejectedNoEffect { code }) => {
-                BrokerCreateReply::new(status_response(code, "Rejected"), profile)
+                BrokerCreateReply::new(status_response(code, "Rejected"), profile).map_err(|err| {
+                    BrokerCreateError::Transient(BrokerTransientUncertainty::UnavailableOwned(
+                        err.message,
+                    ))
+                })
             }
-            TicketAdmission::Sealed => Err(ApplicationError::unavailable(
-                "Worker Create request group is sealed",
+            TicketAdmission::Sealed => Err(BrokerCreateError::Terminal(
+                BrokerTerminalRefusal::GroupSealed,
             )),
         }
     }
 
+    #[cfg(test)]
     async fn read_original_result(
         &self,
         validated: &ValidatedCreate,
@@ -586,31 +802,60 @@ impl K8sCreateBroker {
         nonce: &str,
         profile: CreateReplyProfile,
     ) -> Result<Value, ApplicationError> {
+        self.read_original_classified(validated, result, nonce, profile)
+            .await
+            .map_err(ApplicationError::from)
+    }
+
+    async fn read_original_classified(
+        &self,
+        validated: &ValidatedCreate,
+        result: &TicketResult,
+        nonce: &str,
+        profile: CreateReplyProfile,
+    ) -> Result<Value, BrokerCreateError> {
         let path = format!("{}/{}", validated.path, validated.ticket.name);
-        let bytes = self
+        let bytes = match self
             .ledger
             .read_original(&path, profile)
             .await
             .map_err(|phase| match phase {
                 RawCreateFailurePhase::RequestBuild => {
-                    ApplicationError::internal("original Create readback path invalid")
+                    BrokerCreateError::Internal("original Create readback path invalid")
                 }
                 RawCreateFailurePhase::Send => {
-                    ApplicationError::unavailable("original Create API readback unavailable")
+                    BrokerCreateError::Transient(BrokerTransientUncertainty::Unavailable(
+                        "original Create API readback unavailable",
+                    ))
                 }
-                RawCreateFailurePhase::Capture => ApplicationError::unavailable(
-                    "original Create API readback incomplete or outside capture policy",
-                ),
-            })?
-            .ok_or_else(|| {
-                ApplicationError::unavailable("original Create object is no longer observable")
-            })?;
+                RawCreateFailurePhase::Capture => {
+                    BrokerCreateError::Transient(BrokerTransientUncertainty::Unavailable(
+                        "original Create API readback incomplete or outside capture policy",
+                    ))
+                }
+            })? {
+            OriginalReadback::Present(bytes) => bytes,
+            OriginalReadback::Gone => {
+                return Err(BrokerCreateError::Terminal(
+                    BrokerTerminalRefusal::OriginalObjectGone,
+                ));
+            }
+            OriginalReadback::Unobservable => {
+                return Err(BrokerCreateError::Transient(
+                    BrokerTransientUncertainty::OriginalObjectUnobservable,
+                ));
+            }
+        };
         let object: Value = serde_json::from_slice(&bytes).map_err(|_| {
-            ApplicationError::unavailable("original Create API readback undecodable")
+            BrokerCreateError::Transient(BrokerTransientUncertainty::Unavailable(
+                "original Create API readback undecodable",
+            ))
         })?;
         if !original_readback_matches(&object, &validated.ticket, result, nonce) {
-            return Err(ApplicationError::unavailable(
-                "original Create API readback differs from its retained ticket",
+            return Err(BrokerCreateError::Transient(
+                BrokerTransientUncertainty::Unavailable(
+                    "original Create API readback differs from its retained ticket",
+                ),
             ));
         }
         Ok(object)
@@ -669,7 +914,11 @@ impl K8sCreateBroker {
         self.ledger
             .reserve_terminal_claim_pod_and_join(exact, &group, scope, expected_pod_name)
             .await
-            .map_err(|_| ApplicationError::unavailable("old Worker Create isolation is unverified"))
+            .map_err(|error| {
+                ApplicationError::unavailable(format!(
+                    "old Worker Create isolation is unverified: {error}"
+                ))
+            })
     }
 
     async fn forward_and_record(
@@ -809,6 +1058,93 @@ impl K8sCreateBroker {
                 ApplicationError::unavailable("Worker Create API outcome could not be retained")
             })?;
         Ok(reply)
+    }
+}
+
+/// Classify `admit_request` failures so deterministic/permanent refusals
+/// (immutable replay digest mismatch, exhausted ledger capacity, invalid ticket
+/// identity) return a terminal 400 (`BrokerHttpDisposition::TerminalRefusal`)
+/// instead of a 503 retry storm, while genuinely transient Kubernetes/CAS
+/// errors remain 503 (`UnavailableOwned`) with their diagnostic detail intact.
+fn classify_ledger_admission_error(
+    error: awaken_container_contract::RuntimeError,
+) -> BrokerCreateError {
+    let detail = error.to_string();
+    if detail.contains("changed immutable request bytes") {
+        return BrokerCreateError::Terminal(BrokerTerminalRefusal::ImmutableReplayConflict);
+    }
+    if detail.contains("capacity is exhausted") {
+        return BrokerCreateError::Terminal(BrokerTerminalRefusal::LedgerCapacityExhausted);
+    }
+    let is_permanent = detail.contains("historical Create ledger cannot admit")
+        || detail.contains("ticket has incomplete or unbounded identity")
+        || detail.contains("cannot retain all outstanding capture obligations")
+        || detail.contains("complete future write envelope is exhausted")
+        || detail.contains("must retain its future terminal guard slots");
+    if is_permanent {
+        BrokerCreateError::Terminal(BrokerTerminalRefusal::InvalidOwnedRequest(detail))
+    } else {
+        BrokerCreateError::Transient(BrokerTransientUncertainty::UnavailableOwned(format!(
+            "Worker Create ledger admission unavailable: {detail}"
+        )))
+    }
+}
+
+#[cfg(test)]
+mod admission_classification_tests {
+    use super::*;
+
+    #[test]
+    fn permanent_ledger_refusals_return_terminal_and_transient_outages_return_retryable() {
+        for permanent in [
+            "Kubernetes Create replay changed immutable request bytes",
+            "historical Create ledger cannot admit a new unreserved request",
+            "Kubernetes Create ticket has incomplete or unbounded identity",
+            "Kubernetes Create ledger capacity is exhausted",
+            "Create ledger cannot retain all outstanding capture obligations",
+            "Create ledger complete future write envelope is exhausted",
+            "Create ledger must retain its future terminal guard slots",
+            "Create ledger ConfigMap value capacity is exhausted",
+            "Create ledger annotation capacity is exhausted",
+        ] {
+            let err = classify_ledger_admission_error(
+                awaken_container_contract::RuntimeError::Backend(permanent.into()),
+            );
+            assert!(
+                matches!(err, BrokerCreateError::Terminal(_)),
+                "permanent refusal must not trigger 503 retry storm: {permanent} -> {err:?}"
+            );
+            let app_err: ApplicationError = err.into();
+            assert_eq!(
+                classify_broker_http_status(match app_err.kind {
+                    awaken_session_execution_contract::ApplicationErrorKind::InvalidRequest => 400,
+                    awaken_session_execution_contract::ApplicationErrorKind::Conflict => 409,
+                    awaken_session_execution_contract::ApplicationErrorKind::Unavailable => 503,
+                    _ => 500,
+                }),
+                BrokerHttpDisposition::TerminalRefusal
+            );
+        }
+
+        for transient in [
+            "Kubernetes Create ledger CAS did not converge",
+            "connection timed out contacting apiserver",
+        ] {
+            let err = classify_ledger_admission_error(
+                awaken_container_contract::RuntimeError::Backend(transient.into()),
+            );
+            match err {
+                BrokerCreateError::Transient(BrokerTransientUncertainty::UnavailableOwned(msg)) => {
+                    assert!(
+                        msg.contains(transient),
+                        "diagnostic detail must be preserved (anti-swallow): {msg}"
+                    );
+                }
+                other => {
+                    panic!("expected retryable UnavailableOwned for `{transient}`, got {other:?}")
+                }
+            }
+        }
     }
 }
 

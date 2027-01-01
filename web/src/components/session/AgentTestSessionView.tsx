@@ -1,6 +1,6 @@
 // @formal surface requirement=session.lifecycle.session_state
 // @formal reason: Agent test Sessions reuse the Session log owner for history, admission, approval and Stop.
-import { Button, Card } from "@awaken/ui";
+import { Button, Card } from "@awaken/ui/core";
 import ApiProblemNotice from "../app/ApiProblemNotice";
 import { useQuery } from "@tanstack/react-query";
 import { useEffect } from "react";

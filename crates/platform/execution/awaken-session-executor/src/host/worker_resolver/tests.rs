@@ -41,7 +41,7 @@ async fn session_run_reservation_repair_skips_execution_realization() {
 
     let clock = std::sync::Arc::new(awaken_lease_testkit::ManualClock::new(0));
     let store = Arc::new(
-        awaken_dispatch::open_sqlite_dispatch_store_in_memory(clock.clone())
+        awaken_dispatch_store::open_sqlite_dispatch_store_in_memory(clock.clone())
             .await
             .expect("dispatch store"),
     );
@@ -229,7 +229,7 @@ async fn durable_deferred_sandbox_publication_decision_table() {
     let storage = tempfile::tempdir().expect("isolated deferred Sandbox root");
     let clock = std::sync::Arc::new(awaken_lease_testkit::ManualClock::new(0));
     let store = Arc::new(
-        awaken_dispatch::open_sqlite_dispatch_store_in_memory(clock.clone())
+        awaken_dispatch_store::open_sqlite_dispatch_store_in_memory(clock.clone())
             .await
             .expect("dispatch store"),
     );
@@ -294,7 +294,7 @@ async fn durable_deferred_sandbox_publication_decision_table() {
     assert_eq!(sink.calls.load(Ordering::SeqCst), 2, "D2+D3");
 
     let loss_store = Arc::new(
-        awaken_dispatch::open_sqlite_dispatch_store_in_memory(clock.clone())
+        awaken_dispatch_store::open_sqlite_dispatch_store_in_memory(clock.clone())
             .await
             .expect("loss dispatch store"),
     );
@@ -480,7 +480,7 @@ async fn cold_claimed_stdio_mcp_opens_the_exact_agent_snapshot_before_staging() 
      * claim rules retain fail-closed coverage for invalid authority. */
     let clock = std::sync::Arc::new(awaken_lease_testkit::ManualClock::new(0));
     let store = Arc::new(
-        awaken_dispatch::open_sqlite_dispatch_store_in_memory(clock.clone())
+        awaken_dispatch_store::open_sqlite_dispatch_store_in_memory(clock.clone())
             .await
             .expect("dispatch store"),
     );
@@ -824,7 +824,7 @@ fn ordinary_frozen_projection() -> awaken_session_execution_contract::FrozenSess
 async fn claimed_worker_uses_only_frozen_session_realization() {
     let clock = std::sync::Arc::new(awaken_lease_testkit::ManualClock::new(0));
     let dispatch = Arc::new(
-        awaken_dispatch::open_sqlite_dispatch_store_in_memory(clock.clone())
+        awaken_dispatch_store::open_sqlite_dispatch_store_in_memory(clock.clone())
             .await
             .expect("in-memory dispatch"),
     );
@@ -1014,7 +1014,7 @@ async fn claimed_resource_conflict_is_terminal_before_realization() {
     for rule in ["workspace", "revision", "bindings"] {
         let clock = std::sync::Arc::new(awaken_lease_testkit::ManualClock::new(0));
         let dispatch = Arc::new(
-            awaken_dispatch::open_sqlite_dispatch_store_in_memory(clock.clone())
+            awaken_dispatch_store::open_sqlite_dispatch_store_in_memory(clock.clone())
                 .await
                 .unwrap(),
         );
@@ -1129,6 +1129,8 @@ async fn resource_manifest_must_match_the_durable_execution_scope() {
         session_activity_admission_required: false,
         sandbox: None,
         assignment: None,
+        initial_recovery_snapshot: None,
+        initial_session_directive: None,
     };
     let resolver = crate::host::session_worker_resolver(&host.run_assembly, &host.dispatch)
         .expect("Host dispatch resolver");
@@ -1175,6 +1177,8 @@ async fn malformed_resource_manifest_is_rejected_before_sandbox_creation() {
         session_activity_admission_required: false,
         sandbox: None,
         assignment: None,
+        initial_recovery_snapshot: None,
+        initial_session_directive: None,
     };
     let resolver = crate::host::session_worker_resolver(&host.run_assembly, &host.dispatch)
         .expect("Host dispatch resolver");
@@ -2437,6 +2441,8 @@ async fn cancellation_resolution_does_not_touch_an_invalid_sandbox_binding() {
         session_activity_admission_required: false,
         sandbox: Some("this is deliberately not a sandbox handle".to_string()),
         assignment: None,
+        initial_recovery_snapshot: None,
+        initial_session_directive: None,
     };
     let resolver = crate::host::session_worker_resolver(&host.run_assembly, &host.dispatch)
         .expect("Host dispatch resolver");
@@ -2478,7 +2484,7 @@ async fn outcome_work_receipt_installs_baseline_before_runtime_and_later_session
         );
         let clock = std::sync::Arc::new(awaken_lease_testkit::ManualClock::new(0));
         let dispatch = Arc::new(
-            awaken_dispatch::open_sqlite_dispatch_store_in_memory(clock.clone())
+            awaken_dispatch_store::open_sqlite_dispatch_store_in_memory(clock.clone())
                 .await
                 .unwrap(),
         );

@@ -620,6 +620,7 @@ async fn delete_profile(
         .await
         .map(|id| {
             Json(DeletedUserProfile {
+                user_profile_id: id.clone(),
                 id,
                 object_type: "user_profile_deleted",
             })

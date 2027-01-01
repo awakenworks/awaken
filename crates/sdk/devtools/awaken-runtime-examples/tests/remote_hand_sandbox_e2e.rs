@@ -246,12 +246,39 @@ async fn brain_runs_its_tool_inside_a_sandbox_on_a_remote_hand() {
     // Cause/effect rule: an explicit Sandbox target plus the Unix Hand executor
     // must produce one sandbox artifact and one committed result without ever
     // invoking the Brain-side trap.
+    struct Cleanup {
+        dir: std::path::PathBuf,
+        sock: std::path::PathBuf,
+    }
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.sock);
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
     let ran = Arc::new(AtomicUsize::new(0));
-    let base = std::env::temp_dir().join(format!("awaken-hand-sbx-{}", std::process::id()));
-    let path = std::env::temp_dir()
-        .join(format!("awaken-hand-sbx-{}.sock", std::process::id()))
-        .to_string_lossy()
-        .to_string();
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let rand = std::hash::BuildHasher::hash_one(
+        &std::collections::hash_map::RandomState::new(),
+        (pid, nanos),
+    );
+    let base = std::env::temp_dir().join(format!("awaken-hand-sbx-{pid}-{nanos}-{rand:08x}"));
+    let sock_root = if cfg!(unix) && std::path::Path::new("/tmp").is_dir() {
+        std::path::PathBuf::from("/tmp")
+    } else {
+        std::env::temp_dir()
+    };
+    let sock_path = sock_root.join(format!("aw-hs-{pid}-{:08x}.sock", rand as u32));
+    let _cleanup = Cleanup {
+        dir: base.clone(),
+        sock: sock_path.clone(),
+    };
+    let path = sock_path.to_string_lossy().to_string();
 
     // Hand: bind a Unix listener, accept, serve a session whose only tool is the
     // sandbox-backed echo.
@@ -299,6 +326,4 @@ async fn brain_runs_its_tool_inside_a_sandbox_on_a_remote_hand() {
     );
 
     hand.abort();
-    let _ = std::fs::remove_file(&path);
-    let _ = std::fs::remove_dir_all(&base);
 }

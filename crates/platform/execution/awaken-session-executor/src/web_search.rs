@@ -61,6 +61,23 @@ fn acp_web_tool_disposition(
     )))
 }
 
+fn tool_requires_approval(
+    toolsets: &[awaken_agent_contract::ToolsetPolicy],
+    tool_name: &str,
+) -> bool {
+    toolsets
+        .iter()
+        .filter(|toolset| toolset.source == awaken_agent_contract::ToolsetSource::Agent)
+        .any(|toolset| {
+            let effective = toolset
+                .overrides
+                .iter()
+                .find(|entry| entry.name == tool_name)
+                .map_or(toolset.default.permission, |entry| entry.policy.permission);
+            effective == awaken_agent_contract::ToolPermissionRequirement::AlwaysAsk
+        })
+}
+
 impl crate::RunCapabilities {
     /// Both web plugins consume the same Workspace-pinned credential boundary.
     /// The extension registry and the exact materializer remain their existing
@@ -146,7 +163,15 @@ impl crate::RunCapabilities {
             let execution_configuration =
                 awaken_ext_builtin_tools::web_search_execution_configuration(toolsets)
                     .map_err(crate::SessionExecutionError::bad_request)?;
-            let plugin = self.web_search_plugin(thread, execution_configuration)?;
+            let active_route = awaken_ext_builtin_tools::ActiveModelRoute::from_candidate(
+                &spec.model_binding,
+                tool_requires_approval(toolsets, awaken_ext_builtin_tools::WEB_SEARCH_TOOL_ID),
+            );
+            let plugin = Arc::new(
+                (*self.web_search_plugin(thread, execution_configuration)?)
+                    .clone()
+                    .with_active_model_route(active_route),
+            );
             if is_acp {
                 Some(
                     plugin
@@ -170,6 +195,10 @@ impl crate::RunCapabilities {
             .iter()
             .any(|id| id == awaken_ext_builtin_tools::WEB_FETCH_PLUGIN_ID)
         {
+            let active_route = awaken_ext_builtin_tools::ActiveModelRoute::from_candidate(
+                &spec.model_binding,
+                tool_requires_approval(toolsets, awaken_ext_builtin_tools::WEB_FETCH_TOOL_ID),
+            );
             let plugin = Arc::new(
                 (*self.web_fetch_plugin(
                     thread,
@@ -177,7 +206,8 @@ impl crate::RunCapabilities {
                         .map_err(crate::SessionExecutionError::bad_request)?,
                 )?)
                 .clone()
-                .with_tool_source_catalogue(&spec.tool_descriptors),
+                .with_tool_source_catalogue(&spec.tool_descriptors)
+                .with_active_model_route(active_route),
             );
             if is_acp {
                 Some(
@@ -1019,5 +1049,161 @@ mod tests {
             resolver.resolve(&rotated_access, "brave").await.is_err(),
             "R6"
         );
+    }
+
+    #[tokio::test]
+    async fn l4_configure_web_tools_wires_active_model_route_and_always_ask_into_auto() {
+        // Verifies that `configure_web_tools_for_session` derives ActiveModelRoute
+        // from `spec.model_binding` and `AlwaysAsk` from `toolsets`:
+        // - OpenAI Responses candidate + Allow => ProviderServerTool::OpenAiWebSearch
+        // - OpenAI Responses candidate + AlwaysAsk => Host tool (no provider_server_tool)
+        // - Anthropic Messages candidate + Allow => ProviderServerTool::AnthropicWebSearch
+        // - HostExecutor candidate => Host tool (no provider_server_tool)
+        use awaken_agent_contract::{
+            ToolExecutionPolicy, ToolPermissionRequirement, ToolPolicyOverride, ToolsetPolicy,
+            ToolsetSource,
+        };
+        use awaken_runtime_contract::resolved::{
+            CatalogFingerprint, InferenceEndpoint, ModelBinding, ModelProvisioning,
+            ProviderAccessKind, ProviderServerTool, ResolvedModelCandidate, ResolvedSpec,
+        };
+
+        let host = crate::SessionExecutorBuilder::ephemeral(
+            Arc::new(crate::no_model::NoModelConfiguredExecutor),
+            "stub",
+        )
+        .await
+        .build()
+        .expect("validated Host dependencies");
+
+        let make_provider_candidate = |provider: &str, dialect: &str| {
+            ResolvedModelCandidate::try_from_parts(
+                ModelBinding::parse(provider, "test-model", "native").unwrap(),
+                ModelProvisioning::Provider {
+                    provider_ref: provider.into(),
+                    route_ref: format!("{provider}/default"),
+                    access_kind: ProviderAccessKind::Direct,
+                    scope_id: awaken_agent_contract::ScopeId::from("ws_auto"),
+                    credential: None,
+                    endpoint: Box::new(InferenceEndpoint {
+                        adapter_kind: dialect.into(),
+                        api_dialect: dialect.into(),
+                        base_url: "https://api.example.test".into(),
+                        upstream_model: "test-model".into(),
+                        processing_placement: None,
+                    }),
+                    unspecified_reasoning: Default::default(),
+                    image_input: Default::default(),
+                    acp: None,
+                },
+            )
+            .unwrap()
+        };
+
+        let make_spec = |candidate: ResolvedModelCandidate| {
+            let mut plugin_config = std::collections::BTreeMap::new();
+            plugin_config.insert(
+                awaken_ext_builtin_tools::WEB_SEARCH_PLUGIN_ID.into(),
+                serde_json::json!({
+                    "provider_id": "auto",
+                    "options": { "prefer_provider_native": true },
+                    "fallbacks": [{ "provider_id": "duckduckgo", "options": {} }]
+                }),
+            );
+            ResolvedSpec {
+                model_candidates: Vec::new(),
+                catalog_fingerprint: CatalogFingerprint("auto-test".into()),
+                instructions: "test".into(),
+                max_steps: Some(4),
+                delegation_limits: Default::default(),
+                model_binding: candidate,
+                tool_descriptors: Vec::new(),
+                plugin_ids: vec![awaken_ext_builtin_tools::WEB_SEARCH_PLUGIN_ID.into()],
+                plugin_config: plugin_config.into(),
+                context_policy: Default::default(),
+                tool_presentation: Default::default(),
+            }
+        };
+
+        let allow_toolsets = vec![ToolsetPolicy {
+            source: ToolsetSource::Agent,
+            default: ToolExecutionPolicy::default(),
+            overrides: Vec::new(),
+        }];
+        let ask_toolsets = vec![ToolsetPolicy {
+            source: ToolsetSource::Agent,
+            default: ToolExecutionPolicy::default(),
+            overrides: vec![ToolPolicyOverride::new(
+                "web_search",
+                ToolExecutionPolicy {
+                    enabled: true,
+                    permission: ToolPermissionRequirement::AlwaysAsk,
+                },
+            )],
+        }];
+
+        // OpenAI Responses + Allow -> native OpenAiWebSearch
+        let (_, search, _) = host
+            .run_assembly
+            .capabilities
+            .configure_web_tools_for_session(
+                "t-openai",
+                &make_spec(make_provider_candidate("openai", "open_ai_responses")),
+                &allow_toolsets,
+                true,
+                awaken_runtime::Runtime::new(),
+            )
+            .expect("openai auto");
+        assert_eq!(
+            search.unwrap().0.provider_server_tool,
+            Some(ProviderServerTool::OpenAiWebSearch)
+        );
+
+        // OpenAI Responses + AlwaysAsk -> forced host fallback
+        let (_, search_ask, _) = host
+            .run_assembly
+            .capabilities
+            .configure_web_tools_for_session(
+                "t-openai-ask",
+                &make_spec(make_provider_candidate("openai", "open_ai_responses")),
+                &ask_toolsets,
+                true,
+                awaken_runtime::Runtime::new(),
+            )
+            .expect("openai ask fallback");
+        assert!(search_ask.unwrap().0.provider_server_tool.is_none());
+
+        // Anthropic Messages + Allow -> native AnthropicWebSearch
+        let (_, search_anthropic, _) = host
+            .run_assembly
+            .capabilities
+            .configure_web_tools_for_session(
+                "t-anthropic",
+                &make_spec(make_provider_candidate("anthropic", "anthropic_messages")),
+                &allow_toolsets,
+                true,
+                awaken_runtime::Runtime::new(),
+            )
+            .expect("anthropic auto");
+        assert_eq!(
+            search_anthropic.unwrap().0.provider_server_tool,
+            Some(ProviderServerTool::AnthropicWebSearch)
+        );
+
+        // HostExecutor -> host fallback
+        let (_, search_host, _) = host
+            .run_assembly
+            .capabilities
+            .configure_web_tools_for_session(
+                "t-host",
+                &make_spec(ResolvedModelCandidate::host(
+                    ModelBinding::parse("local", "llama", "native").unwrap(),
+                )),
+                &allow_toolsets,
+                true,
+                awaken_runtime::Runtime::new(),
+            )
+            .expect("host fallback");
+        assert!(search_host.unwrap().0.provider_server_tool.is_none());
     }
 }

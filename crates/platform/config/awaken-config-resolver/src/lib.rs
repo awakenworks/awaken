@@ -40,12 +40,19 @@ pub use executable_models::{
     ExecutableModelOption, ExecutableModelReadiness, ExecutorModelCapability,
     project_executable_models, validate_executor_offering,
 };
+/// Workspace-level permission evaluation configuration and its repository port.
+pub mod permission;
 /// Read ports for authored aggregates. The runtime host reads through these
 /// application contracts without depending on the authoring HTTP crate.
 pub mod stores;
 /// The Workspace layer of the content-capture ceiling (ADR-0050 D3): the
 /// authored configuration and its repository port.
 pub mod telemetry;
+pub use permission::{
+    InMemoryWorkspacePermissionRepository, PermissionStoreError, WorkspacePermissionConfiguration,
+    WorkspacePermissionRepository, validate_permission_configuration_write,
+    validate_stored_permission_configuration,
+};
 #[cfg(any(test, feature = "test-support"))]
 pub use reference_stores::{
     InMemoryAgentInputBindingRepository, InMemoryProfileStore, InMemoryWebhookStore,

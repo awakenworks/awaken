@@ -42,6 +42,8 @@ allInOne:
   service:
     type: ClusterIP
     port: 8080
+  # Optional dedicated admin/metrics port (set > 0 when admin_listen is configured in config.toml).
+  adminPort: 0
   # Optional pre-created Secret containing config.toml mounted at /etc/awaken/config.toml.
   # When empty, the container's built-in /etc/awaken/config.toml is used.
   existingConfigSecret: ""
@@ -78,6 +80,8 @@ control:
     type: ClusterIP
     publicPort: 8080
     internalPort: 8081
+  # Optional dedicated admin/metrics port (set > 0 when admin_listen is configured in control.toml).
+  adminPort: 0
   # Required for split topology: Secret containing control.toml (mode = "server", role = "control").
   existingConfigSecret: ""
   configKey: control.toml
@@ -110,6 +114,8 @@ coordinator:
     type: ClusterIP
     publicPort: 8080
     internalPort: 8081
+  # Optional dedicated admin/metrics port (set > 0 when admin_listen is configured in coordinator.toml).
+  adminPort: 0
   # Required for split topology: Secret containing coordinator.toml (mode = "server", role = "coordinator").
   existingConfigSecret: ""
   configKey: coordinator.toml
@@ -200,3 +206,11 @@ networkPolicy:
     kubernetes.io/metadata.name: kube-system
   # Additional egress CIDR/selectors (e.g. external PostgreSQL, LLM providers, K8s API).
   extraEgress: []
+
+# Optional Prometheus Operator ServiceMonitor for scraping /metrics from admin Services.
+metrics:
+  serviceMonitor:
+    enabled: false
+    interval: 30s
+    scrapeTimeout: 10s
+    additionalLabels: {}

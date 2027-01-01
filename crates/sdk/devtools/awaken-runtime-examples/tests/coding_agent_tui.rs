@@ -42,8 +42,27 @@ fn tui_public_entry_points_keep_their_signatures() {
 /// path is compiled and lightly run without a terminal.
 #[tokio::test]
 async fn tui_session_pieces_run_one_turn_without_a_terminal() {
-    let dir = std::env::temp_dir().join(format!("awaken_coding_tui_{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    struct TestTempDir(std::path::PathBuf);
+    impl Drop for TestTempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let rand = std::hash::BuildHasher::hash_one(
+        &std::collections::hash_map::RandomState::new(),
+        (pid, nanos),
+    );
+    let temp = TestTempDir(
+        std::env::temp_dir().join(format!("awaken_coding_tui_{pid}_{nanos}_{rand:08x}")),
+    );
+    let dir = &temp.0;
+    std::fs::create_dir_all(dir).unwrap();
     let file = dir.join("notes.txt");
     std::fs::write(&file, "status: TODO\n").unwrap();
     let path = file.to_str().unwrap().to_string();
@@ -54,7 +73,7 @@ async fn tui_session_pieces_run_one_turn_without_a_terminal() {
     let session = CodingSession::new_with_hand_context(
         build_runtime(llm),
         coding_config("scripted-model").expect("model reference is an executable binding"),
-        HandToolContext::new(&dir),
+        HandToolContext::new(dir),
         awaken_time::system_clock(),
     );
 
@@ -70,6 +89,4 @@ async fn tui_session_pieces_run_one_turn_without_a_terminal() {
         "status: DONE\n",
         "the session the TUI drives applied the approved edit"
     );
-
-    let _ = std::fs::remove_dir_all(&dir);
 }

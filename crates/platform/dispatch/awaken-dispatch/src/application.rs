@@ -311,6 +311,18 @@ pub trait WorkerExecutionStopSource: Send + Sync {
     fn owns_worker_evidence(&self, _identity: &crate::WorkerIdentity) -> bool {
         false
     }
+    /// Resolve an exact Worker incarnation from a legacy unbound occupied slot's
+    /// persisted lease owner (`worker_id:generation:incarnation_id`), ONLY when
+    /// this stop source holds single-host exclusive process-exit authority for
+    /// that exact co-located worker (e.g. `LocalProcessEvidence`).
+    ///
+    /// Default is strictly fail-closed (`None`) for Kubernetes, systemd, remote,
+    /// and unbound providers. Returning `Some` only allows recording a pure
+    /// infrastructure `WorkerProcessExit` receipt in the Worker Directory; it
+    /// never retires a physical attempt slot or asserts external effects stopped.
+    fn legacy_unbound_worker_identity(&self, _lease_owner: &str) -> Option<crate::WorkerIdentity> {
+        None
+    }
     /// Fence the closed incarnation's original provider Create admission.
     /// This independent operation supplies no process-exit or disposal receipt.
     /// Providers without a Create ledger have no additional owner to seal;
@@ -600,11 +612,13 @@ pub async fn record_occupied_worker_ends(
             .load_physical_attempt(&summary.run_id)
             .await
             .map_err(|e| ApplicationError::unavailable(e.to_string()))?;
-        let Some(identity) = attempt
-            .as_ref()
-            .and_then(|attempt| attempt.binding.as_ref())
-            .map(|binding| binding.worker().clone())
-        else {
+        let Some(identity) = attempt.as_ref().and_then(|attempt| {
+            attempt
+                .binding
+                .as_ref()
+                .map(|binding| binding.worker().clone())
+                .or_else(|| source.legacy_unbound_worker_identity(&attempt.claim.owner))
+        }) else {
             continue;
         };
         if visited.contains(&identity) || !source.owns_worker_evidence(&identity) {
@@ -780,7 +794,10 @@ pub async fn stop_committed_terminal_attempt(
     summary: &crate::DispatchSummary,
     now_ms: u64,
 ) -> Result<bool, ApplicationError> {
-    if !awaken_dispatch_execution::committed_terminal_ready(reader, summary)? {
+    let committed_ready = awaken_dispatch_execution::committed_terminal_ready(reader, summary)?;
+    let cancelled_ready =
+        !committed_ready && awaken_dispatch_execution::cancelled_quiescent_terminal_ready(summary);
+    if !committed_ready && !cancelled_ready {
         return Ok(false);
     }
     // Even a summary that says empty cannot hide a concurrent/unknown occupant.
@@ -1194,8 +1211,7 @@ impl ClaimedRunCommit<RunError> for ClaimedCommitService {
 /// Memory and non-carried backend exclusions surround the original slot
 /// operation. Store-backed adapters may carry the same transaction instead.
 /// The standing decision uses the store's original clock, never a caller clock.
-#[cfg(any(feature = "durable", test, feature = "test-support"))]
-pub(crate) async fn admit_with_incarnation_guard(
+pub async fn admit_with_incarnation_guard(
     dispatch: &dyn DispatchExecution,
     now_ms: u64,
     claim: &crate::RunClaim,
@@ -1230,8 +1246,7 @@ pub(crate) async fn admit_with_incarnation_guard(
     admission
 }
 
-#[cfg(any(feature = "durable", test, feature = "test-support"))]
-pub(crate) fn validate_guarded_incarnation_identity(
+pub fn validate_guarded_incarnation_identity(
     snapshot: &awaken_worker_contract::WorkerSnapshot,
     claim: &crate::RunClaim,
     binding: Option<&crate::AttemptExecutionBinding>,
@@ -1402,6 +1417,278 @@ mod tests {
         assert_eq!(
             ApplicationError::unavailable("x").kind,
             ApplicationErrorKind::Unavailable
+        );
+    }
+
+    #[tokio::test]
+    async fn stop_committed_terminal_attempt_cancelled_quiescent_decision_table() {
+        // FMECA cause/effect decision table for the Coordinator Ingress gate:
+        //   R1:  IdentityConflict + Pending + cancel=true + quiescent => Err(InvalidRequest)
+        //   R2:  Exact(NaturalEnd) + Pending + cancel=true + quiescent => Ok(true)
+        //   R3a: Nonterminal + Pending + cancel=true + quiescent => Ok(true)
+        //   R3b: Nonterminal + Awaiting + cancel=true + quiescent => Ok(true)
+        //   R4a: Nonterminal + Leased + cancel=true + physical_attempt_active=true => Ok(false)
+        //   R4b: Nonterminal + Leased + cancel=true + quiescent => Ok(false)
+        //   R5:  Nonterminal + Pending + cancel=false + quiescent => Ok(false)
+        //   R6:  Nonterminal + Pending + cancel=true + summary says inactive but store has active attempt => Err(Unavailable)
+        use awaken_agent_contract::agent::run::{
+            EndCause, Id as RunId, Record as RunRecord, RunState,
+        };
+        use awaken_agent_contract::thread::read::committed_thread_view::CommittedThreadView;
+        use awaken_dispatch_contract::{
+            DispatchAdministration as _, DispatchAttemptControl as _, DispatchClaims as _,
+            DispatchControlReads as _, DispatchEnqueue as _, DispatchSettlement as _,
+        };
+        use awaken_runtime_contract::ExecutableAgentSnapshot;
+        use awaken_runtime_contract::activation::RunActivation;
+        use std::sync::Arc;
+
+        struct StaticView(Option<RunRecord>);
+        impl CommittedThreadView for StaticView {
+            fn committed_messages(
+                &self,
+                _: &awaken_agent_contract::agent::thread::Id,
+            ) -> Vec<awaken_agent_contract::agent::message::Message> {
+                Vec::new()
+            }
+            fn run(&self, _: &RunId) -> Option<RunRecord> {
+                self.0.clone()
+            }
+            fn latest_run(
+                &self,
+                _: &awaken_agent_contract::agent::thread::Id,
+            ) -> Option<RunRecord> {
+                self.0.clone()
+            }
+            fn resume_ticket(
+                &self,
+                _: &RunId,
+            ) -> Option<awaken_agent_contract::agent::awaiting::ResumeTicket> {
+                None
+            }
+            fn open_wait_for_thread(
+                &self,
+                _: &awaken_agent_contract::agent::thread::Id,
+            ) -> Option<(RunId, awaken_agent_contract::agent::awaiting::ResumeTicket)> {
+                None
+            }
+            fn run_state(&self, _: &RunId) -> Option<RunState> {
+                self.0.as_ref().map(|r| r.state.clone())
+            }
+        }
+
+        let make_activation = |run: &str, thread: &str| {
+            RunActivation::new(
+                RunId(run.into()),
+                awaken_agent_contract::agent::thread::Id(thread.into()),
+                ExecutableAgentSnapshot::builder("app-decision-table")
+                    .model(
+                        awaken_runtime_contract::resolved::ModelBinding::parse(
+                            "test", "test", "native",
+                        )
+                        .unwrap(),
+                    )
+                    .build(),
+                Vec::new(),
+            )
+        };
+
+        let clock = Arc::new(awaken_lease_testkit::ManualClock::new(100));
+        let store = crate::MemoryDispatchStore::new(clock);
+        let run_pending = RunId("ing-r3a".into());
+        let thread = awaken_agent_contract::agent::thread::Id("ing-thread".into());
+        store
+            .enqueue(crate::RunDispatch::new(make_activation(
+                "ing-r3a",
+                "ing-thread",
+            )))
+            .await
+            .unwrap();
+        store.cancel(&run_pending).await.unwrap();
+        let pending_cancelled = store.dispatch_summary(&run_pending).await.unwrap().unwrap();
+
+        // R1: IdentityConflict + cancelled Pending => Err(InvalidRequest)
+        let conflict = StaticView(Some(RunRecord {
+            id: run_pending.clone(),
+            thread_id: awaken_agent_contract::agent::thread::Id("wrong-thread".into()),
+            state: RunState::Ended(EndCause::NaturalEnd),
+        }));
+        let err =
+            stop_committed_terminal_attempt(&store, None, None, &conflict, &pending_cancelled, 100)
+                .await
+                .expect_err("R1 must fail closed");
+        assert_eq!(err.kind, ApplicationErrorKind::InvalidRequest, "R1");
+
+        // R2: Exact(NaturalEnd) + cancelled Pending => Ok(true)
+        let natural = StaticView(Some(RunRecord {
+            id: run_pending.clone(),
+            thread_id: thread.clone(),
+            state: RunState::Ended(EndCause::NaturalEnd),
+        }));
+        assert!(
+            stop_committed_terminal_attempt(&store, None, None, &natural, &pending_cancelled, 100)
+                .await
+                .unwrap(),
+            "R2"
+        );
+
+        // R3a: Nonterminal + cancelled Pending + quiescent => Ok(true)
+        let empty = StaticView(None);
+        assert!(
+            stop_committed_terminal_attempt(&store, None, None, &empty, &pending_cancelled, 100)
+                .await
+                .unwrap(),
+            "R3a: cancelled quiescent Pending must be admitted for boundary terminal recovery"
+        );
+
+        // R3b: Nonterminal + cancelled Awaiting + quiescent => Ok(true)
+        let run_awaiting = RunId("ing-r3b".into());
+        store
+            .enqueue(crate::RunDispatch::new(make_activation(
+                "ing-r3b",
+                "ing-thread-b",
+            )))
+            .await
+            .unwrap();
+        let parked = store
+            .claim_run(&run_awaiting, "w-b", 1_000, &Default::default())
+            .await
+            .unwrap()
+            .unwrap();
+        store
+            .settle(
+                &run_awaiting,
+                parked.lease.epoch(),
+                crate::DispatchOutcome::Awaiting,
+                &[],
+            )
+            .await
+            .unwrap();
+        store.cancel(&run_awaiting).await.unwrap();
+        let awaiting_cancelled = store
+            .dispatch_summary(&run_awaiting)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(awaiting_cancelled.state, crate::DispatchState::Awaiting);
+        assert!(
+            stop_committed_terminal_attempt(&store, None, None, &empty, &awaiting_cancelled, 100)
+                .await
+                .unwrap(),
+            "R3b: cancelled quiescent Awaiting must be admitted for boundary terminal recovery"
+        );
+
+        // R4a & R4b & R6:
+        // - R4a: active physical attempt + cancel (revokes lease back to Pending, physical_attempt_active=true) => Ok(false)
+        // - R4b: live Leased cancellation claim (state=Leased, cancel=true, physical_attempt_active=false) => Ok(false)
+        // - R6: stale summary claims Pending + physical_attempt_active=false while store has active attempt => Err(Unavailable)
+        let run_active = RunId("ing-r4a".into());
+        store
+            .enqueue(crate::RunDispatch::new(make_activation(
+                "ing-r4a",
+                "ing-thread-4a",
+            )))
+            .await
+            .unwrap();
+        let snap_r4 = awaken_worker_contract::WorkerSnapshot {
+            identity: crate::WorkerIdentity {
+                worker_id: "w-4".into(),
+                incarnation_id: "inc-4".into(),
+                generation: 1,
+            },
+            state: awaken_worker_contract::WorkerState::Ready,
+            manifest: awaken_worker_contract::WorkerManifest::default(),
+            capability_fingerprint: "fp-4".into(),
+            in_flight: 1,
+            warm_environment_shapes: Default::default(),
+            credential_observations: Default::default(),
+            acp_capability_observations: Default::default(),
+            expires_at_ms: 100_000,
+        };
+        let claimed = store
+            .claim_run(
+                &run_active,
+                &snap_r4.identity.lease_owner(),
+                1_000,
+                &Default::default(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let claim = crate::RunClaim::from(&claimed.lease);
+        let guard = awaken_worker_contract::WorkerIncarnationGuard::new((), snap_r4);
+        assert_eq!(
+            store
+                .admit_attempt_guarded(&claim, None, guard, false)
+                .await
+                .unwrap(),
+            awaken_dispatch_contract::AttemptAdmission::Applied
+        );
+        store.cancel(&run_active).await.unwrap();
+        let active_cancelled = store.dispatch_summary(&run_active).await.unwrap().unwrap();
+        assert_eq!(active_cancelled.state, crate::DispatchState::Pending);
+        assert!(active_cancelled.cancellation_requested);
+        assert!(active_cancelled.physical_attempt_active);
+        assert!(
+            !stop_committed_terminal_attempt(&store, None, None, &empty, &active_cancelled, 100)
+                .await
+                .unwrap(),
+            "R4a: cancelled dispatch with active physical attempt must return false"
+        );
+
+        // R4b: a live Leased cancellation claim (claimed after cancel, no physical attempt yet) => Ok(false)
+        let run_leased = RunId("ing-r4b".into());
+        store
+            .enqueue(crate::RunDispatch::new(make_activation(
+                "ing-r4b",
+                "ing-thread-4b",
+            )))
+            .await
+            .unwrap();
+        store.cancel(&run_leased).await.unwrap();
+        let _reclaimed = store
+            .claim_run(&run_leased, "w-4b", 1_000, &Default::default())
+            .await
+            .unwrap()
+            .unwrap();
+        let leased_cancelled = store.dispatch_summary(&run_leased).await.unwrap().unwrap();
+        assert_eq!(leased_cancelled.state, crate::DispatchState::Leased);
+        assert!(leased_cancelled.cancellation_requested);
+        assert!(!leased_cancelled.physical_attempt_active);
+        assert!(
+            !stop_committed_terminal_attempt(&store, None, None, &empty, &leased_cancelled, 100)
+                .await
+                .unwrap(),
+            "R4b: live Leased cancellation claim must stay out of quiescent-cancel gate"
+        );
+
+        // R6: Disagreement — stale summary claims Pending + physical_attempt_active=false while store has active attempt => Err(Unavailable)
+        let mut stale_summary = active_cancelled.clone();
+        stale_summary.physical_attempt_active = false;
+        let err = stop_committed_terminal_attempt(&store, None, None, &empty, &stale_summary, 100)
+            .await
+            .expect_err("R6: summary/physical-attempt disagreement must fail closed");
+        assert_eq!(err.kind, ApplicationErrorKind::Unavailable, "R6");
+
+        // R5: Nonterminal + uncancelled Pending + quiescent => Ok(false)
+        let run_uncancelled = RunId("ing-r5".into());
+        store
+            .enqueue(crate::RunDispatch::new(make_activation(
+                "ing-r5",
+                "ing-thread-5",
+            )))
+            .await
+            .unwrap();
+        let pending_uncancelled = store
+            .dispatch_summary(&run_uncancelled)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            !stop_committed_terminal_attempt(&store, None, None, &empty, &pending_uncancelled, 100)
+                .await
+                .unwrap(),
+            "R5: uncancelled Pending must stay false"
         );
     }
 }

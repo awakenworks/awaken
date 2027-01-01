@@ -19,6 +19,7 @@ pub struct awaken_provider_genai::GenaiExecutor
 impl awaken_provider_genai::GenaiExecutor
 pub fn awaken_provider_genai::GenaiExecutor::from_materialized_endpoint(awaken_provider_genai::AdapterKind, impl core::convert::Into<alloc::string::String>, impl core::convert::Into<alloc::string::String>) -> awaken_runtime_contract::llm::Result<Self>
 pub fn awaken_provider_genai::GenaiExecutor::from_materialized_provider_endpoint(impl core::convert::Into<alloc::string::String>, awaken_provider_genai::AdapterKind, impl core::convert::Into<alloc::string::String>, impl core::convert::Into<alloc::string::String>, awaken_runtime_contract::resolved::UnspecifiedReasoning) -> awaken_runtime_contract::llm::Result<Self>
+pub fn awaken_provider_genai::GenaiExecutor::with_default_prompt_cache(self, awaken_runtime_contract::agent_bindings::PromptCacheControl) -> Self
 impl awaken_runtime_contract::llm::LlmExecutor for awaken_provider_genai::GenaiExecutor
 pub fn awaken_provider_genai::GenaiExecutor::effect_scope(&self, &awaken_runtime_contract::llm::ChatRequest) -> awaken_runtime_contract::model_operation::reentry::ModelEffectScope
 pub fn awaken_provider_genai::GenaiExecutor::infer<'life0, 'async_trait>(&'life0 self, awaken_runtime_contract::llm::ChatRequest) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = awaken_runtime_contract::llm::Result<awaken_runtime_contract::llm::ChatResponse>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait

@@ -6,8 +6,16 @@ import ApiProblemNotice from "../app/ApiProblemNotice";
 import { useSubmittedDraft } from "../../lib/useSubmittedDraft";
 import { useApplicationProtocolHistory } from "../../lib/useApplicationProtocolHistory";
 import { text as uiText, useTranslationUpdates } from "../../i18n";
-import { ArrowLeft, ArrowRight, RefreshCw, X } from "@awaken/ui/icons";
-import { InlineNotice, Button, ChatComposer, ChatMarkdown, ChatMessage, ChatMessageList, ChatThinking, CopyButton, ToolCallCard } from "@awaken/ui";
+import { ArrowLeft, ArrowRight, Code2, RefreshCw, X } from "@awaken/ui/icons";
+import { Button, CopyButton, InlineNotice } from "@awaken/ui/core";
+import {
+  ChatComposer,
+  ChatMarkdown,
+  ChatMessage,
+  ChatMessageList,
+  ChatThinking,
+  ToolCallCard,
+} from "@awaken/ui/ai";
 // Protocol-specific Preview adapters and their bounded event inspector. Both
 // adapters use one Session-bound Application Access Token; management cookies
 // and service API keys never enter this browser transport.
@@ -16,7 +24,9 @@ import type { BaseEvent, HttpAgent, Message as AgUiMessage } from "@ag-ui/client
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useApp } from "../../lib/app-state";
-import { EmptyState } from "../ui";
+import { CodeBlock, EmptyState } from "../ui";
+import { buildSanitizedCurlFromEvent, codeFocusForProtocolEvent } from "../../lib/agent-integration-code";
+import { classifyDebugPayload, formatDebugPayload } from "../../lib/safe-json";
 
 export type { ApplicationProtocolAccess as PreviewAccess } from "../../lib/api/application-protocol";
 import type { ApplicationProtocolAccess as PreviewAccess } from "../../lib/api/application-protocol";
@@ -125,11 +135,16 @@ export function previewToolLabel(name: string, locale: AgentsLocale): string {
 export function ProtocolEventInspector({
   events,
   onClear,
+  onLocateInCode,
+  access,
 }: {
   events: PreviewProtocolEvent[];
   onClear: () => void;
+  onLocateInCode?: (event: PreviewProtocolEvent) => void;
+  access?: Pick<PreviewAccess, "threadId" | "agentId">;
 }) {
   useTranslationUpdates();
+  const baseUrl = typeof window === "undefined" ? "" : window.location.origin;
   return (
     <section className="agent-preview-events" aria-label={uiText("Protocol events")}>
       <div className="agent-preview-events__header">
@@ -144,15 +159,39 @@ export function ProtocolEventInspector({
       <div className="agent-preview-events__list" role="log" aria-live="polite">
         {(events.length === 0 ? (
           <p className="mut">{uiText("Send a task to see this protocol's event sequence.")}</p>
-        ) : retainProtocolEvents(events, 60).map((event) => (
-          <details className="agent-preview-event" key={event.id}>
-            <summary>
-              <span aria-hidden="true">{(event.direction === "request" ? <ArrowRight /> : <ArrowLeft />)}</span>{" "}
-              <code>{event.type}</code>
-            </summary>
-            <pre>{typeof event.payload === "string" ? event.payload : JSON.stringify(event.payload, null, 2)}</pre>
-          </details>
-        )))}
+        ) : retainProtocolEvents(events, 60).map((event) => {
+          const focus = codeFocusForProtocolEvent(event);
+          const formatted = formatDebugPayload(classifyDebugPayload(event.payload));
+          return (
+            <details className="agent-preview-event" key={event.id}>
+              <summary>
+                <span aria-hidden="true">{(event.direction === "request" ? <ArrowRight /> : <ArrowLeft />)}</span>{" "}
+                <code>{event.type}</code>
+              </summary>
+              {(onLocateInCode && focus) || (event.direction === "request" && access) ? (
+                <div className="agent-preview-event__actions">
+                  {onLocateInCode && focus ? (
+                    <Button variant="ghost" size="sm" onClick={() => onLocateInCode(event)}>
+                      <Code2 size={14} /> {uiText("Locate in code")}
+                    </Button>
+                  ) : null}
+                  {event.direction === "request" && access ? (
+                    <CopyButton
+                      value={buildSanitizedCurlFromEvent(event, baseUrl, access)}
+                      label={uiText("Copy as cURL")}
+                      copiedLabel={uiText("Copied")}
+                    />
+                  ) : null}
+                </div>
+              ) : null}
+              <CodeBlock
+                code={formatted.code}
+                language={formatted.language}
+                ariaLabel={event.type}
+              />
+            </details>
+          );
+        }))}
       </div>
     </section>
   );
@@ -320,7 +359,7 @@ export function AgUiConversation({
                           ? uiText("done")
                           : uiText("awaiting result")}
                       input={tool.function.arguments}
-                      output={result?.content ?? result?.error ?? null}
+                      output={result ? (result.content != null ? agUiMessageText(result) : (result.error ?? null)) : null}
                       defaultOpen={Boolean(result?.error)}
                       labels={{
                         input: uiText("Input"),

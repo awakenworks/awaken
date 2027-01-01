@@ -156,6 +156,10 @@ impl K8sWorkerCreateLedger {
             metadata: ObjectMeta {
                 name: Some(name),
                 namespace: Some(self.control_namespace.clone()),
+                labels: Some(BTreeMap::from([(
+                    "awaken.dev/resource".into(),
+                    "worker-create-ledger".into(),
+                )])),
                 annotations: Some(annotations),
                 ..Default::default()
             },
@@ -324,7 +328,13 @@ impl K8sWorkerCreateLedger {
     ) -> Result<(ConfigMap, WorkerCreateLedgerState), RuntimeError> {
         let desired = self.expected(binding)?;
         let api: Api<ConfigMap> = Api::namespaced(self.client.clone(), &self.control_namespace);
-        let observed = api.get(binding.ledger_name).await.map_err(backend)?;
+        let observed = api.get(binding.ledger_name).await.map_err(|error| {
+            if matches!(error, kube::Error::Api(ref response) if response.code == 404) {
+                backend("Kubernetes Create ledger ConfigMap was not found (404)")
+            } else {
+                backend(error)
+            }
+        })?;
         if self.verify(&desired, &observed)? != binding.ledger_uid
             || observed
                 .metadata
@@ -359,7 +369,7 @@ impl K8sWorkerCreateLedger {
     ) -> Result<R, RuntimeError> {
         let api: Api<ConfigMap> = Api::namespaced(self.client.clone(), &self.control_namespace);
         let desired = self.expected(binding)?;
-        for _ in 0..CAS_ATTEMPTS {
+        for attempt in 0..CAS_ATTEMPTS {
             let (mut object, mut state) = self.load_exact(binding).await?;
             let (result, changed) = transition(&mut object, &mut state)?;
             if changed || state.reply_profile() == CreateReplyProfile::FreshCreate {
@@ -393,7 +403,13 @@ impl K8sWorkerCreateLedger {
                     capacity::validate_candidate(&updated, &state)?;
                     return Ok(result);
                 }
-                Err(error) if api_conflict(&error) => continue,
+                Err(error) if api_conflict(&error) => {
+                    if attempt + 1 < CAS_ATTEMPTS {
+                        let backoff_ms = 15_u64.saturating_mul((attempt as u64) + 1).min(200);
+                        tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
+                    }
+                    continue;
+                }
                 Err(error) => return Err(backend(error)),
             }
         }

@@ -26,6 +26,43 @@ use crate::{
 };
 use awaken_provisioning_contract::SandboxFile;
 
+/// Pure decision kernel for in-container quiescence during Sandbox disposal.
+///
+/// Separates three distinct safety contracts:
+/// - Writable durable secrets ALWAYS fail closed when unquiet (rotated
+///   in-container credentials may be newer than host/broker copies).
+/// - Effectless (`effect_fence.is_none()`) sandboxes with pending writable
+///   native Memory mounts report `ReportSkippedMemoryHarvest` after removal.
+/// - Fenced terminal disposal (Host terminal-v2 already owns Memory) and
+///   mountless ephemeral sandboxes (e.g. capability probes) with zero pending
+///   in-container reads return `Complete` so unquiescable/deleting containers
+///   never livelock cleanup or falsely fail probes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DisposalQuiescenceDecision {
+    Complete,
+    FailClosedWritableSecrets,
+    ReportSkippedMemoryHarvest,
+}
+
+#[must_use]
+pub(crate) const fn disposal_quiescence_decision(
+    effect_fenced: bool,
+    has_writable_secrets: bool,
+    is_quiet: bool,
+) -> DisposalQuiescenceDecision {
+    if is_quiet {
+        return DisposalQuiescenceDecision::Complete;
+    }
+    if has_writable_secrets {
+        return DisposalQuiescenceDecision::FailClosedWritableSecrets;
+    }
+    if effect_fenced {
+        DisposalQuiescenceDecision::Complete
+    } else {
+        DisposalQuiescenceDecision::ReportSkippedMemoryHarvest
+    }
+}
+
 /// What cleanup managed to take out of an environment before removing it.
 ///
 /// Reaping is what makes a workspace read sound, so when the container cannot
@@ -132,27 +169,28 @@ impl<R: ContainerRuntime + 'static> ContainerSandbox<R> {
         // claim. Managed terminal/continuation cleanup carries an effect
         // fence and must use Host terminal-v2 reconciliation plus the explicit
         // acknowledgement port instead of replaying this stale claim.
-        if effect_fence.is_some() {
-            // Fenced terminal disposal never runs RunV1 in-container memory harvest,
-            // and `write_back_secrets` above has already failed closed if any
-            // writable durable credential required quiescence. Returning
-            // `SkippedInContainerReads` here when no in-container read was skipped
-            // would abort `prepare_disposal_for_effect` before `dispose_for_effect`
-            // can remove a failed/deleting Pod and its retained PVC.
-            return Ok(DisposalHarvest::Complete);
-        }
-        let skipped_memory_harvest = self.harvest_memory_snapshots(&seal).await?;
-        Ok(match seal.unquiet() {
-            None => DisposalHarvest::Complete,
-            // An already-absent container has no live processes left to
-            // quiesce. Once durable credential write-back (checked above) and
-            // writable native Memory harvesting owed no in-container read,
-            // nothing was skipped.
-            Some(_) if seal.container_absent() && !skipped_memory_harvest => {
-                DisposalHarvest::Complete
-            }
-            Some(why) => DisposalHarvest::SkippedInContainerReads(why.to_string()),
-        })
+        let skipped_memory_harvest = if effect_fence.is_none() {
+            self.harvest_memory_snapshots(&seal).await?
+        } else {
+            false
+        };
+        let effectively_quiet =
+            seal.unquiet().is_none() || (seal.container_absent() && !skipped_memory_harvest);
+        Ok(
+            match disposal_quiescence_decision(effect_fence.is_some(), false, effectively_quiet) {
+                DisposalQuiescenceDecision::Complete => DisposalHarvest::Complete,
+                DisposalQuiescenceDecision::ReportSkippedMemoryHarvest => {
+                    DisposalHarvest::SkippedInContainerReads(
+                        seal.unquiet()
+                            .expect("unquiet decision guarantees reason")
+                            .to_string(),
+                    )
+                }
+                DisposalQuiescenceDecision::FailClosedWritableSecrets => {
+                    unreachable!("secret writebacks are enforced before memory harvest")
+                }
+            },
+        )
     }
 
     /// Copy each writable native Memory mount back out of the container.

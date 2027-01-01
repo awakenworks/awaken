@@ -2,6 +2,14 @@
 
 Notable changes to `awaken-agent-contract`. Versions follow the [SDK versioning policy](../../../../docs/design/sdk-versioning.md); the first entry is compared with the SDK baseline `50b3f3e22d` (`1.0.0`).
 
+## [2.0.0] - Unreleased
+
+### Breaking
+
+- `agent::run::Failure::Inference` gains `retry_after_secs: Option<u64>` so
+  structured provider retry hints propagate from runtime execution through
+  committed failure records and protocol encoders.
+
 ## [1.0.1] - 2026-12-27
 
 - Align workspace version for the Awaken 1.0.1 patch release (no public API changes).

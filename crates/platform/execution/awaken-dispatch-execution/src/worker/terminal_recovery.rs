@@ -100,6 +100,7 @@ impl<S: Dispatch + 'static> DispatchWorker<S> {
         let cause = EndCause::Error(Failure::Inference {
             code: code.into(),
             message: message.into(),
+            retry_after_secs: None,
         });
         let dispatch = super::claimed_dispatch_span(claimed);
         self.prepare_and_end_claimed_before_execution(claimed, cause)
@@ -374,8 +375,16 @@ impl<S: Dispatch + 'static> DispatchWorker<S> {
             self.refresh_local_recovery_projection(&row.thread_id, run_id)
                 .await?;
         }
-        if !matches!(self.reader.run_state(run_id), Some(RunState::Ended(_))) {
+        let committed_ready = crate::committed_terminal_ready(self.reader.as_ref(), &row)
+            .map_err(|error| Error::Dispatch(crate::DispatchError::Rejected(error.to_string())))?;
+        let cancelled_ready = !committed_ready && crate::cancelled_quiescent_terminal_ready(&row);
+        if !committed_ready && !cancelled_ready {
             return Ok(None);
+        }
+        if cancelled_ready && control.load_physical_attempt(run_id).await?.is_some() {
+            return Err(Error::Dispatch(crate::DispatchError::Unavailable(
+                "terminal summary and original physical attempt disagree".into(),
+            )));
         }
         let Some(claimed) = control
             .claim_for_terminal_recovery(run_id, &self.owner, self.lease_ms)
@@ -423,17 +432,27 @@ impl<S: Dispatch + 'static> DispatchWorker<S> {
         // fenced settlement one indivisible protocol for every entry point.
         self.install_claimed_recovery_projection(&claimed, claimed.request.thread_id(), None)
             .await?;
-        let Some(terminal) = self.committed_terminal_for_claim(&claimed)? else {
-            let _ = self
-                .settle(&claimed, None, DispatchOutcome::Awaiting, &[])
-                .await?;
-            return Ok(None);
+        let result = match self.committed_terminal_for_claim(&claimed)? {
+            Some(terminal) => self
+                .settle_projected_terminal(&claimed, terminal, &[])
+                .await
+                .map(CommittedTerminalSettlement::into_processed),
+            None if claimed.cancellation_requested => {
+                self.end_claimed_before_execution(
+                    &claimed,
+                    awaken_agent_contract::agent::run::EndCause::Cancelled,
+                )
+                .await
+            }
+            None => {
+                let _ = self
+                    .settle(&claimed, None, DispatchOutcome::Awaiting, &[])
+                    .await?;
+                return Ok(None);
+            }
         };
-        match self
-            .settle_projected_terminal(&claimed, terminal, &[])
-            .await
-        {
-            Ok(settled) => Ok(settled.into_processed()),
+        match result {
+            Ok(processed) => Ok(processed),
             Err(error) if error.is_settlement_observation_pending() => {
                 // The Session observer has not yet accepted the committed
                 // terminal boundary. No Done receipt was written. Release only
@@ -442,7 +461,7 @@ impl<S: Dispatch + 'static> DispatchWorker<S> {
                 // letting the Coordinator scanner re-own it indefinitely.
                 let claim = RunClaim::from(&claimed.lease);
                 let retry_after_ms =
-                    crate::pool::claim_failure_backoff(claim.epoch).as_millis() as u64;
+                    crate::pool::claim_retry_backoff(&error, &claim).as_millis() as u64;
                 crate::pool::defer_failed_claim(self.store.as_ref(), &claim, retry_after_ms)
                     .await?;
                 Err(error)

@@ -200,7 +200,7 @@ async function main() {
         skill_id: skill.id,
         betas: BETAS,
       });
-      assert.equal(download.headers.get('content-type'), 'application/x-tar');
+      assert.equal(download.headers.get('content-type'), 'application/zip');
       const body = await download.text();
       assert.ok(body.includes('worker-greeter') || body.includes('greeter'));
       assert.ok(body.includes('Say a warm hi'), 'archive contains the immutable version content');

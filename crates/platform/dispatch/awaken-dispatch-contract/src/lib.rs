@@ -43,6 +43,13 @@ pub use work_parking::{
     CommitEpochObservation, ConditionalSessionWorkRelease, session_work_release_is_authorized,
 };
 
+mod claim_replay;
+pub use claim_replay::{
+    ClaimAttemptDisposition, ClaimStatusDecision, ClaimedCommitAttemptOutcome,
+    ClaimedCommitLatchDecision, ClaimedCommitUncertaintyLatch, claim_disposition_for_status,
+    classify_claim_status_code,
+};
+
 mod claimed_commit;
 mod claimed_stream;
 mod progress;
@@ -52,9 +59,14 @@ pub use progress::{
 };
 mod completion_sink;
 mod credential_grant;
+pub mod permission_eval;
 pub use credential_grant::{
     CredentialGrantAdmission, CredentialGrantKind, CredentialGrantRequest, WorkerCredentialGrant,
     WorkerCredentialGrantMaterial, WorkerCredentialGrantTransport, credential_grant_admission,
+};
+pub use permission_eval::{
+    WORKER_PERMISSION_EVALUATE_PATH, WorkerPermissionDecision, WorkerPermissionEvalKind,
+    WorkerPermissionEvalRequest, WorkerPermissionEvalResponse, WorkerPermissionEvaluator,
 };
 pub mod dispatch;
 mod dispatch_transition;
@@ -86,12 +98,12 @@ pub use dispatch::{
     AttemptClosurePage, AttemptClosureRecord, AttemptPhysicalFact, AttemptReturnCause, CasOutcome,
     ClaimAuthority, ClaimCredentialOperation, Claimed, ClaimedBackendResource,
     ClaimedCheckpointRead, ClaimedCheckpointTransport, ClaimedCommitCommand,
-    ClaimedRunRecoverySource, CommitEpochAdmission, CommitEpochBoundary, CommitEpochCompletion,
-    CommitEpochGuard, ConditionalClaimAuthority, ContinuationAdmission, DeliveryInput,
-    DispatchCompletion, DispatchCredentialAdmissionError, DispatchDepths, DispatchError,
-    DispatchLease, DispatchOutcome, DispatchSettlementError, DispatchSettlementObserver,
-    DispatchState, DispatchSummary, Inbox, LeaseRenewalOutcome, Outbox, PendingInput,
-    PendingInputPayload, PendingRecord, PreparedRunRecovery, SessionChildAdmission,
+    ClaimedRecoverySnapshot, ClaimedRunRecoverySource, CommitEpochAdmission, CommitEpochBoundary,
+    CommitEpochCompletion, CommitEpochGuard, ConditionalClaimAuthority, ContinuationAdmission,
+    DeliveryInput, DispatchCompletion, DispatchCredentialAdmissionError, DispatchDepths,
+    DispatchError, DispatchLease, DispatchOutcome, DispatchSettlementError,
+    DispatchSettlementObserver, DispatchState, DispatchSummary, Inbox, LeaseRenewalOutcome, Outbox,
+    PendingInput, PendingInputPayload, PendingRecord, PreparedRunRecovery, SessionChildAdmission,
     SessionContinuationOutbox, SessionOperatorInputObservation, SessionResumeInputObservation,
     SessionRunAdmissionObservation, SessionRunReservationActivation, SessionRunReservationOutcome,
     SessionRunReservationResolution, SettleOutcome, SubmitOptions, can_admit_claim_credentials,

@@ -230,6 +230,11 @@ impl WorkerExecutionStopSource for LocalProcessEvidence {
         self.is_colocated_local_incarnation(&worker.worker_id, &worker.incarnation_id)
     }
 
+    fn legacy_unbound_worker_identity(&self, lease_owner: &str) -> Option<WorkerIdentity> {
+        let identity = WorkerIdentity::from_lease_owner(&self.colocated_worker_id, lease_owner)?;
+        self.owns_worker_evidence(&identity).then_some(identity)
+    }
+
     async fn observe_closed_idle_worker(
         &self,
         worker: &WorkerIdentity,

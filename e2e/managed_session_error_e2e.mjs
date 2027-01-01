@@ -85,6 +85,7 @@ async function main() {
       BETAS,
       DISPATCH_DATABASE,
       'provider fault to retain terminal-unknown execution',
+      { holdMs: 2_500 },
     );
     events = retained.events;
     pass('failing Run is accepted (events POST returns 200)');

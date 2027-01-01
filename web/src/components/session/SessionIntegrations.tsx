@@ -4,7 +4,7 @@
 import { agentEditorPath } from "../../lib/navigation/paths";
 import { text as uiText, useTranslationUpdates } from "../../i18n";
 import { ArrowRight } from "@awaken/ui/icons";
-import { InlineNotice, Card } from "@awaken/ui";
+import { Card, InlineNotice } from "@awaken/ui/core";
 import { Link } from "react-router";
 import { EmptyState, Pill } from "../ui";
 import type { Session } from "../../lib/api/types";

@@ -1178,7 +1178,7 @@ async fn terminal_physical_claim_fixture(
 
     let clock = Arc::new(awaken_lease_testkit::ManualClock::new(0));
     let dispatch = Arc::new(
-        awaken_dispatch::open_sqlite_dispatch_store_in_memory(clock.clone())
+        awaken_dispatch_store::open_sqlite_dispatch_store_in_memory(clock.clone())
             .await
             .expect("physical Dispatch fixture"),
     );
@@ -1478,7 +1478,7 @@ async fn coordinator_terminal_quiescence_waits_for_remote_parent_and_child_settl
     use awaken_dispatch::RunDispatch;
 
     let dispatch = Arc::new(
-        awaken_dispatch::open_sqlite_dispatch_store_in_memory(system_clock())
+        awaken_dispatch_store::open_sqlite_dispatch_store_in_memory(system_clock())
             .await
             .expect("remote quiescence dispatch"),
     );

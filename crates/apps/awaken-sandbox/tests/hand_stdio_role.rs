@@ -55,9 +55,8 @@ async fn hand_stdio_executes_a_real_tool_over_the_child_process_channel() {
     // returns the actual output only after claim and completion directories
     // flush. H2: a failed flush must return an error, never a successful reply;
     // the ledger's persistence-fault test owns that negative branch.
-    let ledger =
-        std::env::temp_dir().join(format!("awaken-hand-stdio-role-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&ledger);
+    let temp = tempfile::tempdir().expect("hand stdio role temp dir");
+    let ledger = temp.path().to_path_buf();
     let mut child = Command::new(binary_support::awaken_sandbox())
         .args(["hand", "--stdio"])
         .env("AWAKEN_HAND_LEDGER_DIR", &ledger)
@@ -84,7 +83,6 @@ async fn hand_stdio_executes_a_real_tool_over_the_child_process_channel() {
 
     child.kill().await.expect("terminate hand");
     let _ = child.wait().await;
-    let _ = std::fs::remove_dir_all(&ledger);
     match result {
         HandResult::Ok { output } => {
             let rendered = serde_json::to_string(&output).unwrap();

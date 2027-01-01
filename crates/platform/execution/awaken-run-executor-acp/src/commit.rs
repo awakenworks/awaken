@@ -103,6 +103,32 @@ pub(super) async fn finish_failure(
     Ok(state)
 }
 
+/// Commit a terminal cancellation observed before spawning an external ACP
+/// process. Authority-loss causes still fail closed at `admit_terminal_commit`
+/// inside `commit` without writing a terminal `Cancelled` fact.
+pub(super) async fn finish_cancelled(
+    context: &RuntimeRunContext,
+    activation: &RunActivation,
+    unconsumed_resume: Option<&PermissionResume>,
+) -> Result<RunState> {
+    let disposition = RunDisposition::ended(activation.run_id.clone(), EndCause::Cancelled);
+    let state = disposition.state();
+    let (_, messages) =
+        context.committed_history_and_fresh_input(&activation.thread_id, activation.input.clone());
+    commit(
+        context,
+        Vec::new(),
+        unconsumed_resume,
+        &activation.thread_id,
+        disposition,
+        messages,
+        Vec::new(),
+        None,
+    )
+    .await?;
+    Ok(state)
+}
+
 /// Commit the Step's messages and disposition through the one boundary (G13).
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn commit(

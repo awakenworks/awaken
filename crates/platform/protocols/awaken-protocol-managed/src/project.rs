@@ -155,6 +155,7 @@ pub fn agent_client_tools(
                 name: tool.name.clone(),
                 description: tool.description.clone(),
                 input_schema: CustomToolInputSchema::from_value(tool.input_schema.clone())?,
+                permission_policy: None,
             })
         })
         .collect()
@@ -319,6 +320,8 @@ impl ManagedEncoder {
                 OutboundKind::AgentCustomToolUse {
                     name,
                     input,
+                    evaluated_permission: None,
+                    evaluation: None,
                     session_thread_id: None,
                 },
             ),

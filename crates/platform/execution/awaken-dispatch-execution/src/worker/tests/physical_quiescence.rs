@@ -1,11 +1,10 @@
 //! Physical-quiescence enforcement in `DispatchWorker` (`QuiescenceGate`).
 //!
 //! Proves three invariants:
-//! 1. Physical uncertainty (`AttemptQuiescence::mark_uncertain()`, e.g. from
-//!    `OpaqueTurnGuard::drop` or `ToolError::Indeterminate`) retains the
-//!    occupied physical slot regardless of logical return value, whereas
-//!    `ResponseOnly` / purely logical `Indeterminate` returns with confirmed
-//!    local quiescence retire the physical slot cleanly.
+//! 1. Both opaque physical uncertainty (`AttemptQuiescence::mark_uncertain()`)
+//!    and `ResponseOnly` `Indeterminate` returns drain local participants first
+//!    and then retain the occupied physical slot fail-closed (never settling to
+//!    `Done`), while deterministic `EndCause::Error` retires the slot cleanly.
 //! 2. Reproduces the exact 3-Worker interleaving from Run 51068829332 Attempt 4:
 //!    Worker 1 enters an opaque attempt -> `store.cancel` revokes epoch 1 ->
 //!    Worker 2 claims epoch 2, observes `PredecessorUnconfirmed`, commits
@@ -116,31 +115,27 @@ impl RunAttemptExecutor for IndeterminateSignalExecutor {
 }
 
 #[tokio::test]
-async fn physical_uncertainty_retains_slot_while_response_only_indeterminate_retires_cleanly() {
-    for (label, mode, signal, expect_retained) in [
+async fn indeterminate_outcomes_retain_slot_after_draining_for_both_opaque_and_response_only() {
+    for (label, mode, signal) in [
         (
             "opaque_ok_ended_indeterminate",
             IndeterminateReturn::CommittedEnded,
             QuiescenceSignal::OpaquePhysicalUncertainty,
-            true,
         ),
         (
             "opaque_err_indeterminate",
             IndeterminateReturn::ErrorIndeterminate,
             QuiescenceSignal::OpaquePhysicalUncertainty,
-            true,
         ),
         (
             "response_only_ok_ended_indeterminate",
             IndeterminateReturn::CommittedEnded,
             QuiescenceSignal::ResponseOnlyUncertainty,
-            false,
         ),
         (
             "response_only_err_indeterminate",
             IndeterminateReturn::ErrorIndeterminate,
             QuiescenceSignal::ResponseOnlyUncertainty,
-            false,
         ),
     ] {
         let clock = Arc::new(awaken_lease_testkit::ManualClock::new(0));
@@ -177,31 +172,38 @@ async fn physical_uncertainty_retains_slot_while_response_only_indeterminate_ret
             .load_physical_attempt(&run_id)
             .await
             .expect("load physical attempt");
-        if expect_retained {
-            let active = active.unwrap_or_else(|| {
-                panic!(
-                    "{label}: physical attempt slot was erroneously cleared under opaque physical uncertainty"
-                )
-            });
-            assert_eq!(active.claim.owner, "worker-1", "{label}: exact owner");
-            assert_eq!(active.claim.epoch, 1, "{label}: exact epoch");
-            assert!(
-                active.closing,
-                "{label}: local entry closed must mark active_attempt_closing via close_attempt"
-            );
-            assert!(
-                store
-                    .completion_events_after(0, 10)
-                    .await
-                    .expect("completions")
-                    .is_empty(),
-                "{label}: indeterminate run with occupied slot must not publish Done"
-            );
-        } else {
-            assert!(
-                active.is_none(),
-                "{label}: ResponseOnly indeterminate return without physical uncertainty must retire slot"
-            );
+        match signal {
+            QuiescenceSignal::OpaquePhysicalUncertainty => {
+                let active = active.unwrap_or_else(|| {
+                    panic!(
+                        "{label}: physical attempt slot was erroneously cleared under Opaque uncertainty"
+                    )
+                });
+                assert_eq!(active.claim.owner, "worker-1", "{label}: exact owner");
+                assert_eq!(active.claim.epoch, 1, "{label}: exact epoch");
+                assert!(
+                    active.closing,
+                    "{label}: local entry closed must mark active_attempt_closing via close_attempt"
+                );
+                assert!(
+                    store
+                        .completion_events_after(0, 10)
+                        .await
+                        .expect("completions")
+                        .is_empty(),
+                    "{label}: indeterminate run with occupied Opaque slot must not publish Done"
+                );
+            }
+            QuiescenceSignal::ResponseOnlyUncertainty => {
+                // Per ADR-0024 (and `stateful_quiescence` Invariant 3),
+                // `ResponseOnly` closes new local entry (`permits_execution() == false`)
+                // while permitting `StructuredReturnObserved` ACK once all local
+                // participants cleanly return, retiring the physical slot cleanly.
+                assert!(
+                    active.is_none(),
+                    "{label}: ResponseOnly with cleanly drained local participants must retire slot: {active:?}"
+                );
+            }
         }
     }
 }
@@ -419,6 +421,7 @@ async fn confirmed_error_exit_retires_slot_and_allows_second_turn_on_same_thread
                 EndCause::Error(awaken_agent_contract::agent::run::Failure::Inference {
                     code: "acp_cli_truncated".into(),
                     message: "stream disconnected before completion".into(),
+                    retry_after_secs: None,
                 })
             } else {
                 EndCause::NaturalEnd

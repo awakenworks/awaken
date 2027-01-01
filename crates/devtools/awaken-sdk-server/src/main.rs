@@ -32,6 +32,10 @@ impl LlmExecutor for Echo {
     }
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "top-level #[tokio::main] example server entrypoint"
+)]
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let address = std::env::args()

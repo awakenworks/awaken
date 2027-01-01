@@ -3,7 +3,7 @@
 import { text as uiText, useTranslationUpdates, RichText as UiText } from "../../i18n";
 import ApiProblemNotice from "../app/ApiProblemNotice";
 import { Plus } from "@awaken/ui/icons";
-import { Button, Card, InlineNotice, SegmentedControl as Segmented } from "@awaken/ui";
+import { Button, Card, InlineNotice, SegmentedControl as Segmented } from "@awaken/ui/core";
 import { useInfiniteQuery } from "@tanstack/react-query";
 import { useState } from "react";
 import { Link, useParams, useSearchParams } from "react-router";

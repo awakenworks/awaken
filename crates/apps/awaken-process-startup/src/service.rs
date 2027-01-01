@@ -547,7 +547,7 @@ async fn serve_prepared_process(
     let process_clock = process.clock.clone();
     let local_setup = process.local_setup;
     let service_lifecycle = process.service_lifecycle;
-    let worker_inputs = process.colocated_worker.clone();
+    let mut worker_inputs = process.colocated_worker.clone();
     let public_app = process.public_router.layer(axum::middleware::from_fn(
         awaken_protocol_managed::enforce_managed_beta,
     ));
@@ -584,6 +584,11 @@ async fn serve_prepared_process(
     );
     let private_app =
         private_app.layer(axum::middleware::from_fn(awaken_observability::trace_http));
+    if prepared_worker.is_some() && worker_inputs.in_process_transport.is_none() {
+        worker_inputs.in_process_transport = Some(
+            crate::colocated_worker::in_process_worker_transport(private_app.clone()),
+        );
+    }
 
     let (public_listener, private_listener, startup_ready) =
         bind_application_listeners_after_worker_validation(
@@ -598,7 +603,7 @@ async fn serve_prepared_process(
     if let (Some(listener), Some(admin_addr)) = (admin_listener, &deployment.admin_listen) {
         let admin = crate::process_admin_router(controller);
         eprintln!(
-            "awaken: admin http://{admin_addr} (/readyz /metrics /admin/drain /admin/session-event-batch-cutover-validation)"
+            "awaken: admin http://{admin_addr} (/livez /readyz /metrics /admin/drain /admin/session-event-batch-cutover-validation)"
         );
         service_lifecycle.spawn("service-admin-http", move |cancel| async move {
             axum::serve(listener, admin)

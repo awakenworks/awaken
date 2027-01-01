@@ -146,7 +146,7 @@ async fn text_limits_and_errors_are_unchanged() {
     assert_eq!(
         message(&read(&tool, "big.txt").await.unwrap_err()),
         ToolError::DefinitiveFailure(format!(
-            "read: big.txt is {} bytes, exceeds {limit}-byte limit. Use bash (head/tail/sed) to read a slice.",
+            "read: big.txt is {} bytes, exceeds {limit}-byte limit. Use view_range (e.g. [1, 200]) to read a bounded slice, or grep to search.",
             limit + 1
         ))
         .to_string()

@@ -909,6 +909,27 @@ pub struct ToolDescriptor {
     /// function. Absence always means ordinary host execution.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_server_tool: Option<ProviderServerTool>,
+    /// Neutral trust boundary for this tool's returned results. Tools that
+    /// ingest untrusted external content (such as public web pages) declare
+    /// [`ToolResultTrust::UntrustedExternal`] so the runtime projects their
+    /// results inside `<untrusted_external_data>` without hardcoding tool ids.
+    #[serde(default, skip_serializing_if = "ToolResultTrust::is_default")]
+    pub result_trust: ToolResultTrust,
+}
+
+/// Neutral trust classification of a tool's output at the model request view.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolResultTrust {
+    #[default]
+    Default,
+    UntrustedExternal,
+}
+
+impl ToolResultTrust {
+    const fn is_default(&self) -> bool {
+        matches!(self, Self::Default)
+    }
 }
 
 /// Exact provider-native server-tool projection selected during publication.
@@ -921,6 +942,10 @@ pub struct ToolDescriptor {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ProviderServerTool {
     OpenAiWebSearch,
+    OpenAiWebSearchConfigured {
+        #[serde(default, skip_serializing_if = "OpenAiWebSearchParameters::is_empty")]
+        parameters: Box<OpenAiWebSearchParameters>,
+    },
     DeepSeekResponsesWebSearch,
     AnthropicWebSearch,
     DeepSeekAnthropicWebSearch,
@@ -950,6 +975,20 @@ impl ProviderServerTool {
     #[must_use]
     pub const fn openai_web_search() -> Self {
         Self::OpenAiWebSearch
+    }
+
+    /// Construct an OpenAI Responses native web search tool with typed policy
+    /// and customization parameters, collapsing to [`Self::OpenAiWebSearch`]
+    /// when all optional fields are empty.
+    #[must_use]
+    pub fn openai_web_search_with(parameters: OpenAiWebSearchParameters) -> Self {
+        if parameters.is_empty() {
+            Self::OpenAiWebSearch
+        } else {
+            Self::OpenAiWebSearchConfigured {
+                parameters: Box::new(parameters),
+            }
+        }
     }
 
     #[must_use]
@@ -997,7 +1036,7 @@ impl ProviderServerTool {
     #[must_use]
     pub const fn provider_kind(&self) -> &'static str {
         match self {
-            Self::OpenAiWebSearch => "openai",
+            Self::OpenAiWebSearch | Self::OpenAiWebSearchConfigured { .. } => "openai",
             Self::DeepSeekResponsesWebSearch | Self::DeepSeekAnthropicWebSearch => "deepseek",
             Self::AnthropicWebSearch => "anthropic",
             Self::GeminiWebSearch => "gemini",
@@ -1006,6 +1045,57 @@ impl ProviderServerTool {
             | Self::OpenRouterWebSearch { .. }
             | Self::OpenRouterWebFetch { .. } => "openrouter",
         }
+    }
+}
+
+/// Approximate user location lowered into provider-native search tools.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderWebSearchUserLocation {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub country: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub city: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timezone: Option<String>,
+}
+
+impl ProviderWebSearchUserLocation {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.country.is_none()
+            && self.city.is_none()
+            && self.region.is_none()
+            && self.timezone.is_none()
+    }
+}
+
+/// Strongly typed OpenAI Responses native Web Search configuration.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpenAiWebSearchParameters {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_domains: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search_context_size: Option<OpenRouterSearchContextSize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_web_access: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_location: Option<ProviderWebSearchUserLocation>,
+}
+
+impl OpenAiWebSearchParameters {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.allowed_domains.is_empty()
+            && self.search_context_size.is_none()
+            && self.external_web_access.is_none()
+            && self
+                .user_location
+                .as_ref()
+                .is_none_or(ProviderWebSearchUserLocation::is_empty)
     }
 }
 
@@ -1097,6 +1187,8 @@ struct ToolDescriptorWire {
     recovery_policy: awaken_tool_contract::tool::ToolRecoveryPolicy,
     #[serde(default)]
     provider_server_tool: Option<ProviderServerTool>,
+    #[serde(default)]
+    result_trust: ToolResultTrust,
 }
 
 impl<'de> Deserialize<'de> for ToolDescriptor {
@@ -1122,6 +1214,7 @@ impl<'de> Deserialize<'de> for ToolDescriptor {
             detached_targets: wire.detached_targets,
             recovery_policy: wire.recovery_policy,
             provider_server_tool: wire.provider_server_tool,
+            result_trust: wire.result_trust,
         })
     }
 }
@@ -1234,6 +1327,7 @@ impl ToolDescriptor {
             detached_targets: BTreeSet::new(),
             recovery_policy: awaken_tool_contract::tool::ToolRecoveryPolicy::default(),
             provider_server_tool: None,
+            result_trust: ToolResultTrust::Default,
         })
     }
 
@@ -1264,6 +1358,7 @@ impl ToolDescriptor {
             &self.detached_targets,
             &self.recovery_policy,
             self.provider_server_tool.as_ref(),
+            self.result_trust,
         )
     }
 
@@ -1312,6 +1407,13 @@ impl ToolDescriptor {
     #[must_use]
     pub fn with_provider_server_tool(mut self, projection: ProviderServerTool) -> Self {
         self.provider_server_tool = Some(projection);
+        self
+    }
+
+    /// Declare the trust boundary of results returned by this tool.
+    #[must_use]
+    pub fn with_result_trust(mut self, trust: ToolResultTrust) -> Self {
+        self.result_trust = trust;
         self
     }
 }
@@ -1372,14 +1474,14 @@ pub fn normalize_model_tool_schema(
             ));
         }
     }
-    normalize_model_tool_schema_node(&mut schema, "$")?;
+    if let Err(mut err) = normalize_model_tool_schema_node(&mut schema) {
+        err.path = format!("${}", err.path);
+        return Err(err);
+    }
     Ok(schema)
 }
 
-fn normalize_model_tool_schema_node(
-    schema: &mut serde_json::Value,
-    path: &str,
-) -> Result<(), ToolSchemaError> {
+fn normalize_model_tool_schema_node(schema: &mut serde_json::Value) -> Result<(), ToolSchemaError> {
     let Some(object) = schema.as_object_mut() else {
         return Ok(());
     };
@@ -1394,7 +1496,7 @@ fn normalize_model_tool_schema_node(
             Some(serde_json::Value::Object(_)) => {}
             Some(_) => {
                 return Err(ToolSchemaError::new(
-                    format!("{path}.properties"),
+                    ".properties",
                     "`properties` must be a JSON object",
                 ));
             }
@@ -1408,48 +1510,48 @@ fn normalize_model_tool_schema_node(
         _ => {}
     }
 
-    // Traverse only JSON Schema subschema keywords. Values under `default`,
-    // `const`, `enum`, `examples`, and extension metadata are instance data,
-    // even when an object in that data happens to contain a `type` field.
-    for keyword in [
-        "properties",
-        "patternProperties",
-        "$defs",
-        "definitions",
-        "dependentSchemas",
-    ] {
-        if let Some(entries) = object
-            .get_mut(keyword)
-            .and_then(serde_json::Value::as_object_mut)
-        {
-            for (key, value) in entries {
-                normalize_model_tool_schema_node(value, &format!("{path}.{keyword}.{key}"))?;
+    // Traverse only JSON Schema subschema keywords in one pass over the
+    // object's actual keys (avoiding 18 per-node hash lookups and hot-path
+    // error-path String allocations). Values under `default`, `const`, `enum`,
+    // `examples`, and extension metadata are instance data, even when an
+    // object in that data happens to contain a `type` field.
+    for (keyword, value) in object.iter_mut() {
+        match keyword.as_str() {
+            "properties" | "patternProperties" | "$defs" | "definitions" | "dependentSchemas" => {
+                if let Some(entries) = value.as_object_mut() {
+                    for (key, entry) in entries {
+                        if let Err(mut err) = normalize_model_tool_schema_node(entry) {
+                            err.path = format!(".{keyword}.{key}{}", err.path);
+                            return Err(err);
+                        }
+                    }
+                }
             }
-        }
-    }
-    for keyword in [
-        "items",
-        "contains",
-        "additionalProperties",
-        "unevaluatedProperties",
-        "propertyNames",
-        "not",
-        "if",
-        "then",
-        "else",
-    ] {
-        if let Some(value) = object.get_mut(keyword) {
-            normalize_model_tool_schema_node(value, &format!("{path}.{keyword}"))?;
-        }
-    }
-    for keyword in ["allOf", "anyOf", "oneOf", "prefixItems"] {
-        if let Some(items) = object
-            .get_mut(keyword)
-            .and_then(serde_json::Value::as_array_mut)
-        {
-            for (index, item) in items.iter_mut().enumerate() {
-                normalize_model_tool_schema_node(item, &format!("{path}.{keyword}[{index}]"))?;
+            "items"
+            | "contains"
+            | "additionalProperties"
+            | "unevaluatedProperties"
+            | "propertyNames"
+            | "not"
+            | "if"
+            | "then"
+            | "else" => {
+                if let Err(mut err) = normalize_model_tool_schema_node(value) {
+                    err.path = format!(".{keyword}{}", err.path);
+                    return Err(err);
+                }
             }
+            "allOf" | "anyOf" | "oneOf" | "prefixItems" => {
+                if let Some(items) = value.as_array_mut() {
+                    for (index, item) in items.iter_mut().enumerate() {
+                        if let Err(mut err) = normalize_model_tool_schema_node(item) {
+                            err.path = format!(".{keyword}[{index}]{}", err.path);
+                            return Err(err);
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
     }
     Ok(())
@@ -1519,9 +1621,10 @@ impl ToolDiscoverySettings {
     }
 }
 
-/// Build the reserved client-side `tool_search` descriptor from the still-deferred
-/// tools. Only names and short descriptions are listed here; full schemas are returned
-/// by the search result and become visible on the following step.
+/// Build the reserved client-side `tool_search` descriptor for deferred tool
+/// discovery. Only names or namespace summaries are listed in the immutable
+/// system prompt; full schemas are returned by the search result and appended
+/// on the following step.
 fn tool_search_descriptor(settings: &ToolDiscoverySettings) -> ToolDescriptor {
     let mut parameters =
         model_tool_schema::<awaken_tool_contract::tool_discovery::ToolSearchInput>();
@@ -1539,8 +1642,8 @@ fn tool_search_descriptor(settings: &ToolDiscoverySettings) -> ToolDescriptor {
         "builtin:presentation",
         TOOL_SEARCH_ID,
         "Search tools whose definitions are available on demand. Search by capability, tool \
-         name, or argument purpose; use `select:name_a,name_b` for exact selection. Matching \
-         tools become callable on the next step.",
+         name, or argument purpose; use `select:name_a,name_b` for exact selection or \
+         `regex:pattern` for pattern matching. Matching tools become callable on the next step.",
         parameters,
     )
 }
@@ -1689,6 +1792,7 @@ fn content_hash(
     detached_targets: &BTreeSet<String>,
     recovery: &awaken_tool_contract::tool::ToolRecoveryPolicy,
     provider_server_tool: Option<&ProviderServerTool>,
+    result_trust: ToolResultTrust,
 ) -> String {
     use sha2::{Digest, Sha256};
     let canonical = parameters.to_string();
@@ -1725,6 +1829,11 @@ fn content_hash(
     for target in detached_targets {
         hasher.update((target.len() as u64).to_le_bytes());
         hasher.update(target.as_bytes());
+    }
+    if result_trust == ToolResultTrust::UntrustedExternal {
+        let tag = "trust:untrusted_external";
+        hasher.update((tag.len() as u64).to_le_bytes());
+        hasher.update(tag.as_bytes());
     }
     hasher.update(recovery.max_attempts().get().to_le_bytes());
     let digest = hasher.finalize();

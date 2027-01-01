@@ -141,9 +141,10 @@ fn exposure_rules_use_a_closed_first_match_selector_algebra() {
 fn one_projection_keeps_tool_visibility_and_discovery_prompt_consistent() {
     // Causal graph: C1 one descriptor is OnDemand; C2 no matching reveal exists;
     // C3 its canonical fingerprint is revealed. Effects: E1 the first projection
-    // contains tool_search + guidance but not the schema; E2 the next projection
-    // contains the schema and neither search nor guidance. Tools and prompt come
-    // from one projection value, eliminating two independently-derived views.
+    // contains `[visible..., tool_search]` + immutable guidance without the
+    // deferred schema; E2 after reveal, the schema is appended *after*
+    // `tool_search` while `[visible..., tool_search]` and the discovery prompt
+    // remain byte-identical (zero KV prompt-cache prefix busting).
     use super::TOOL_SEARCH_ID;
     let p = ToolPresentation::from_overrides([(
         "mcp__srv__a".to_string(),
@@ -161,12 +162,11 @@ fn one_projection_keeps_tool_visibility_and_discovery_prompt_consistent() {
         .iter()
         .map(|d| d.id.as_str())
         .collect();
-    assert!(ids.contains(&"keep"));
-    assert!(ids.contains(&TOOL_SEARCH_ID));
-    assert!(!ids.contains(&"create_issue"), "C1+C2=>E1");
+    assert_eq!(ids, vec!["keep", TOOL_SEARCH_ID], "C1+C2=>E1");
     assert!(closed_projection.prompt.is_some(), "C1+C2=>E1");
 
-    // Revealed (by canonical id): the tool appears, and tool_search is gone.
+    // Revealed (by canonical id): the tool is appended after `tool_search`, and
+    // both the leading tool prefix and discovery prompt stay byte-identical.
     let revealed_descriptor = p
         .present(&tools)
         .discoverable
@@ -177,17 +177,143 @@ fn one_projection_keeps_tool_visibility_and_discovery_prompt_consistent() {
     let revealed_projection = p.model_projection(&tools, |canonical, fingerprint| {
         canonical == "mcp__srv__a" && fingerprint == revealed_fingerprint
     });
-    let ids2: Vec<String> = revealed_projection
+    let ids2: Vec<&str> = revealed_projection
         .tools
         .iter()
-        .map(|d| d.id.clone())
+        .map(|d| d.id.as_str())
         .collect();
-    assert!(ids2.contains(&"create_issue".to_string()));
-    assert!(
-        !ids2.iter().any(|i| i == TOOL_SEARCH_ID),
-        "no deferred left ⇒ no tool_search"
+    assert_eq!(
+        ids2,
+        vec!["keep", TOOL_SEARCH_ID, "create_issue"],
+        "C3=>E2 append-stable tool ordering preserves the prefix"
     );
-    assert!(revealed_projection.prompt.is_none(), "C3=>E2");
+    assert_eq!(
+        &revealed_projection.tools[..closed_projection.tools.len()],
+        &closed_projection.tools[..],
+        "C3=>E2 leading tool descriptors stay byte-identical"
+    );
+    assert_eq!(
+        revealed_projection.prompt, closed_projection.prompt,
+        "C3=>E2 discovery system prompt stays immutable across reveals"
+    );
+}
+
+#[test]
+fn model_projection_preserves_prefix_across_incremental_reveals() {
+    use super::TOOL_SEARCH_ID;
+    let policy = ToolExposurePolicy {
+        rules: vec![ToolExposureRule {
+            selector: ToolSelector::Prefix(awaken_agent_contract::MCP_TOOL_ID_PREFIX.into()),
+            exposure: ToolExposure::OnDemand,
+        }],
+        default: ToolExposure::Eager,
+    };
+    let presentation = ToolPresentation::default().with_exposure_policy(policy);
+    let descriptors = [
+        td("bash"),
+        td("read"),
+        td("mcp__github__list_issues"),
+        td("mcp__github__create_issue"),
+        td("mcp__docs__search"),
+    ];
+
+    let step0 = presentation.model_projection(&descriptors, |_, _| false);
+    let ids0: Vec<&str> = step0.tools.iter().map(|d| d.id.as_str()).collect();
+    assert_eq!(ids0, vec!["bash", "read", TOOL_SEARCH_ID]);
+
+    let step1 = presentation.model_projection(&descriptors, |canonical, _| {
+        canonical == "mcp__github__create_issue"
+    });
+    let ids1: Vec<&str> = step1.tools.iter().map(|d| d.id.as_str()).collect();
+    assert_eq!(
+        ids1,
+        vec!["bash", "read", TOOL_SEARCH_ID, "mcp__github__create_issue"]
+    );
+    assert_eq!(&step1.tools[..3], &step0.tools[..3]);
+    assert_eq!(step1.prompt, step0.prompt);
+
+    let step2 = presentation.model_projection(&descriptors, |_, _| true);
+    let ids2: Vec<&str> = step2.tools.iter().map(|d| d.id.as_str()).collect();
+    assert_eq!(
+        ids2,
+        vec![
+            "bash",
+            "read",
+            TOOL_SEARCH_ID,
+            "mcp__github__list_issues",
+            "mcp__github__create_issue",
+            "mcp__docs__search",
+        ]
+    );
+    assert_eq!(&step2.tools[..3], &step0.tools[..3]);
+    assert_eq!(step2.prompt, step0.prompt);
+}
+
+#[test]
+fn large_discoverable_catalog_summarizes_by_namespace_prefix() {
+    let policy = ToolExposurePolicy {
+        rules: Vec::new(),
+        default: ToolExposure::OnDemand,
+    };
+    let presentation = ToolPresentation::default().with_exposure_policy(policy);
+
+    // At the 30-tool boundary, keep the flat name list.
+    let mcp_id = |server: &str, tool: &str| {
+        awaken_agent_contract::McpToolId::new(server, tool)
+            .expect("valid test MCP tool id")
+            .as_str()
+            .to_owned()
+    };
+    let at_threshold: Vec<ToolDescriptor> = (0..30)
+        .map(|index| td(&mcp_id("github", &format!("tool_{index:02}"))))
+        .collect();
+    let threshold_prompt = presentation
+        .model_projection(&at_threshold, |_, _| false)
+        .prompt
+        .expect("automatic prompt");
+    assert!(threshold_prompt.contains("On-demand tool names:"));
+    assert!(threshold_prompt.contains(&mcp_id("github", "tool_00")));
+    assert!(threshold_prompt.contains(&mcp_id("github", "tool_29")));
+
+    // Above 30 tools, summarize by namespace prefix (count desc, prefix asc)
+    // and stay byte-identical before and after reveals.
+    let mut large = Vec::new();
+    for index in 0..24 {
+        large.push(td(&mcp_id("github", &format!("tool_{index:02}"))));
+    }
+    for index in 0..12 {
+        large.push(td(&mcp_id("docs", &format!("tool_{index:02}"))));
+    }
+    for index in 0..5 {
+        large.push(td(&format!("standalone_{index:02}")));
+    }
+    let before = presentation.model_projection(&large, |_, _| false);
+    let after = presentation.model_projection(&large, |_, _| true);
+    assert_eq!(before.prompt, after.prompt);
+    let summary = before.prompt.expect("namespace summary prompt");
+    assert!(
+        summary.contains(
+            "On-demand tool catalog (41 tools): mcp__github__ (24 tools), mcp__docs__ (12 tools), + 5 other tools."
+        ),
+        "unexpected summary: {summary}"
+    );
+    assert!(
+        !summary.contains("mcp__github__tool_00"),
+        "large catalog must not flat-list every individual tool name"
+    );
+
+    // Large catalog with no shared namespace prefixes stays compact.
+    let unnamespaced: Vec<ToolDescriptor> = (0..31)
+        .map(|index| td(&format!("custom_tool_{index:02}")))
+        .collect();
+    let unnamespaced_prompt = presentation
+        .model_projection(&unnamespaced, |_, _| false)
+        .prompt
+        .expect("compact catalog prompt");
+    assert!(
+        unnamespaced_prompt.contains("On-demand tool catalog: 31 tools."),
+        "unexpected unnamespaced prompt: {unnamespaced_prompt}"
+    );
 }
 
 #[test]
@@ -721,6 +847,32 @@ fn model_tool_schema_normalization_decision_table() {
         normalize_model_tool_schema(serde_json::json!({"type":"object","properties":[]})).is_err(),
         "R4"
     );
+    let nested_prop_err = normalize_model_tool_schema(serde_json::json!({
+        "type": "object",
+        "properties": {
+            "nested": { "type": "object", "properties": [] }
+        }
+    }))
+    .unwrap_err();
+    assert!(
+        nested_prop_err
+            .to_string()
+            .contains("$.properties.nested.properties"),
+        "nested property error must report exact path: {nested_prop_err}"
+    );
+    let nested_allof_err = normalize_model_tool_schema(serde_json::json!({
+        "type": "object",
+        "allOf": [
+            { "type": "object", "properties": "bad" }
+        ]
+    }))
+    .unwrap_err();
+    assert!(
+        nested_allof_err
+            .to_string()
+            .contains("$.allOf[0].properties"),
+        "nested array keyword error must report exact path: {nested_allof_err}"
+    );
     assert!(
         normalize_model_tool_schema(serde_json::json!(null)).is_err(),
         "R5"
@@ -762,6 +914,7 @@ fn content_hash_is_length_prefixed_against_field_concatenation_collisions() {
         &Default::default(),
         &recovery,
         None,
+        super::ToolResultTrust::Default,
     );
     let b = content_hash(
         "p",
@@ -772,8 +925,21 @@ fn content_hash_is_length_prefixed_against_field_concatenation_collisions() {
         &Default::default(),
         &recovery,
         None,
+        super::ToolResultTrust::Default,
+    );
+    let untrusted = content_hash(
+        "p",
+        "t",
+        "ab",
+        &serde_json::json!("c"),
+        ToolKind::Regular,
+        &Default::default(),
+        &recovery,
+        None,
+        super::ToolResultTrust::UntrustedExternal,
     );
     assert_ne!(a, b);
+    assert_ne!(a, untrusted);
 }
 
 #[test]

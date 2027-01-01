@@ -30,7 +30,11 @@ pub use terminal_cleanup_driver::{
     SessionTerminalCleanupDriveOutcome, drive_session_terminal_cleanup,
 };
 pub use terminal_cleanup_recovery::{
-    MAX_ASSIGNMENTS_PER_RECOVERY_SWEEP, MAX_CONCURRENT_TERMINAL_RECOVERIES, TerminalReconciliation,
-    TerminalRecoveryError, TerminalRecoveryParticipants, TerminalRecoveryProjections,
-    TerminalRecoverySweepError, reconcile_terminal_cleanup, recover_terminal_cleanup_assignments,
+    MAX_ASSIGNMENTS_PER_RECOVERY_SWEEP, MAX_CONCURRENT_TERMINAL_RECOVERIES,
+    MAX_POISON_BACKOFF_ENTRIES, POISON_QUARANTINE_THRESHOLD, PoisonBackoffEntry,
+    TerminalCleanupSweepState, TerminalReconciliation, TerminalRecoveryError,
+    TerminalRecoveryParticipants, TerminalRecoveryProjections, TerminalRecoverySweepError,
+    reconcile_terminal_cleanup, recover_terminal_cleanup_assignments,
+    recover_terminal_cleanup_assignments_from_cursor,
+    recover_terminal_cleanup_assignments_with_state,
 };

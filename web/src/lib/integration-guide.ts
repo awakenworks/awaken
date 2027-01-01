@@ -5,9 +5,18 @@ import browserAccessSource from "@awaken/application-example/browser-access.ts?r
 import browserChatSource from "@awaken/application-example/Chat.tsx?raw";
 import appStarterEn from "../../../docs/llms-app-starter.en.md?raw";
 import appStarterZh from "../../../docs/llms-app-starter.zh.md?raw";
+import aiSdkProtocolEn from "../../../docs/protocols/ai-sdk.md?raw";
+import aiSdkProtocolZh from "../../../docs/protocols/ai-sdk.zh.md?raw";
+import agUiProtocolEn from "../../../docs/protocols/ag-ui.md?raw";
+import agUiProtocolZh from "../../../docs/protocols/ag-ui.zh.md?raw";
+import managedProtocolDoc from "../../../docs/protocols/managed-agents.md?raw";
+import llmGatewayProtocolDoc from "../../../docs/protocols/llm-gateway.md?raw";
+import mcpA2aProtocolDoc from "../../../docs/protocols/mcp-a2a.md?raw";
+import rustEmbeddedGuideDoc from "../../../docs/guides/rust-embedded-agent.md?raw";
+import llmsIndexDoc from "../../../docs/llms.txt?raw";
 import { textForLocale, type AgentsLocale } from "../i18n";
 import { PROTOCOLS, type ProtocolId } from "./protocol-guide";
-import { applicationSdkExample, a2aClientExample, managedSdkExample, mcpClientExample, sdkInstallCommand, sdkPackageSpec, sdkSupportSource, type ManagedSdkContext } from "./sdk-examples";
+import { applicationSdkExample, a2aClientExample, llmGatewayExample, managedSdkExample, mcpClientExample, sdkInstallCommand, sdkPackageSpec, sdkSupportSource, type ManagedSdkContext } from "./sdk-examples";
 import { protocolHelpPath } from "./navigation/paths";
 
 export interface IntegrationGuideContext extends ManagedSdkContext {
@@ -24,6 +33,7 @@ export interface IntegrationGuideContext extends ManagedSdkContext {
 
 export function protocolExample(protocol: ProtocolId, context: ManagedSdkContext = {}): string {
   if (protocol === "managed") return managedSdkExample(context);
+  if (protocol === "llm-gateway") return llmGatewayExample(context);
   if (protocol === "ai-sdk" || protocol === "ag-ui") return applicationSdkExample(protocol, context);
   return protocol === "a2a" ? a2aClientExample(context) : mcpClientExample();
 }
@@ -32,6 +42,7 @@ export function integrationEnvironment(context: IntegrationGuideContext): string
   const lines = [`AWAKEN_BASE_URL=${context.baseUrl}`];
   if (context.protocol === "mcp") lines.push("AWAKEN_MCP_TOKEN=");
   else if (!context.noLogin) lines.push("AWAKEN_API_KEY=");
+  if (context.protocol === "llm-gateway") lines.push("AWAKEN_MODEL_ID=your_connected_model_id");
   if (["managed","ai-sdk","ag-ui"].includes(context.protocol)) {
     if (!context.agentId) lines.push("AWAKEN_AGENT_ID=your_published_agent_id");
     if (!context.environmentId) {
@@ -52,7 +63,7 @@ export const INTEGRATION_RECOVERY = [
   ["400 / 422", "Published coordinates and request schema", "Check the published version, Environment and request schema. Keep the rejected coordinates visible while correcting them."],
   ["404", "Public route and export configuration", "Check the client-visible Base URL and selected Agent. MCP export must be enabled by the deployment administrator."],
   ["Network / 503", "Request identity and committed history", "Keep the acknowledged Session, thread and original message or Run identity. Read committed history before deciding whether to retry an uncertain write."],
-  ["Browser / CORS", "Origin, proxy and streaming configuration", "Use a same-origin application proxy for protocol traffic, allow streaming without buffering, and forward application tokens only. Never expose a service key to fix CORS."],
+  ["Browser / CORS", "Origin, data-plane CORS, and token pinning", "In public hosted deployments, configure browser_origins and client_base_url on Awaken and pass allowed_origin when minting tokens (browsers stream directly to /v1/ai-sdk/* or /v1/ag-ui* with GET/HEAD/POST/DELETE, zero SSE proxy code, while control-plane routes stay closed). In private internal deployments, forward only short-lived aat_* tokens through a narrow same-origin proxy without buffering. Never expose a service key to fix CORS."],
 ] as const;
 
 export const PROTOCOL_EXPECTED: Record<ProtocolId,string> = {
@@ -61,6 +72,7 @@ export const PROTOCOL_EXPECTED: Record<ProtocolId,string> = {
   "ag-ui": "HttpAgent reports RUN_STARTED, text events and RUN_FINISHED or RUN_ERROR. Inspect the same Session in Console; a streaming connection alone is not a completion receipt.",
   a2a: "The SDK discovers the Agent Card and prints the returned Task or Message and context id. An input-required Task needs a response; inspect its Task id before retrying.",
   mcp: "The client initializes the MCP connection, prints the exported tool names, then closes. Discovery does not execute a tool or prove an operation succeeded.",
+  "llm-gateway": "The official Anthropic SDK receives a stateless Messages API reply routed through your connected BYOK or local ACP model. OpenAI /v1/chat/completions and /v1/responses share the same catalog.",
 };
 
 export const PROTOCOL_CLIENT_DOCS: Record<ProtocolId,string> = {
@@ -69,42 +81,55 @@ export const PROTOCOL_CLIENT_DOCS: Record<ProtocolId,string> = {
   "ag-ui": "https://docs.ag-ui.com/sdk/js/client/http-agent",
   a2a: "https://github.com/a2aproject/a2a-js/tree/v0.3.13",
   mcp: "https://github.com/modelcontextprotocol/typescript-sdk/tree/v1.x",
+  "llm-gateway": "https://github.com/anthropics/anthropic-sdk-typescript",
 };
 
 /** Existing customer auth and conversation storage are required inputs. This
  * is a backend integration function, not an unauthenticated token endpoint. */
 export function applicationAuthorizationExample(protocol: "ai-sdk" | "ag-ui"): string {
-  return `// Trusted backend: call after your existing authentication middleware.
-// resolveAuthorizedConversation must verify this caller's access and return
-// the SAME persisted Session/thread mapping, including on refresh or renewal.
+  return `// Trusted backend (BFF): call after your existing login/SSO middleware.
+// Awaken stays 100% blind to your app's user/owner/tenant concepts.
+// resolveAuthorizedConversation must verify caller ACL in YOUR database and
+// return the SAME persisted Managed Session mapping on load, refresh, and renewal.
 export function createAwakenAuthorizer({ baseURL, serviceKey, resolveAuthorizedConversation }) {
-  return async function authorize(caller, conversationId) {
+  return async function authorize(caller, conversationId, options = {}) {
     const binding = await resolveAuthorizedConversation(caller, conversationId);
     if (!binding) throw new Error("Conversation access denied");
-    const response = await fetch(new URL("/v1/awaken/client-tokens", baseURL), {
-      method: "POST", redirect: "error",
-      headers: { Authorization: \`Bearer \${serviceKey}\`, "content-type": "application/json" },
-      body: JSON.stringify({
-        external_thread_id: binding.threadId,
-        session_id: binding.sessionId,
-        protocols: [${JSON.stringify(protocol)}],
-        operations: ["thread.run", "thread.messages.read"],
-        expires_in_seconds: 900,
-      }),
-    });
+    const operations = binding.readOnly
+      ? ["thread.messages.read"]
+      : ["thread.run", "thread.messages.read"];
+    const response = await fetch(
+      new URL(\`/v1/awaken/sessions/\${encodeURIComponent(binding.sessionId)}/tokens\`, baseURL),
+      {
+        method: "POST", redirect: "error",
+        headers: { Authorization: \`Bearer \${serviceKey}\`, "content-type": "application/json" },
+        body: JSON.stringify({
+          ...(binding.threadId ? { external_thread_id: binding.threadId } : {}),
+          protocols: [${JSON.stringify(protocol)}],
+          operations,
+          expires_in_seconds: 300,
+          ...(options.allowedOrigin ? { allowed_origin: options.allowedOrigin } : {}),
+        }),
+      },
+    );
     if (!response.ok) throw new Error(\`Authorization failed (HTTP \${response.status})\`);
     const grant = await response.json();
-    return { access_token: grant.access_token, expires_at: grant.expires_at,
+    return {
+      access_token: grant.access_token,
+      expires_at: grant.expires_at,
       session_id: grant.session_id ?? binding.sessionId,
-      thread_id: grant.thread_id ?? binding.threadId,
-      agent_id: grant.agent_id ?? binding.agentId,
-      endpoints: grant.endpoints };
+      thread_id: grant.external_thread_id ?? grant.thread_id ?? binding.threadId,
+      agent_id: binding.agentId,
+      ...(grant.allowed_origin ? { allowed_origin: grant.allowed_origin } : {}),
+      endpoints: grant.endpoints,
+    };
   };
 }
-// Your authenticated POST /api/awaken-token calls authorize(currentUser,
-// conversationId), returns this JSON with Cache-Control: no-store, and never
-// returns serviceKey. For first-turn lazy creation, pass create_session +
-// Idempotency-Key instead of session_id and persist the returned session_id.
+// Your authenticated POST /api/awaken-token verifies end-user login + DB ACL,
+// calls authorize(currentUser, conversationId, { allowedOrigin }), returns this
+// JSON with Cache-Control: no-store, and NEVER returns serviceKey.
+// To create a new Session on the backend, call standard POST /v1/sessions
+// (via official @anthropic-ai/sdk) and store (conversation_id -> session_id) in your DB.
 `;
 }
 
@@ -183,9 +208,69 @@ export function appStarterDocsUrl(locale: AgentsLocale): string {
   return `https://awakenworks.com${prefix}/llms-app-starter.txt`;
 }
 
-export function applicationStarterPrompt(locale: AgentsLocale, baseUrl = ""): string {
+export function clientSessionCurlExample(context: {
+  baseUrl: string;
+  agentId?: string | null;
+  agentVersion?: number | null;
+  environmentId?: string | null;
+  protocol?: string;
+  readOnly?: boolean;
+  noLogin?: boolean;
+}): string {
+  const base = (context.baseUrl || "http://127.0.0.1:8080").replace(/\/+$/, "");
+  const agent = context.agentVersion
+    ? { id: context.agentId || "your_published_agent_id", type: "agent", version: context.agentVersion }
+    : (context.agentId || "your_published_agent_id");
+  const clientProtocol = context.protocol === "ag-ui" ? "ag-ui" : "ai-sdk";
+  const createPayload = {
+    agent,
+    environment_id: context.environmentId || "env_default",
+    title: "New session",
+  };
+  const tokenPayload = {
+    protocols: [clientProtocol],
+    operations: context.readOnly ? ["thread.messages.read"] : ["thread.run", "thread.messages.read"],
+    expires_in_seconds: 300,
+    allowed_origin: "https://app.example.com",
+  };
+  const authHeader = context.noLogin ? "Bearer local-no-login" : "Bearer $AWAKEN_API_KEY";
+  return [
+    `# 1) Create a standard Managed Session on your backend (user/tenant-blind; store conversation_id -> SESSION_ID in your app DB)`,
+    `SESSION_ID=$(curl -sS -X POST "${base}/v1/sessions" \\`,
+    `  -H "Authorization: ${authHeader}" \\`,
+    `  -H "anthropic-beta: managed-agents-2026-04-01" \\`,
+    `  -H "Content-Type: application/json" \\`,
+    `  -H "Idempotency-Key: ses-$(date +%s)" \\`,
+    `  -d '${JSON.stringify(createPayload, null, 2)}' | node -pe "JSON.parse(fs.readFileSync(0,'utf8')).id")`,
+    ``,
+    `# 2) After your BFF authorizes the end-user, mint a 300s browser capability token (aat_*)`,
+    `curl -sS -X POST "${base}/v1/awaken/sessions/$SESSION_ID/tokens" \\`,
+    `  -H "Authorization: ${authHeader}" \\`,
+    `  -H "Content-Type: application/json" \\`,
+    `  -d '${JSON.stringify(tokenPayload, null, 2)}'`,
+  ].join("\n");
+}
+
+export function protocolContractDocument(locale: AgentsLocale, protocol: ProtocolId): string {
+  if (protocol === "ai-sdk") return (locale === "zh" ? aiSdkProtocolZh : aiSdkProtocolEn).trim();
+  if (protocol === "ag-ui") return (locale === "zh" ? agUiProtocolZh : agUiProtocolEn).trim();
+  if (protocol === "managed") return managedProtocolDoc.trim();
+  if (protocol === "llm-gateway") return llmGatewayProtocolDoc.trim();
+  return mcpA2aProtocolDoc.trim();
+}
+
+export function rustEmbeddedContractDocument(): string {
+  return rustEmbeddedGuideDoc.trim();
+}
+
+export function llmsIndexDocument(): string {
+  return llmsIndexDoc.trim();
+}
+
+export function applicationStarterPrompt(locale: AgentsLocale, baseUrl = "", protocol?: ProtocolId): string {
   const normalized = baseUrl.replace(/\/+$/, "");
-  const body = (locale === "zh" ? appStarterZh : appStarterEn).trim();
+  const core = (locale === "zh" ? appStarterZh : appStarterEn).trim();
+  const body = protocol ? `${core}\n\n---\n\n${protocolContractDocument(locale, protocol)}` : core;
   if (!normalized) return `${body}\n`;
   return locale === "zh"
     ? `# 当前部署目标\n- Awaken Base URL: ${normalized}\n\n${body}\n`
@@ -240,11 +325,11 @@ export function integrationMarkdown(context: IntegrationGuideContext): string {
   ];
   if (context.protocol==="ai-sdk" || context.protocol==="ag-ui") lines.push(
     `## ${t("Add to an existing web application")}`,
-    t("The Node example above is a complete protocol check on a trusted machine. The browser integration below keeps Session creation and token issuance on your existing backend."),
+    t("The Node example above is a complete protocol check on a trusted machine. The frontend/backend split below keeps end-user authentication, ACLs, Session creation, and token issuance strictly on your existing backend (Awaken never sees your app users or tenants)."),
     t("Expose an authenticated POST /api/awaken-token using the backend function below. Resolve conversationId through your existing user permissions and persisted conversation mapping; never trust a Session id supplied by the browser."),
     "```js",applicationAuthorizationExample(context.protocol),"```",
     "```sh",`npm install ${[...(context.protocol==="ai-sdk"?["ai","@ai-sdk/react"]:["@ag-ui/client"])].map(sdkPackageSpec).join(" ")}`,"```",
-    t("Split the browser code at the filename comments. Serve /v1 protocol requests through your same-origin application proxy; forward the short-lived bearer and streaming response without buffering. Do not put a backend key in the proxy configuration."),
+    t("Split the browser code at the filename comments. For public hosted Awaken deployments, configure browser_origins and client_base_url, pass allowed_origin when minting aat_*, and point protocolBase directly at Awaken's data-plane URL (zero SSE proxy code in your BFF). For private internal deployments, serve /v1 protocol requests through a narrow same-origin proxy forwarding only Bearer aat_* without buffering. Never put a backend key in browser code or proxy config."),
     "```tsx",browserIntegrationExample(context.protocol),"```",
     t("The browser first loads committed history. Token renewal keeps the same binding. Stop waits for the protocol DELETE acknowledgment before aborting the local stream. After an uncertain write, inspect history rather than blindly resubmitting."));
   lines.push(`## ${t("Troubleshooting")}`,[`| ${t("Symptom")} | ${t("Check")} | ${t("Action")} |`,"|---|---|---|",

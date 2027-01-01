@@ -9,7 +9,7 @@ import { text as uiText, useTranslationUpdates } from "../../i18n";
 // receipts, and projection reconciliation.
 
 import { Info } from "@awaken/ui/icons";
-import { InlineNotice, Button } from "@awaken/ui";
+import { Button, InlineNotice } from "@awaken/ui/core";
 import { useState } from "react";
 import { Modal } from "../ui";
 import {

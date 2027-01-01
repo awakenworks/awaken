@@ -5,7 +5,7 @@ import { textForLocale } from "../i18n";
 import ApiProblemNotice from "../components/app/ApiProblemNotice";
 import { text as uiText, useTranslationUpdates } from "../i18n";
 import { ArrowRight, KeyRound, LockKeyhole, X } from "@awaken/ui/icons";
-import { InlineNotice, Button, Card, CopyButton } from "@awaken/ui";
+import { Button, Card, CopyButton, InlineNotice } from "@awaken/ui/core";
 // Workspace · Access: embedded-IAM token management. The mint response is the
 // ONLY time the cleartext is visible — surfaced once with a copy affordance.
 
@@ -203,7 +203,7 @@ export default function AccessSurface() {
                   <Pill tone="neutral">{roleLabel(t.role)}</Pill>
                 </td>
                 <td data-label={uiText("Lifecycle")}>{(t.revoked_at ? <Pill tone="neutral">{uiText("revoked")}</Pill> : <span className="mut">{(t.expires_at ? uiText("{value0} {value1}", { values: { value0: uiText("expires"), value1: t.expires_at } }) : uiText("no expiry"))}</span>)}</td>
-                <td className="responsive-table-actions" style={{ textAlign: "right" }}>
+                <td className="responsive-table-actions" style={{ textAlign: "end" }}>
                   <Button variant="danger" style={{ height: 26 }} disabled={!!t.revoked_at || (revoke.isPending && revoke.variables === t.id)} onClick={() => void revokeToken(t.id)}>
                     {(t.revoked_at ? uiText("Revoked") : (revoke.isPending && revoke.variables === t.id ? uiText("Revoking…") : uiText("Revoke")))}
                   </Button>

@@ -602,7 +602,7 @@ json.dump({"requested_at_unix": now - 40, "granted_at_unix": now - 10, "queue_bo
     echo "Postgres gate must run WorkerRegistry migration and conformance tests" >&2
     return 1
   }
-  grep -Fxq 'pg_test cargo test -p awaken-dispatch --features test-support' <<< "$suite_commands" || {
+  grep -Fxq 'pg_test cargo test -p awaken-dispatch-store --features test-support' <<< "$suite_commands" || {
     echo "Postgres gate must run the complete ingress suite with test-support" >&2
     return 1
   }

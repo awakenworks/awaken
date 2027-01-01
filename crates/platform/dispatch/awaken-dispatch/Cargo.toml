@@ -11,10 +11,9 @@ bounded_context = "dispatch"
 layer = "infrastructure"
 authority = "dispatch"
 separation = "isolation"
-isolates = ["async-nats", "sqlx"]
+isolates = ["awaken-runtime"]
 
 [dependencies]
-awaken-object-storage.workspace = true
 awaken-lease-contract.workspace = true
 awaken-sync.workspace = true
 awaken-credential-contract.workspace = true
@@ -40,115 +39,29 @@ serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
-sqlx = { workspace = true, default-features = false, features = ["runtime-tokio", "postgres", "sqlite", "json", "time"], optional = true }
-awaken-scoped-migration.workspace = true
-awaken-sqlite-pool = { workspace = true, optional = true }
-awaken-sql-storage = { workspace = true, optional = true, features = ["postgres"] }
-async-nats = { version = "0.50", optional = true }
 awaken-time.workspace = true
-futures-lite = { version = "2", optional = true }
 uuid = { version = "1", features = ["v7"] }
 
 [features]
-default = ["durable"]
-# Coordinator-owned SQLite/Postgres queue adapters. A database-less Worker uses
-# `AnyDispatchStore::from_dispatch` over its claim-fenced HTTP transport and
-# therefore must compile this crate without these authority drivers.
-durable = [
-    "dep:sqlx",
-    "awaken-scoped-migration/postgres",
-    "awaken-scoped-migration/sqlite",
-    "dep:awaken-sqlite-pool",
-    "dep:awaken-sql-storage",
-]
-# Private SQLite dispatch authority for unit/integration/scenario fixtures.
-test-support = ["durable", "awaken-dispatch-execution/test-support"]
-# Optional cross-node wake signal over NATS. Off by default — the default build
-# and test suite stay free of the NATS driver; enable for a multi-node fleet.
-nats = ["durable", "dep:async-nats", "dep:futures-lite"]
+default = []
+# In-memory dispatch test harness for unit/integration/scenario fixtures.
+test-support = ["awaken-dispatch-execution/test-support"]
 
 [dev-dependencies]
-awaken-scoped-migration = { workspace = true, features = ["serde"] }
 # Bound-constructor fixtures reuse the canonical platform read adapter.
 awaken-dispatch-erasure.workspace = true
 awaken-tool-contract.workspace = true
 awaken-lease-testkit.workspace = true
 awaken-store-conformance.workspace = true
 awaken-worker-registry = { workspace = true, features = ["test-support"] }
-awaken-reliability-testkit = { workspace = true, features = ["postgres", "tracing"] }
+awaken-reliability-testkit = { workspace = true, features = ["tracing"] }
 awaken-dispatch-testkit = { workspace = true }
 awaken-store-inmem.workspace = true
-awaken-store-postgres = { workspace = true }
-awaken-store-sqlite = { workspace = true, features = ["test-support"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "test-util"] }
 tempfile = "3"
 
 [[test]]
-name = "any_store"
-required-features = ["test-support"]
-
-[[test]]
-name = "crash_before_settle"
-required-features = ["test-support"]
-
-[[test]]
-name = "checkpoint_fence"
-required-features = ["test-support"]
-
-[[test]]
-name = "dispatch_conformance"
-required-features = ["test-support"]
-
-[[test]]
-name = "guarded_admission_conformance"
-required-features = ["test-support"]
-
-# Compile-surface cause/effect table for the bounded-query and reconciliation
-# targets: C1 both import the private MemoryDispatchStore/open_in_memory fixture;
-# C2 test-support is absent/present. R1 C1+C2(absent) skips both targets without
-# widening the default product API; R2 C1+C2(present) compiles and executes both.
-[[test]]
-name = "dispatch_queries"
-required-features = ["test-support"]
-
-[[test]]
-name = "reconciliation_scan"
-required-features = ["test-support"]
-
-[[test]]
 name = "durable_memory"
-required-features = ["test-support"]
-
-# Compile-surface decision table: C1 the PostgreSQL fixture imports the private
-# DispatchTestHarness -> require test-support; C2 production/default package
-# tests do not expose that fixture -> Cargo skips this target; C3 test-support
-# is explicit -> compile and run the real-PostgreSQL test normally.
-[[test]]
-name = "durable_postgres"
-required-features = ["test-support"]
-
-[[test]]
-name = "dispatch_claim_perf"
-required-features = ["test-support"]
-
-[[test]]
-name = "dispatch_wake_latency"
-required-features = ["test-support", "nats"]
-
-[[test]]
-name = "discovery_keyset"
-required-features = ["test-support"]
-
-[[test]]
-name = "lease_semantics"
-required-features = ["test-support"]
-
-[[test]]
-name = "dispatch_lease_takeover"
-required-features = ["test-support"]
-
-[[test]]
-name = "crash_effect_recovery"
 required-features = ["test-support"]
 
 [[test]]
@@ -160,23 +73,7 @@ name = "resilience_and_metrics"
 required-features = ["test-support"]
 
 [[test]]
-name = "sandbox_binding"
-required-features = ["test-support"]
-
-[[test]]
 name = "service_memory"
-required-features = ["test-support"]
-
-[[test]]
-name = "sqlite_dispatch"
-required-features = ["test-support"]
-
-[[test]]
-name = "units"
-required-features = ["test-support"]
-
-[[test]]
-name = "worker_edge_cases"
 required-features = ["test-support"]
 
 [[test]]
@@ -185,9 +82,3 @@ required-features = ["test-support"]
 
 [lints]
 workspace = true
-
-# Scoped inventory conformance imports the same explicit store test harness.
-# Production/default builds must not acquire its Memory fixture capability.
-[[test]]
-name = "attempt_inventory"
-required-features = ["test-support"]

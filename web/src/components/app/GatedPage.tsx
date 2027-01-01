@@ -1,7 +1,7 @@
 // @formal surface requirement=runtime.permission.authority_never_widens
 // @formal reason: Page gating is a presentation projection and never counts as an authorization proof.
 import { text as uiText, useTranslationUpdates } from "../../i18n";
-import { Button, Card } from "@awaken/ui";
+import { Button, Card } from "@awaken/ui/core";
 // Route-level gated page: probes the endpoint via useGate. Absent → the gate
 // banner; live → a raw JSON view of the payload (a real, if minimal, surface)
 // until a dedicated UI is built. Both the probe and the banner are shared with

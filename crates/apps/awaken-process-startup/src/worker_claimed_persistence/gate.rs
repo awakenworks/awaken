@@ -126,7 +126,7 @@ impl SessionRootCommit for RootGate {
                         .await
                         .map_err(|error| match error {
                             SessionRepositoryError::NotApplied(detail) => {
-                                TxAttemptError::SerializationConflict(detail)
+                                TxAttemptError::RetryableConflict(detail)
                             }
                             other => TxAttemptError::Terminal(mutation(other)),
                         })?;
@@ -310,7 +310,7 @@ impl RootGate {
                         opened = Some(tx);
                         break;
                     }
-                    Err(TxAttemptError::SerializationConflict(detail)) => {
+                    Err(TxAttemptError::RetryableConflict(detail)) => {
                         drop(tx);
                         if attempt + 1 < super::PG_SERIALIZATION_RETRY_ATTEMPTS {
                             // awaken-allow(wait): bounded backoff after PostgreSQL

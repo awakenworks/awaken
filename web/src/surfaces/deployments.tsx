@@ -1,70 +1,47 @@
 // @formal surface requirement=platform.resilience.failure_safety
 // @formal reason: Deployment queries and mutations render externally scheduled work; UI state is not
 // @formal reason: failure-safety proof.
-import { textForLocale } from "../i18n";
 import ApiProblemNotice from "../components/app/ApiProblemNotice";
 import { text as uiText, useTranslationUpdates } from "../i18n";
-import { ArrowRight, Check, Plus } from "@awaken/ui/icons";
-import { InlineNotice, Button, Card } from "@awaken/ui";
+import { ArrowRight, Check, Plus, Sparkles } from "@awaken/ui/icons";
+import { Button, Card, InlineNotice } from "@awaken/ui/core";
 // Workspace · Deployments: schedule an Agent to run on a cron
 // (Managed Agents `/v1/deployments`). Each firing creates a session from the
 // deployment's initial_events, running the agent in its environment.
 
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
-import { Link, useParams } from "react-router";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Link, useParams, useSearchParams } from "react-router";
 import { Modal, Pill, SelectField, TechnicalId, TextAreaField, TextField, useConfirm, useToast } from "../components/ui";
+import ScheduleTimingFields from "../components/deployment/ScheduleTimingFields";
 import { api, DEFAULT_ENVIRONMENT_ID, ws } from "../lib/api/client";
 import type { AgentConfigList, CursorPage, Deployment, DeploymentRun, Page } from "../lib/api/types";
-import { useApp, type Locale } from "../lib/app-state";
-import { localeTag } from "../lib/format";
+import { useApp } from "../lib/app-state";
 import { authoredAgents } from "../lib/visible-agents";
 import { dateTimeLabel, entityDisplayName, identifierLabel } from "../lib/presentation";
 import { sessionEnvironmentAvailable, useDefaultEnvironment, useSessionEnvironments } from "../lib/session-environments";
 import SessionEnvironmentPicker from "../components/session/SessionEnvironmentPicker";
 import { PageNextStep } from "../components/app/PageIntentHeader";
+import { useConfigCapabilities } from "../lib/useConfigCapabilities";
+import { hasSurface } from "../lib/navigation/paths";
+import { useSessionLog } from "../lib/useSessionLog";
+import {
+  ASSISTANT_REQUEST_EVENT,
+  ASSISTANT_SETTLED_EVENT,
+  assistantDeploymentProposal,
+  DEPLOYMENT_PROPOSAL_EVENT,
+  wrapConsoleContextMessage,
+  type AssistantDeploymentProposal,
+  type DeploymentProposalDetail,
+} from "../lib/assistant-events";
+import {
+  cronScheduleLabel,
+  localScheduleTimezone,
+  mergeDeploymentProposal,
+  type DeploymentDraftField,
+} from "../lib/schedule-timing";
 
-
-function cronTime(hour: number, minute: number, locale: Locale): string {
-  return new Intl.DateTimeFormat(localeTag(locale), {
-    hour: "numeric",
-    minute: "2-digit",
-    hour12: locale === "en",
-    timeZone: "UTC",
-  }).format(new Date(Date.UTC(2026, 0, 1, hour, minute)));
-}
-
-/** Present the common schedules Awaken creates without hiding their exact cron.
- * Unusual expressions remain explicitly identified as cron instead of being
- * guessed into an inaccurate promise. */
-export function cronScheduleLabel(expression: string, locale: Locale): string {
-  const fields = expression.trim().split(/\s+/);
-  if (fields.length !== 5) return textForLocale(locale, "Custom cron schedule");
-  const [minuteText, hourText, dayOfMonth, month, dayOfWeek] = fields;
-  const minute = Number(minuteText);
-  const hour = Number(hourText);
-  if (minuteText.startsWith("*/") && hourText === "*" && dayOfMonth === "*" && month === "*" && dayOfWeek === "*") {
-    const interval = Number(minuteText.slice(2));
-    if (Number.isInteger(interval) && interval > 0) {
-      return textForLocale(locale, "Every {value0} minutes", { values: { value0: interval } });
-    }
-  }
-  if (!Number.isInteger(minute) || minute < 0 || minute > 59 || !Number.isInteger(hour) || hour < 0 || hour > 23) {
-    return textForLocale(locale, "Custom cron schedule");
-  }
-  if (dayOfMonth !== "*" || month !== "*") return textForLocale(locale, "Custom cron schedule");
-  const time = cronTime(hour, minute, locale);
-  if (dayOfWeek === "*") return textForLocale(locale, "Every day at {value0}", { values: { value0: time } });
-  if (dayOfWeek === "1-5") return textForLocale(locale, "Weekdays at {value0}", { values: { value0: time } });
-  const weekday = Number(dayOfWeek) === 7 ? 0 : Number(dayOfWeek);
-  if (Number.isInteger(weekday) && weekday >= 0 && weekday <= 6) {
-    const day = new Intl.DateTimeFormat(localeTag(locale), {
-      weekday: locale === "zh" ? "short" : "long", timeZone: "UTC",
-    }).format(new Date(Date.UTC(2026, 0, 4 + weekday)));
-    return textForLocale(locale, "Every {value0} at {value1}", { values: { value0: day, value1: time } });
-  }
-  return textForLocale(locale, "Custom cron schedule");
-}
+export { cronScheduleLabel };
 
 export function deploymentRunPresentation(run: DeploymentRun): "failed" | "session_created" | "starting" {
   if (run.error) return "failed";
@@ -72,7 +49,75 @@ export function deploymentRunPresentation(run: DeploymentRun): "failed" | "sessi
   return "starting";
 }
 
-function CreateModal({ onClose }: { onClose: () => void }) {
+function buildDeploymentDraftPrompt({
+  description,
+  current,
+  owned,
+}: {
+  description: string;
+  current: { name: string; agentId: string; timezone: string; expression: string; message: string };
+  owned: ReadonlySet<DeploymentDraftField>;
+}): string {
+  const hints: Record<string, string> = {};
+  if (owned.has("name") && current.name.trim()) hints.name = current.name.trim();
+  if (owned.has("agentId") && current.agentId.trim()) hints.agent = current.agentId.trim();
+  if (current.timezone.trim()) hints.timezone = current.timezone.trim();
+  if (owned.has("expression") && current.expression.trim()) hints.expression = current.expression.trim();
+  if (owned.has("message") && current.message.trim()) hints.message = current.message.trim();
+  const machineContext = [
+    "Prepare a read-only Deployment schedule proposal to auto-fill the New deployment form.",
+    "First call admin_get_platform_capabilities to inspect available published_agents, then call admin_preview_deployment.",
+    "Do not claim to create or start the Deployment; return the validated proposal only.",
+    `Current form hints: ${JSON.stringify(hints)}`,
+  ].join("\n");
+  return wrapConsoleContextMessage(description.trim(), machineContext);
+}
+
+function DeploymentProposalHydrator({
+  sessionId,
+  callId,
+  ready,
+  onProposal,
+}: {
+  sessionId: string;
+  callId: string;
+  ready: boolean;
+  onProposal: (proposal: AssistantDeploymentProposal) => void;
+}) {
+  const history = useSessionLog(
+    ws(`/v1/sessions/${encodeURIComponent(sessionId)}`),
+    ["assistant-events", sessionId],
+    { live: false, subscribe: false },
+  );
+  const applied = useRef("");
+  const onProposalRef = useRef(onProposal);
+  useLayoutEffect(() => {
+    onProposalRef.current = onProposal;
+  });
+  useEffect(() => {
+    if (!ready) return;
+    const key = `${sessionId}:${callId}`;
+    if (applied.current === key) return;
+    const tool = history.log.find((event) => event.id === callId);
+    const proposal = tool ? assistantDeploymentProposal(tool, history.results.get(tool.id)) : undefined;
+    if (!proposal) return;
+    applied.current = key;
+    onProposalRef.current(proposal);
+  }, [callId, history.log, history.results, ready, sessionId]);
+  return null;
+}
+
+function CreateModal({
+  onClose,
+  assistantAvailable,
+  proposalSessionId,
+  proposalCallId,
+}: {
+  onClose: () => void;
+  assistantAvailable: boolean;
+  proposalSessionId?: string;
+  proposalCallId?: string;
+}) {
   useTranslationUpdates();
   const app = useApp();
   const workspace = app.workspaceId;
@@ -83,9 +128,22 @@ function CreateModal({ onClose }: { onClose: () => void }) {
   const defaultEnvironmentId = defaultEnv.data?.environment_id ?? DEFAULT_ENVIRONMENT_ID;
   const [selectedEnvId, setSelectedEnvId] = useState<string | null>(null);
   const envId = selectedEnvId ?? defaultEnvironmentId;
-  const [expression, setExpression] = useState("0 20 * * 5");
-  const [timezone, setTimezone] = useState("UTC");
+  const [expression, setExpression] = useState("0 9 * * 1-5");
+  const [timezone, setTimezone] = useState(() => localScheduleTimezone());
   const [message, setMessage] = useState("Run the scheduled task.");
+  const [nlDescription, setNlDescription] = useState("");
+  const [drafting, setDrafting] = useState(false);
+  const [appliedProposal, setAppliedProposal] = useState<{
+    proposal: AssistantDeploymentProposal;
+    agentPublished: boolean;
+    skippedOwned: DeploymentDraftField[];
+  } | null>(null);
+
+  // Owner-takeover: any field the operator manually edits is never overwritten by an incoming AI proposal.
+  const ownedFields = useRef<Set<DeploymentDraftField>>(new Set());
+  const markOwned = (field: DeploymentDraftField) => {
+    ownedFields.current.add(field);
+  };
 
   // Published config agents are the deployable set — the same source the console
   // authors against (/v1/config/agents), not the managed registry projection.
@@ -93,7 +151,83 @@ function CreateModal({ onClose }: { onClose: () => void }) {
     queryKey: ["config-agents", workspace],
     queryFn: () => api.get<AgentConfigList>(ws("/v1/config/agents")),
   });
+  const publishedAgents = useMemo(
+    () => authoredAgents(agents.data?.data).filter((a) => a.published),
+    [agents.data?.data],
+  );
+  const publishedAgentIds = useMemo(
+    () => new Set(publishedAgents.map((a) => a.id)),
+    [publishedAgents],
+  );
   const envs = useSessionEnvironments();
+
+  const liveDraftRef = useRef({ name, agentId, selectedEnvId, expression, timezone, message, publishedAgentIds });
+  useLayoutEffect(() => {
+    liveDraftRef.current = { name, agentId, selectedEnvId, expression, timezone, message, publishedAgentIds };
+  });
+
+  const applyProposal = (proposal: AssistantDeploymentProposal) => {
+    const live = liveDraftRef.current;
+    const merged = mergeDeploymentProposal(
+      {
+        name: live.name,
+        agentId: live.agentId,
+        environmentId: live.selectedEnvId,
+        expression: live.expression,
+        timezone: live.timezone,
+        message: live.message,
+      },
+      proposal,
+      ownedFields.current,
+      live.publishedAgentIds,
+    );
+    setName(merged.draft.name);
+    setAgentId(merged.draft.agentId);
+    setSelectedEnvId(merged.draft.environmentId);
+    setExpression(merged.draft.expression);
+    setTimezone(merged.draft.timezone);
+    setMessage(merged.draft.message);
+    setAppliedProposal({
+      proposal,
+      agentPublished: merged.agentPublished,
+      skippedOwned: merged.skippedOwned,
+    });
+    setDrafting(false);
+  };
+
+  // Listen for live proposals emitted by the single Console Assistant panel.
+  useEffect(() => {
+    const onProposal = (event: Event) => {
+      const detail = (event as CustomEvent<DeploymentProposalDetail>).detail;
+      if (!detail?.proposal || detail.workspaceId !== workspace) return;
+      applyProposal(detail.proposal);
+    };
+    const onSettled = (event: Event) => {
+      const detail = (event as CustomEvent<{ workspaceId: string }>).detail;
+      if (detail?.workspaceId === workspace) setDrafting(false);
+    };
+    window.addEventListener(DEPLOYMENT_PROPOSAL_EVENT, onProposal);
+    window.addEventListener(ASSISTANT_SETTLED_EVENT, onSettled);
+    return () => {
+      window.removeEventListener(DEPLOYMENT_PROPOSAL_EVENT, onProposal);
+      window.removeEventListener(ASSISTANT_SETTLED_EVENT, onSettled);
+    };
+  }, [workspace]);
+
+  const requestAutofill = () => {
+    if (!nlDescription.trim() || !assistantAvailable) return;
+    setDrafting(true);
+    window.dispatchEvent(new CustomEvent(ASSISTANT_REQUEST_EVENT, {
+      detail: {
+        requestId: `deployment-draft-${Date.now()}`,
+        message: buildDeploymentDraftPrompt({
+          description: nlDescription,
+          current: { name, agentId, timezone, expression, message },
+          owned: ownedFields.current,
+        }),
+      },
+    }));
+  };
 
   const create = useMutation({
     mutationFn: () =>
@@ -112,54 +246,112 @@ function CreateModal({ onClose }: { onClose: () => void }) {
 
   return (
     <Modal title={uiText("New deployment")} onClose={onClose}>
-        <TextField
-          label={uiText("Name")}
-          value={name}
-          onChange={(e) => setName(e.target.value)}
-          placeholder={uiText("nightly-report")}
+      {proposalSessionId && proposalCallId ? (
+        <DeploymentProposalHydrator
+          sessionId={proposalSessionId}
+          callId={proposalCallId}
+          ready={!agents.isLoading}
+          onProposal={applyProposal}
         />
-        <SelectField label={uiText("Agent")} value={agentId} onChange={(e) => setAgentId(e.target.value)}>
-          <option value="">{uiText("Select an agent…")}</option>
-          {authoredAgents(agents.data?.data)
-            .filter((a) => a.published)
-            .map((a) => (
-              <option key={a.id} value={a.id}>
-                {entityDisplayName(a.name, identifierLabel(a.id))}
-              </option>
-            ))}
-        </SelectField>
-        <SessionEnvironmentPicker value={envId} onChange={setSelectedEnvId} environments={envs.data?.data}
-          disabled={create.isPending} error={envs.error instanceof Error ? envs.error : null}
-          onRetry={() => void envs.refetch()} />
-        <div className="ui-field">
-          <label>{uiText("Cron expression")}</label>
-          <input className="ui-input mono" value={expression} onChange={(e) => setExpression(e.target.value)} placeholder="0 20 * * 5" />
-          <span className="mut">
-            {cronScheduleLabel(expression, app.locale)} · {uiText("Each firing creates a separate Session.")}
-          </span>
+      ) : null}
+      {assistantAvailable ? (
+        <div className="nl-autofill-box">
+          <div className="row" style={{ justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+            <strong className="row" style={{ gap: 6, fontSize: 13 }}>
+              <Sparkles /> {uiText("Describe to auto-fill")}
+            </strong>
+            {drafting ? <Pill tone="agent">{uiText("Drafting with Assistant…")}</Pill> : null}
+          </div>
+          <TextAreaField
+            rows={2}
+            value={nlDescription}
+            disabled={create.isPending}
+            onChange={(e) => setNlDescription(e.target.value)}
+            placeholder={uiText("e.g. Every weekday at 9:00 AM run release-bot to summarize open blockers.")}
+          />
+          <div className="row" style={{ justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+            <span className="mut" style={{ fontSize: 12 }}>
+              {uiText("Fills form fields only; fields you edit manually are never overwritten.")}
+            </span>
+            <Button
+              type="button"
+              variant="secondary"
+              disabled={create.isPending || drafting || !nlDescription.trim()}
+              onClick={requestAutofill}
+            >
+              <Sparkles /> {uiText("Auto-fill with Assistant")}
+            </Button>
+          </div>
         </div>
-        <TextField
-          label={uiText("Timezone")}
-          mono
-          value={timezone}
-          onChange={(e) => setTimezone(e.target.value)}
-          placeholder="UTC"
-        />
-        <TextAreaField
-          label={uiText("Kickoff message")}
-          rows={3}
-          value={message}
-          onChange={(e) => setMessage(e.target.value)}
-        />
-        {create.error instanceof Error && <ApiProblemNotice error={create.error} />}
-        <div className="row" style={{ justifyContent: "flex-end" }}>
-          <Button onClick={onClose}>
-            {uiText("Cancel")}
-          </Button>
-          <Button variant="primary" disabled={create.isPending || !agentId || !sessionEnvironmentAvailable(envId, envs.data?.data, defaultEnvironmentId)} onClick={() => create.mutate()}>
-            {uiText("Create")}
-          </Button>
-        </div>
+      ) : null}
+
+      {appliedProposal ? (
+        <InlineNotice tone={appliedProposal.agentPublished ? "info" : "warning"}>
+          <div className="ui-stack" style={{ gap: 4 }}>
+            <span>
+              {appliedProposal.agentPublished
+                ? uiText("Schedule proposal applied. Review the fields and upcoming runs before creating.")
+                : uiText("Schedule proposal applied, but Agent “{value0}” is not published yet. Select a published Agent before creating.", { values: { value0: appliedProposal.proposal.agent } })}
+            </span>
+            {appliedProposal.proposal.nextRuns.length > 0 ? (
+              <span className="mut" style={{ fontSize: 12 }}>
+                {uiText("Upcoming runs")}: {appliedProposal.proposal.nextRuns.map((run) => run.local).join(" · ")}
+              </span>
+            ) : null}
+            {appliedProposal.skippedOwned.length > 0 ? (
+              <span className="mut" style={{ fontSize: 12 }}>
+                {uiText("Your manually edited fields were preserved.")}
+              </span>
+            ) : null}
+          </div>
+        </InlineNotice>
+      ) : null}
+
+      <TextField
+        label={uiText("Name")}
+        value={name}
+        onChange={(e) => { markOwned("name"); setName(e.target.value); }}
+        placeholder={uiText("nightly-report")}
+      />
+      <SelectField label={uiText("Agent")} value={agentId} onChange={(e) => { markOwned("agentId"); setAgentId(e.target.value); }}>
+        <option value="">{uiText("Select an agent…")}</option>
+        {publishedAgents.map((a) => (
+          <option key={a.id} value={a.id}>
+            {entityDisplayName(a.name, identifierLabel(a.id))}
+          </option>
+        ))}
+      </SelectField>
+      <SessionEnvironmentPicker
+        value={envId}
+        onChange={(next) => { markOwned("environmentId"); setSelectedEnvId(next); }}
+        environments={envs.data?.data}
+        disabled={create.isPending}
+        error={envs.error instanceof Error ? envs.error : null}
+        onRetry={() => void envs.refetch()}
+      />
+      <ScheduleTimingFields
+        expression={expression}
+        timezone={timezone}
+        summary={cronScheduleLabel(expression, app.locale)}
+        disabled={create.isPending}
+        onExpression={(next) => { markOwned("expression"); setExpression(next); }}
+        onTimezone={(next) => { markOwned("timezone"); setTimezone(next); }}
+      />
+      <TextAreaField
+        label={uiText("Kickoff message")}
+        rows={3}
+        value={message}
+        onChange={(e) => { markOwned("message"); setMessage(e.target.value); }}
+      />
+      {create.error instanceof Error && <ApiProblemNotice error={create.error} />}
+      <div className="row" style={{ justifyContent: "flex-end" }}>
+        <Button onClick={onClose}>
+          {uiText("Cancel")}
+        </Button>
+        <Button variant="primary" disabled={create.isPending || !agentId || !sessionEnvironmentAvailable(envId, envs.data?.data, defaultEnvironmentId)} onClick={() => create.mutate()}>
+          {uiText("Create")}
+        </Button>
+      </div>
     </Modal>
   );
 }
@@ -168,10 +360,30 @@ export default function DeploymentsSurface() {
   useTranslationUpdates();
   const app = useApp();
   const { ws: wsId = "default" } = useParams();
+  const [searchParams, setSearchParams] = useSearchParams();
   const qc = useQueryClient();
   const confirm = useConfirm();
   const toast = useToast();
-  const [creating, setCreating] = useState(false);
+  const capabilities = useConfigCapabilities();
+  const assistantAvailable = hasSurface(capabilities.data, "managed_runtime");
+  const proposalSessionId = searchParams.get("assistant_session") ?? undefined;
+  const proposalCallId = searchParams.get("deployment_proposal") ?? undefined;
+  const routeCreateRequested = searchParams.get("create") === "1" || Boolean(proposalCallId);
+  const [creating, setCreating] = useState(() => routeCreateRequested);
+  useEffect(() => {
+    if (routeCreateRequested) setCreating(true);
+  }, [routeCreateRequested]);
+  const closeCreateModal = () => {
+    setCreating(false);
+    if (searchParams.has("create") || searchParams.has("deployment_proposal")) {
+      setSearchParams((current) => {
+        const next = new URLSearchParams(current);
+        next.delete("create");
+        next.delete("deployment_proposal");
+        return next;
+      }, { replace: true });
+    }
+  };
   const [lastRun, setLastRun] = useState<DeploymentRun | null>(null);
   const deployments = useQuery({
     queryKey: ["deployments", wsId],
@@ -208,8 +420,15 @@ export default function DeploymentsSurface() {
 
   return (
     <>
-      <div className="row" style={{ justifyContent: "space-between" }}>
-        <span />
+      <div className="row" style={{ justifyContent: "flex-end", gap: 8 }}>
+        {assistantAvailable ? (
+          <Button
+            variant="ghost"
+            onClick={() => window.dispatchEvent(new CustomEvent(ASSISTANT_REQUEST_EVENT, { detail: { requestId: crypto.randomUUID() } }))}
+          >
+            <Sparkles /> {uiText("Ask Console Assistant")}
+          </Button>
+        ) : null}
         <Button variant="primary" onClick={() => setCreating(true)}>
           <Plus /> {uiText("New deployment")}
         </Button>
@@ -248,7 +467,7 @@ export default function DeploymentsSurface() {
                   </div>
                 </td>
                 <td data-label={uiText("Next run")} className="mut">{dateTimeLabel(d.schedule.upcoming_runs_at?.[0], app.locale)}</td>
-                <td className="responsive-table-actions" style={{ textAlign: "right" }}>
+                <td className="responsive-table-actions" style={{ textAlign: "end" }}>
                   {(d.archived_at ? (
                     <Pill tone="neutral">{uiText("archived")}</Pill>
                   ) : (
@@ -345,7 +564,14 @@ export default function DeploymentsSurface() {
           </tbody>
         </table>
       </Card>
-      {creating && <CreateModal onClose={() => setCreating(false)} />}
+      {creating && (
+        <CreateModal
+          onClose={closeCreateModal}
+          assistantAvailable={assistantAvailable}
+          proposalSessionId={proposalSessionId}
+          proposalCallId={proposalCallId}
+        />
+      )}
     </>
   );
 }

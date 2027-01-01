@@ -35,6 +35,27 @@ spec:
   selector:
     {{- include "awaken.selectorLabels" . | nindent 4 }}
     app.kubernetes.io/component: all-in-one
+{{- if gt (int .Values.allInOne.adminPort) 0 }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "awaken.fullname" . }}-admin
+  labels:
+    {{- include "awaken.labels" . | nindent 4 }}
+    app.kubernetes.io/component: all-in-one
+    awaken.works/admin-metrics: "true"
+spec:
+  type: ClusterIP
+  ports:
+    - name: admin
+      port: {{ .Values.allInOne.adminPort }}
+      targetPort: admin
+      protocol: TCP
+  selector:
+    {{- include "awaken.selectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: all-in-one
+{{- end }}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -77,16 +98,21 @@ spec:
             - name: http
               containerPort: 8080
               protocol: TCP
+            {{- if gt (int .Values.allInOne.adminPort) 0 }}
+            - name: admin
+              containerPort: {{ .Values.allInOne.adminPort }}
+              protocol: TCP
+            {{- end }}
           readinessProbe:
             httpGet:
               path: /readyz
-              port: http
+              port: {{ if gt (int .Values.allInOne.adminPort) 0 }}admin{{ else }}http{{ end }}
             initialDelaySeconds: 5
             periodSeconds: 10
           livenessProbe:
             httpGet:
-              path: /healthz
-              port: http
+              path: /livez
+              port: {{ if gt (int .Values.allInOne.adminPort) 0 }}admin{{ else }}http{{ end }}
             initialDelaySeconds: 15
             periodSeconds: 20
           resources:

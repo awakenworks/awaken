@@ -51,6 +51,9 @@ pub mod awaken_protocol_ai_sdk::types
 pub enum awaken_protocol_ai_sdk::types::AwakenFileKind
 pub awaken_protocol_ai_sdk::types::AwakenFileKind::Document
 pub awaken_protocol_ai_sdk::types::AwakenFileKind::Image
+pub awaken_protocol_ai_sdk::types::AwakenFileKind::Mounted
+pub awaken_protocol_ai_sdk::types::AwakenFileKind::Mounted::filename: core::option::Option<alloc::string::String>
+pub awaken_protocol_ai_sdk::types::AwakenFileKind::Mounted::mount_path: alloc::string::String
 pub enum awaken_protocol_ai_sdk::types::UIMessagePart
 pub awaken_protocol_ai_sdk::types::UIMessagePart::AwakenFile
 pub awaken_protocol_ai_sdk::types::UIMessagePart::AwakenFile::file_id: alloc::string::String

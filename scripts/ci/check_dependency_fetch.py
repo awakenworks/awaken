@@ -68,13 +68,18 @@ def workflow_errors(text: str) -> list[str]:
     # predates it; bootstrap the selected interpreter before every quality job consumes repository checkers.
     setup = "uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6"
     stage_jobs = (
-        "quality_core",
-        "quality_formal_kani",
+        "quality_core_static",
+        "quality_core_rust",
+        "quality_core_reliability",
+        "quality_formal_kani_1",
+        "quality_formal_kani_2",
         "quality_formal_tla_1",
         "quality_formal_tla_2",
-        "quality_cluster",
+        "quality_cluster_pg",
+        "quality_cluster_k3d",
         "quality_frontend",
         "quality_e2e",
+        "quality_sandbox",
     )
     for name in ("dependency_fetch", "trusted_host_portability", *stage_jobs, "quality_gate_aggregate", "performance_summary"):
         native = re.search(r"(?ms)^  " + name + r":\n(.*?)(?=^  \S|\Z)", text)
@@ -89,11 +94,12 @@ def workflow_errors(text: str) -> list[str]:
     for name in ("trusted_host_portability", *stage_jobs):
         if not re.search(r"(?m)^  " + name + r":\n(?:    #[^\n]*\n)*    needs: dependency_fetch\n", text):
             errors.append(f"{name} must wait for cold dependency verification")
+    expected_needs = ", ".join(stage_jobs)
     if not re.search(
-        r"(?m)^  quality_gate_aggregate:\n(?:    #[^\n]*\n)*    needs: \[quality_core, quality_formal_kani, quality_formal_tla_1, quality_formal_tla_2, quality_cluster, quality_frontend, quality_e2e\]\n",
+        r"(?m)^  quality_gate_aggregate:\n(?:    #[^\n]*\n)*    needs: \[" + re.escape(expected_needs) + r"\]\n",
         text,
     ):
-        errors.append("quality_gate_aggregate must wait for all seven disjoint quality stages")
+        errors.append("quality_gate_aggregate must wait for all twelve disjoint quality stages")
     return errors
 
 

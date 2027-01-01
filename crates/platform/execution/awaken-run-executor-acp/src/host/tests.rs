@@ -528,3 +528,188 @@ async fn host_capability_resolver_detects_and_records_inplace_adapter_upgrade() 
     assert_eq!(upgrades[1].current_version, "2.0.0");
     assert!(!upgrades[1].compatible_with_previous);
 }
+
+#[test]
+fn capability_probe_failure_classifier_follows_decision_table() {
+    // Decision table for `classify_acp_capability_probe_reason`:
+    // | Rule | Raw probe error signal                                           | Reason code                  |
+    // | A1   | JSON-RPC -32000 Authentication required (e.g. locked keyring)    | acp_authentication_required  |
+    // | A2   | "Please sign in" prompt from ACP CLI                             | acp_authentication_required  |
+    // | A3   | JSON-RPC -32000 with auth message                                | acp_authentication_required  |
+    // | A4   | 401 Unauthorized / login required / unauthenticated              | acp_authentication_required  |
+    // | B1   | Spawn ENOENT / No such file or directory                         | acp_binary_unavailable       |
+    // | B2   | resolve_operator_launcher non-executable PATH error              | acp_binary_unavailable       |
+    // | B3   | command not found / executable not found                         | acp_binary_unavailable       |
+    // | G1   | Negative control: ECONNREFUSED 127.0.0.1:18789                   | acp_capability_probe_failed  |
+    // | G2   | Negative control: -32000 with ECONNREFUSED (non-auth)            | acp_capability_probe_failed  |
+    // | G3   | Negative control: JSON-RPC -32601 Method not found               | acp_capability_probe_failed  |
+    // | G4   | Negative control: timeout / handshake temporarily unavailable    | acp_capability_probe_failed  |
+    let table = [
+        (
+            "A1",
+            r#"initialize failed: {"code":-32000,"message":"Authentication required"}"#,
+            "acp_authentication_required",
+        ),
+        (
+            "A2",
+            "ACP capability probe `agy` failed; stderr: Please sign in to Antigravity",
+            "acp_authentication_required",
+        ),
+        (
+            "A3",
+            r#"session/new error {"code":-32000,"message":"auth session locked"}"#,
+            "acp_authentication_required",
+        ),
+        (
+            "A4a",
+            "HTTP 401 Unauthorized while opening session",
+            "acp_authentication_required",
+        ),
+        (
+            "A4b",
+            "login required before opening ACP session",
+            "acp_authentication_required",
+        ),
+        (
+            "A4c",
+            "UNAUTHENTICATED: missing credentials",
+            "acp_authentication_required",
+        ),
+        (
+            "B1a",
+            "spawn ACP capability probe `agy`: No such file or directory (os error 2)",
+            "acp_binary_unavailable",
+        ),
+        ("B1b", "ENOENT: spawn agy failed", "acp_binary_unavailable"),
+        (
+            "B2",
+            "resolve ACP capability probe `agy`: sandbox launcher `agy` is not an executable on the Worker's absolute PATH",
+            "acp_binary_unavailable",
+        ),
+        (
+            "B3a",
+            "sh: 1: agy: command not found",
+            "acp_binary_unavailable",
+        ),
+        ("B3b", "executable not found: agy", "acp_binary_unavailable"),
+        (
+            "G1",
+            "connect ECONNREFUSED 127.0.0.1:18789",
+            "acp_capability_probe_failed",
+        ),
+        (
+            "G2",
+            r#"{"code":-32000,"message":"ECONNREFUSED 127.0.0.1:18789"}"#,
+            "acp_capability_probe_failed",
+        ),
+        (
+            "G3",
+            r#"JSON-RPC error {"code":-32601,"message":"Method not found"}"#,
+            "acp_capability_probe_failed",
+        ),
+        (
+            "G4a",
+            "ACP capability probe `codex` timed out",
+            "acp_capability_probe_failed",
+        ),
+        (
+            "G4b",
+            "session/new temporarily unavailable",
+            "acp_capability_probe_failed",
+        ),
+    ];
+
+    for (rule, error, expected) in table {
+        assert_eq!(
+            classify_acp_capability_probe_reason(error),
+            expected,
+            "{rule}: `{error}`"
+        );
+    }
+}
+
+#[tokio::test]
+async fn startup_and_live_capability_probes_record_classified_failure_reason_codes() {
+    struct Installed;
+    #[async_trait]
+    impl AcpWrapperInstaller for Installed {
+        async fn resolved_argv(&self, _: &AcpCli, _: &Path) -> Result<Option<Vec<String>>, String> {
+            Ok(Some(vec!["/prepared/agy".into()]))
+        }
+    }
+
+    struct FailingNegotiator {
+        error: String,
+    }
+    #[async_trait]
+    impl AcpCapabilityNegotiator for FailingNegotiator {
+        async fn negotiate_command(
+            &self,
+            _: &awaken_acp_contract::AcpCommand,
+            _: &Path,
+            _: Option<&str>,
+        ) -> Result<awaken_acp_contract::NegotiatedAcpCapabilities, String> {
+            Err(self.error.clone())
+        }
+    }
+
+    for (rule, raw_error, expected_code) in [
+        (
+            "P1 auth locked keyring",
+            r#"{"code":-32000,"message":"Authentication required"}"#,
+            "acp_authentication_required",
+        ),
+        (
+            "P2 missing binary",
+            "spawn ACP capability probe `agy`: No such file or directory (os error 2)",
+            "acp_binary_unavailable",
+        ),
+        (
+            "P3 generic transport error",
+            "connect ECONNREFUSED 127.0.0.1:18789",
+            "acp_capability_probe_failed",
+        ),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let negotiator = Arc::new(FailingNegotiator {
+            error: raw_error.into(),
+        });
+        let prepared = prepare_host_acp_capabilities_with(
+            HostAcpPreparation {
+                probe_cwd: root.path().join("probe"),
+                wrapper_root: root.path().join("wrappers"),
+                selected_cli_ids: Some(BTreeSet::from(["agy".into()])),
+                clock: Arc::new(ManualClock::new(1000)),
+            },
+            Arc::new(AvailableDiscovery),
+            Arc::new(Installed),
+            negotiator,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            prepared.observations[0].capability_state,
+            Some(AcpCapabilityObservationState::ProbeFailed),
+            "{rule} startup state"
+        );
+        assert_eq!(
+            prepared.observations[0].capability_reason_code.as_deref(),
+            Some(expected_code),
+            "{rule} startup capability_reason_code"
+        );
+
+        let live = prepared.resolver.capability_observations().await.unwrap();
+        assert_eq!(live.len(), 1, "{rule} live observation count");
+        assert_eq!(
+            live[0].state(),
+            AcpCapabilityObservationState::ProbeFailed,
+            "{rule} live state"
+        );
+        assert_eq!(
+            live[0].reason_code(),
+            Some(expected_code),
+            "{rule} live reason_code"
+        );
+    }
+}

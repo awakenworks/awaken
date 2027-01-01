@@ -264,6 +264,44 @@ pub fn service_bearer_token_matches(authorization: Option<&[u8]>, expected: &str
         .is_some_and(|actual| constant_time_eq(actual, expected.as_bytes()))
 }
 
+/// Authoritative retry/settlement decision for an internal authenticated
+/// service-to-service HTTP response.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub enum InternalHttpStatusDecision {
+    /// 2xx response: caller decodes body (an idempotent caller may still retry
+    /// if a mid-body TCP cut produced a truncated payload).
+    Success,
+    /// 409 Conflict on endpoints that explicitly define 409 as domain absence
+    /// (for example exact Worker incarnation lookup).
+    AbsentConflict,
+    /// 401 Unauthorized: check bearer token rotation; retry immediately only if
+    /// the token source rotated to a new credential, otherwise fail closed.
+    Unauthorized,
+    /// Authoritative 4xx client rejection: fail closed without retrying.
+    TerminalClientError,
+    /// Transient 5xx or unexpected non-2xx/4xx status: retry with bounded delay.
+    RetryServerError,
+}
+
+/// Classify an HTTP status code for an internal authenticated service boundary.
+pub const fn classify_internal_http_status(
+    status_code: u16,
+    conflict_means_absent: bool,
+) -> InternalHttpStatusDecision {
+    if status_code >= 200 && status_code <= 299 {
+        InternalHttpStatusDecision::Success
+    } else if status_code == 401 {
+        InternalHttpStatusDecision::Unauthorized
+    } else if conflict_means_absent && status_code == 409 {
+        InternalHttpStatusDecision::AbsentConflict
+    } else if status_code >= 400 && status_code <= 499 {
+        InternalHttpStatusDecision::TerminalClientError
+    } else {
+        InternalHttpStatusDecision::RetryServerError
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -395,7 +433,9 @@ mod tests {
 
 #[cfg(kani)]
 mod verification {
-    use super::service_token_retry_enabled;
+    use super::{
+        InternalHttpStatusDecision, classify_internal_http_status, service_token_retry_enabled,
+    };
 
     /// @obligation service_auth.token_rotation_fails_closed_and_retries_only_a_changed_token
     #[kani::proof]
@@ -406,5 +446,25 @@ mod verification {
             service_token_retry_enabled(&attempted, &current),
             attempted != current
         );
+    }
+
+    /// @obligation service_auth.token_rotation_fails_closed_and_retries_only_a_changed_token
+    #[kani::proof]
+    fn internal_http_status_separates_401_rotation_from_terminal_4xx_and_retryable_5xx() {
+        let status: u16 = kani::any();
+        kani::assume((100..=599).contains(&status));
+        let conflict_means_absent: bool = kani::any();
+        let decision = classify_internal_http_status(status, conflict_means_absent);
+        if status == 401 {
+            assert_eq!(decision, InternalHttpStatusDecision::Unauthorized);
+        } else if (200..=299).contains(&status) {
+            assert_eq!(decision, InternalHttpStatusDecision::Success);
+        } else if status == 409 && conflict_means_absent {
+            assert_eq!(decision, InternalHttpStatusDecision::AbsentConflict);
+        } else if (400..=499).contains(&status) {
+            assert_eq!(decision, InternalHttpStatusDecision::TerminalClientError);
+        } else {
+            assert_eq!(decision, InternalHttpStatusDecision::RetryServerError);
+        }
     }
 }

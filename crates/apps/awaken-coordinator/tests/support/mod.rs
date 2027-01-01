@@ -1,3 +1,5 @@
+#![allow(unreachable_pub)]
+
 use awaken_protocol_managed_testkit::DurableFact;
 use axum::Router;
 use axum::body::Body;

@@ -493,7 +493,8 @@ test(`Deployment: create in the UI, run once, and open its resulting Session (bu
   await modal.getByPlaceholder("nightly-report").fill(name);
   await modal.getByLabel("Agent", { exact: true }).selectOption(agent);
   await modal.getByLabel("Environment", { exact: true }).selectOption(environmentId);
-  await modal.getByPlaceholder("0 20 * * 5").fill("0 20 * * 5");
+  await modal.getByText("Advanced timing", { exact: true }).click();
+  await modal.getByLabel("Cron expression", { exact: true }).fill("0 20 * * 5");
   await modal.getByRole("button", { name: "Create", exact: true }).click();
   const row = page.locator("tr", { hasText: name });
   await expect(row).toBeVisible();

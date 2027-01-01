@@ -3,7 +3,7 @@
 // @formal reason: resources.
 import { text as uiText, useTranslationUpdates } from "../../i18n";
 import ApiProblemNotice from "../app/ApiProblemNotice";
-import { Button } from "@awaken/ui";
+import { Button } from "@awaken/ui/core";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { DEFAULT_ENVIRONMENT_ID, createManagedSession, IdempotencyScope, issueApplicationAccessToken } from "../../lib/api/client";
 import { draftPreviewSignature, registerDraftPreview, releaseDraftPreview, selectDraftPreviewAttempt, type DraftPreviewAttempt } from "../../lib/draft-preview";
@@ -11,6 +11,7 @@ import type { AgentConfig, InputBinding } from "../../lib/api/types";
 import { EmptyState } from "../ui";
 import { applicationProtocolAccessRequest, createApplicationProtocolAccess } from "../../lib/api/application-protocol";
 import { type PreviewAccess } from "./ProtocolDebugger";
+import { detectAgentIntegrationCapabilities } from "../../lib/agent-integration-code";
 import AgentTestConversation, { AgentTestEffectsNotice } from "./AgentTestConversation";
 
 export default function SandboxPane({
@@ -127,6 +128,7 @@ export default function SandboxPane({
       onConfigure={onConfigure}
       initialMessage={initialMessage}
       integrationContext={{ agentId: draft.id, environmentId }}
+      capabilities={detectAgentIntegrationCapabilities(draft, resources)}
     />
   );
 }

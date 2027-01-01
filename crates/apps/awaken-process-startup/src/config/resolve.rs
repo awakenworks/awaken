@@ -281,6 +281,11 @@ impl ResolvedDeployment {
                     .map(str::parse)
                     .transpose()
                     .unwrap_or_default(),
+                traces_sampler: awaken_observability::TraceSampler::from_spec(
+                    file.otlp_traces_sampler.as_deref(),
+                    file.otlp_traces_sampler_arg.as_deref(),
+                )
+                .0,
                 headers: file
                     .otlp_headers
                     .clone()
@@ -294,6 +299,19 @@ impl ResolvedDeployment {
                     file.otel_metric_export_interval_ms.unwrap_or(60_000),
                 ),
             },
+            profiling: awaken_observability::normalize_profiling_config(
+                awaken_observability::ProfilingConfig {
+                    pyroscope_url: file.pyroscope_url.clone(),
+                    application_name: file.profiling_app_name.clone(),
+                    push_interval: std::time::Duration::from_secs(
+                        file.profiling_interval_secs.unwrap_or(15),
+                    ),
+                    frequency_hz: file
+                        .profiling_frequency_hz
+                        .unwrap_or(awaken_observability::DEFAULT_PROFILE_FREQUENCY_HZ),
+                    tags: Vec::new(),
+                },
+            ),
         };
         if observability.filter.trim().is_empty()
             || observability.otel.timeout.is_zero()
@@ -524,11 +542,33 @@ impl ResolvedDeployment {
             .as_deref()
             .map(|value| validate_suite_hub_url(value, mode))
             .transpose()?;
-        let (ai_sdk_browser_cors, ai_sdk_browser_origins_source) =
-            browser_access::resolve(file.ai_sdk_browser_origins.clone(), role)?;
+        let (ai_sdk_browser_cors, ai_sdk_browser_origins_source) = browser_access::resolve(
+            file.ai_sdk_browser_origins.clone(),
+            file.browser_origins.clone(),
+            file.client_base_url.clone(),
+            role,
+        )?;
         origins.insert(
             "ai_sdk_browser_origins".to_owned(),
             ai_sdk_browser_origins_source.to_owned(),
+        );
+        origins.insert(
+            "browser_origins".to_owned(),
+            if file.browser_origins.is_some() {
+                "config.toml"
+            } else {
+                "default closed"
+            }
+            .to_owned(),
+        );
+        origins.insert(
+            "client_base_url".to_owned(),
+            if file.client_base_url.is_some() {
+                "config.toml"
+            } else {
+                "relative endpoints"
+            }
+            .to_owned(),
         );
         let internal_bind = service_boundary::resolve_internal_bind(
             role,
@@ -545,12 +585,6 @@ impl ResolvedDeployment {
             }
             .to_owned(),
         );
-        if let Some(object) = &file.agent_object_storage {
-            object.validate().map_err(|error| error.to_string())?;
-            if matches!(role, Role::Control | Role::Worker) {
-                return Err("agent_object_storage belongs to Coordinator or AllInOne".into());
-            }
-        }
         let default_environment_id = match file.default_environment_id.as_deref() {
             Some(raw) => {
                 let trimmed = raw.trim();
@@ -571,7 +605,6 @@ impl ResolvedDeployment {
             .to_owned(),
         );
         Ok(Self {
-            agent_object_storage: file.agent_object_storage,
             default_environment_id,
             role,
             mode,

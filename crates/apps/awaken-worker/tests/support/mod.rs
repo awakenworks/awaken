@@ -1,4 +1,6 @@
 // @formal evidence worker_drain.registry_transition_follows_local_fence
+#![allow(unreachable_pub)]
+
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;

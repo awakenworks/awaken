@@ -49,6 +49,7 @@ COORDINATOR_DISPATCH_ROLES = (
 )
 DISPATCH_OWNERS = (
     "crates/platform/dispatch/awaken-dispatch/src/",
+    "crates/platform/dispatch/awaken-dispatch-store/src/",
     "crates/platform/execution/awaken-dispatch-erasure/src/lib.rs",
 )
 for role in WORKER_DISPATCH_ROLES:
@@ -99,7 +100,7 @@ TABLE_AUTHORITIES: tuple[tuple[str, re.Pattern[str], tuple[str, ...]], ...] = (
             r"dispatch_completion|stream_checkpoint|dispatch_operation)\b",
             re.IGNORECASE,
         ),
-        ("crates/platform/dispatch/awaken-dispatch/",),
+        ("crates/platform/dispatch/awaken-dispatch/", "crates/platform/dispatch/awaken-dispatch-store/"),
     ),
     (
         "committed run/thread truth",
@@ -131,9 +132,9 @@ TABLE_AUTHORITIES: tuple[tuple[str, re.Pattern[str], tuple[str, ...]], ...] = (
 ATTEMPT_RESULT_OWNER = "crates/platform/dispatch/awaken-dispatch/src/dispatch.rs"
 ATTEMPT_BACKENDS = {
     "crates/platform/dispatch/awaken-dispatch/src/memory/physical_attempt.rs": ("admission", "finish", "close"),
-    "crates/platform/dispatch/awaken-dispatch/src/sqlite/physical_attempt.rs": ("admission", "finish", "close"),
-    "crates/platform/dispatch/awaken-dispatch/src/postgres/dispatch_queue.rs": ("admission", "close"),
-    "crates/platform/dispatch/awaken-dispatch/src/postgres/message_ports.rs": ("finish",),
+    "crates/platform/dispatch/awaken-dispatch-store/src/sqlite/physical_attempt.rs": ("admission", "finish", "close"),
+    "crates/platform/dispatch/awaken-dispatch-store/src/postgres/dispatch_queue.rs": ("admission", "close"),
+    "crates/platform/dispatch/awaken-dispatch-store/src/postgres/message_ports.rs": ("finish",),
 }
 ATTEMPT_DECISIONS = {
     "admission": "decide_physical_attempt_admission",
@@ -145,7 +146,7 @@ ATTEMPT_DECISIONS = {
 def attempt_rule_violations(relative: str, source: str) -> list[str]:
     """Adapters may apply storage effects, but cannot fork physical-slot policy."""
     errors: list[str] = []
-    if relative.startswith("crates/platform/dispatch/awaken-dispatch/src/"):
+    if relative.startswith("crates/platform/dispatch/awaken-dispatch/src/") or relative.startswith("crates/platform/dispatch/awaken-dispatch-store/src/"):
         if relative != ATTEMPT_RESULT_OWNER and re.search(
             r"\b(?:begin|handoff|finish|can_close)_physical_attempt\s*\(", source
         ):
@@ -243,7 +244,7 @@ def selftest() -> None:
     database owners without treating test doubles as production authorities.
     """
     assert implementation_violation(
-        "crates/platform/dispatch/awaken-dispatch/src/sqlite.rs", "DispatchCommitAuthority"
+        "crates/platform/dispatch/awaken-dispatch-store/src/sqlite.rs", "DispatchCommitAuthority"
     ) == []  # R1
     assert implementation_violation(
         "crates/platform/dispatch/awaken-coordinator-client/src/dispatch_client.rs", "DispatchClaims"
@@ -315,8 +316,8 @@ def selftest() -> None:
         for operation in operations:
             missing = shared.replace(f"{ATTEMPT_DECISIONS[operation]}(x);", "")
             assert attempt_rule_violations(backend, missing)  # A4
-    postgres_queue = "crates/platform/dispatch/awaken-dispatch/src/postgres/dispatch_queue.rs"
-    postgres_records = "crates/platform/dispatch/awaken-dispatch/src/postgres/message_ports.rs"
+    postgres_queue = "crates/platform/dispatch/awaken-dispatch-store/src/postgres/dispatch_queue.rs"
+    postgres_records = "crates/platform/dispatch/awaken-dispatch-store/src/postgres/message_ports.rs"
     assert attempt_rule_violations(
         postgres_queue, "decide_physical_attempt_admission(x); decide_physical_attempt_close(x);"
     ) == []  # A6 responsibilities retained at the actual queue owner

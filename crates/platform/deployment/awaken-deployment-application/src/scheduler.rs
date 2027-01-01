@@ -7,13 +7,15 @@
 //! aggregate and its existing repository/launcher seams.
 
 use awaken_deployment_contract::{Cron, MAX_DEPLOYMENT_REVISION, ScheduledRunClaimOutcome};
+use awaken_lease_contract::fence::Epoch;
 use awaken_time::WallClockExt as _;
 use chrono_tz::Tz;
 
 use super::{
-    DeploymentApplication, DeploymentApplicationError, DeploymentLaunch, DeploymentLaunchOutcome,
-    DeploymentRecord, DeploymentRunRecord, DeploymentRunView, DeploymentSchedule, DeploymentStatus,
-    DeploymentTrigger, launch_for, lifecycle_fact, next_revision, stored_deployment, stored_run,
+    ActiveRunLease, DeploymentApplication, DeploymentApplicationError, DeploymentLaunch,
+    DeploymentLaunchOutcome, DeploymentRecord, DeploymentRunLease, DeploymentRunRecord,
+    DeploymentRunView, DeploymentSchedule, DeploymentStatus, DeploymentTrigger,
+    PENDING_RUN_LEASE_MS, launch_for, lifecycle_fact, next_revision, stored_deployment, stored_run,
     timestamp,
 };
 
@@ -82,12 +84,22 @@ pub(super) fn execution_jitter_ms(deployment_id: &str, scheduled_ms: u64, interv
 const MAX_CATCHUP_PER_TICK: usize = 64;
 
 impl DeploymentApplication {
-    fn pending_runs(&self) -> Result<Vec<(String, DeploymentLaunch)>, DeploymentApplicationError> {
+    fn pending_runs(
+        &self,
+        now_ms: u64,
+    ) -> Result<Vec<(String, DeploymentLaunch)>, DeploymentApplicationError> {
         let deployments = self.deployments.lock()?;
         let runs = self.runs.lock()?;
         let mut pending = Vec::new();
         for (run_id, run) in runs.iter() {
             if run.session_id.is_some() || run.error.is_some() {
+                continue;
+            }
+            if run
+                .launch_lease
+                .as_ref()
+                .is_some_and(|lease| lease.owner != self.replica_id && lease.is_live_at(now_ms))
+            {
                 continue;
             }
             let Some(deployment) = deployments.get(&run.deployment_id) else {
@@ -111,34 +123,45 @@ impl DeploymentApplication {
     ) -> Result<Vec<DeploymentRunView>, DeploymentApplicationError> {
         self.refresh().await?;
         let admission = self.refresh_executable_projections().await?;
-        let pending = admission.enter(|| self.pending_runs())?;
+        let pending = admission.enter(|| self.pending_runs(now))?;
         let mut completed = Vec::new();
         for (run_id, launch) in pending {
+            let Some(lease) = self.acquire_pending_run_lease(&run_id, now).await? else {
+                self.refresh().await?;
+                continue;
+            };
             if self
                 .primary_agent_missing(&launch.workspace_id, &launch.agent.id)
                 .await?
             {
                 let _ = self
-                    .finish_run(
+                    .finish_run_leased(
                         &run_id,
                         DeploymentLaunchOutcome::Failed {
                             error: awaken_deployment_contract::DeploymentRunFailure::AgentArchivedError {
                                 message: "Deployment Agent was archived before launch".into(),
                             },
                         },
+                        Some(&lease),
                     )
                     .await;
                 continue;
             }
-            match self.launch_run(&run_id, launch).await {
+            match self.launch_run_leased(&run_id, launch, Some(lease)).await {
                 Ok(view) => completed.push(view),
                 Err(DeploymentApplicationError::Unavailable(_)) => {}
+                Err(DeploymentApplicationError::Conflict(_)) => {
+                    self.refresh().await?;
+                }
                 Err(error) => return Err(error),
             }
         }
         let candidates = admission.enter(|| self.tick(now))?;
         completed.reserve(candidates.len());
         for (run_id, launch, run, deployment, expected_revision) in candidates {
+            let initial_lease = run.launch_lease.as_ref().map(|lease| {
+                ActiveRunLease::granted(&run_id, lease.owner.clone(), lease.fencing_token)
+            });
             if self
                 .primary_agent_missing(&launch.workspace_id, &launch.agent.id)
                 .await?
@@ -192,12 +215,15 @@ impl DeploymentApplication {
                     }
                 }
             }
-            match self.launch_run(&run_id, launch).await {
+            match self.launch_run_leased(&run_id, launch, initial_lease).await {
                 Ok(view) => completed.push(view),
                 // Isolate transient launcher unavailability so remaining due
                 // deployments in this tick still run and this pending record is
                 // automatically recovered on the next tick.
                 Err(DeploymentApplicationError::Unavailable(_)) => {}
+                Err(DeploymentApplicationError::Conflict(_)) => {
+                    self.refresh().await?;
+                }
                 Err(error) => return Err(error),
             }
         }
@@ -245,6 +271,11 @@ impl DeploymentApplication {
                     },
                     session_id: None,
                     error: None,
+                    launch_lease: Some(DeploymentRunLease {
+                        owner: self.replica_id.clone(),
+                        expires_at_ms: now.saturating_add(PENDING_RUN_LEASE_MS),
+                        fencing_token: Epoch::FIRST,
+                    }),
                 };
                 runs.insert(run_id.clone(), run.clone());
                 deployment.last_run_at = Some(scheduled_at);

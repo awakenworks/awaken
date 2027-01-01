@@ -22,8 +22,9 @@ use crate::resources::flavor::{
 use crate::routes::ManagedMultipart;
 use crate::types::skill::{
     BetaSkill, BetaSkillListParams, BetaSkillVersion, BetaSkillVersionListParams, DeletedSkill,
-    DeletedSkillObjectType, DeletedSkillVersion, DeletedSkillVersionObjectType, Skill,
-    SkillListParams, SkillObjectType, SkillSource, SkillVersion as SkillVersionDto,
+    DeletedSkillObjectType, DeletedSkillVersion, DeletedSkillVersionObjectType,
+    DeletedSkillVersionWire, DeletedSkillWire, LegacyDeletedSkill, LegacyDeletedSkillVersion,
+    Skill, SkillListParams, SkillObjectType, SkillSource, SkillVersion as SkillVersionDto,
     SkillVersionListParams, SkillVersionObjectType, SkillVersionWire, SkillWire,
 };
 use crate::types::{PageCursor, PageQuery, paginate};
@@ -542,10 +543,10 @@ async fn delete_skill(
     headers: HeaderMap,
     RawQuery(raw): RawQuery,
 ) -> axum::response::Response {
-    if let Err(message) = resource_api_surface(raw.as_deref(), &headers, ManagedCapability::Skills)
-    {
-        return err(StatusCode::BAD_REQUEST, message);
-    }
+    let surface = match resource_api_surface(raw.as_deref(), &headers, ManagedCapability::Skills) {
+        Ok(surface) => surface,
+        Err(message) => return err(StatusCode::BAD_REQUEST, message),
+    };
     let definition = match state.definition(&workspace, &id).await {
         Some(Ok(Some(definition))) => definition,
         Some(Err(error)) => return store_error(error),
@@ -567,14 +568,9 @@ async fn delete_skill(
         return err(StatusCode::INTERNAL_SERVER_ERROR, error.to_string());
     }
     match state.delete(&workspace, &id).await {
-        Some(Ok(true)) => (
-            StatusCode::OK,
-            Json(DeletedSkill {
-                id,
-                kind: DeletedSkillObjectType::SkillDeleted,
-            }),
-        )
-            .into_response(),
+        Some(Ok(true)) => {
+            (StatusCode::OK, Json(project_deleted_skill(id, surface))).into_response()
+        }
         Some(Ok(false)) | None => err(StatusCode::NOT_FOUND, format!("skill `{id}` not found")),
         Some(Err(error)) => store_error(error),
     }
@@ -749,10 +745,10 @@ async fn delete_version(
     headers: HeaderMap,
     RawQuery(raw): RawQuery,
 ) -> axum::response::Response {
-    if let Err(message) = resource_api_surface(raw.as_deref(), &headers, ManagedCapability::Skills)
-    {
-        return err(StatusCode::BAD_REQUEST, message);
-    }
+    let surface = match resource_api_surface(raw.as_deref(), &headers, ManagedCapability::Skills) {
+        Ok(surface) => surface,
+        Err(message) => return err(StatusCode::BAD_REQUEST, message),
+    };
     let found = match find_version(&state, &workspace, &id, &version).await {
         Ok(Some(version)) => version,
         Ok(None) => return err(StatusCode::NOT_FOUND, "skill version not found"),
@@ -761,10 +757,7 @@ async fn delete_version(
     match state.delete_version(&workspace, &id, found.version).await {
         Some(Ok(true)) => (
             StatusCode::OK,
-            Json(DeletedSkillVersion {
-                id: found.id.to_string(),
-                kind: DeletedSkillVersionObjectType::SkillVersionDeleted,
-            }),
+            Json(project_deleted_version(found.id.to_string(), surface)),
         )
             .into_response(),
         Some(Ok(false)) | None => err(StatusCode::NOT_FOUND, "skill version not found"),
@@ -772,33 +765,143 @@ async fn delete_version(
     }
 }
 
-fn version_archive(version: &SkillVersion) -> Result<Vec<u8>, String> {
-    let mut archive = tar::Builder::new(Vec::new());
-    let wrapper = skill_stem(&version.name);
-    for file in &version.files {
-        let mut entry = tar::Header::new_gnu();
-        entry.set_size(file.content.len() as u64);
-        entry.set_mode(if file.executable { 0o755 } else { 0o644 });
-        entry.set_uid(0);
-        entry.set_gid(0);
-        entry.set_mtime(version.created_unix_nanos / 1_000_000_000);
-        entry.set_cksum();
-        archive
-            .append_data(
-                &mut entry,
-                format!("{wrapper}/{}", file.path),
-                file.content.as_slice(),
-            )
-            .map_err(|error| format!("build Skill version archive: {error}"))?;
+fn project_deleted_skill(id: String, surface: ManagedResourceApiSurface) -> DeletedSkillWire {
+    match surface {
+        ManagedResourceApiSurface::CapabilityBeta => DeletedSkillWire::Legacy(LegacyDeletedSkill {
+            id,
+            kind: DeletedSkillObjectType::SkillDeleted,
+        }),
+        ManagedResourceApiSurface::QueryBeta | ManagedResourceApiSurface::Ga => {
+            DeletedSkillWire::Current(DeletedSkill {
+                skill_id: id.clone(),
+                id,
+                kind: DeletedSkillObjectType::SkillDeleted,
+            })
+        }
     }
-    archive
-        .into_inner()
-        .map_err(|error| format!("finish Skill version archive: {error}"))
+}
+
+fn project_deleted_version(
+    id: String,
+    surface: ManagedResourceApiSurface,
+) -> DeletedSkillVersionWire {
+    match surface {
+        ManagedResourceApiSurface::CapabilityBeta => {
+            DeletedSkillVersionWire::Legacy(LegacyDeletedSkillVersion {
+                id,
+                kind: DeletedSkillVersionObjectType::SkillVersionDeleted,
+            })
+        }
+        ManagedResourceApiSurface::QueryBeta | ManagedResourceApiSurface::Ga => {
+            DeletedSkillVersionWire::Current(DeletedSkillVersion {
+                skill_version_id: id.clone(),
+                id,
+                kind: DeletedSkillVersionObjectType::SkillVersionDeleted,
+            })
+        }
+    }
+}
+
+fn crc32_ieee(bytes: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &byte in bytes {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+/// Build a standard stored (uncompressed) ZIP archive for a Skill version.
+///
+/// Matches Anthropic's `/v1/skills/:id/versions/:version/content` contract:
+/// `@anthropic-ai/sdk` >= 1.25.0 parses Skill downloads with an in-process ZIP
+/// reader (`readZip`), while older SDKs extract ZIP via `unzip`. Using stored
+/// (method 0) entries keeps UTF-8 `SKILL.md` bytes directly inspectable and
+/// preserves POSIX executable mode bits in the Unix external-attributes field.
+fn version_archive(version: &SkillVersion) -> Result<Vec<u8>, String> {
+    let wrapper = skill_stem(&version.name);
+    let mut out = Vec::new();
+    let mut central = Vec::new();
+    let entry_count = u16::try_from(version.files.len())
+        .map_err(|_| "build Skill version archive: too many files for ZIP".to_owned())?;
+
+    for file in &version.files {
+        let name = format!("{wrapper}/{}", file.path);
+        let name_bytes = name.as_bytes();
+        let name_len = u16::try_from(name_bytes.len())
+            .map_err(|_| format!("build Skill version archive: path too long: {name}"))?;
+        let data = file.content.as_slice();
+        let data_len = u32::try_from(data.len())
+            .map_err(|_| format!("build Skill version archive: file too large: {name}"))?;
+        let local_offset = u32::try_from(out.len()).map_err(|_| {
+            "build Skill version archive: archive exceeds 4GiB ZIP limit".to_owned()
+        })?;
+        let crc = crc32_ieee(data);
+        let unix_mode: u32 = if file.executable { 0o100755 } else { 0o100644 };
+        let external_attrs = unix_mode << 16;
+        // UTF-8 filename flag (bit 11).
+        let flags: u16 = 0x0800;
+
+        // Local file header (PK\x03\x04)
+        out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes()); // version needed: 2.0
+        out.extend_from_slice(&flags.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // method: stored
+        out.extend_from_slice(&0u16.to_le_bytes()); // mod time
+        out.extend_from_slice(&0x0021u16.to_le_bytes()); // mod date (1980-01-01)
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&data_len.to_le_bytes());
+        out.extend_from_slice(&data_len.to_le_bytes());
+        out.extend_from_slice(&name_len.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        out.extend_from_slice(name_bytes);
+        out.extend_from_slice(data);
+
+        // Central directory header (PK\x01\x02)
+        central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        central.extend_from_slice(&0x0314u16.to_le_bytes()); // version made by: Unix (3) + 2.0 (20)
+        central.extend_from_slice(&20u16.to_le_bytes()); // version needed: 2.0
+        central.extend_from_slice(&flags.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes()); // method: stored
+        central.extend_from_slice(&0u16.to_le_bytes()); // mod time
+        central.extend_from_slice(&0x0021u16.to_le_bytes()); // mod date
+        central.extend_from_slice(&crc.to_le_bytes());
+        central.extend_from_slice(&data_len.to_le_bytes());
+        central.extend_from_slice(&data_len.to_le_bytes());
+        central.extend_from_slice(&name_len.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        central.extend_from_slice(&0u16.to_le_bytes()); // comment len
+        central.extend_from_slice(&0u16.to_le_bytes()); // disk start
+        central.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
+        central.extend_from_slice(&external_attrs.to_le_bytes());
+        central.extend_from_slice(&local_offset.to_le_bytes());
+        central.extend_from_slice(name_bytes);
+    }
+
+    let central_offset = u32::try_from(out.len())
+        .map_err(|_| "build Skill version archive: archive exceeds 4GiB ZIP limit".to_owned())?;
+    let central_size = u32::try_from(central.len())
+        .map_err(|_| "build Skill version archive: central directory too large".to_owned())?;
+    out.extend_from_slice(&central);
+
+    // End of central directory record (PK\x05\x06)
+    out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes()); // disk number
+    out.extend_from_slice(&0u16.to_le_bytes()); // start disk
+    out.extend_from_slice(&entry_count.to_le_bytes());
+    out.extend_from_slice(&entry_count.to_le_bytes());
+    out.extend_from_slice(&central_size.to_le_bytes());
+    out.extend_from_slice(&central_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes()); // comment len
+    Ok(out)
 }
 
 /// `GET /v1/skills/:id/versions/:version/content` — the immutable bundle as a
-/// tar archive. The official `setupSkills` helper consumes this endpoint through
-/// `skills.versions.download()` and requires an archive, not a bare SKILL.md.
+/// ZIP archive. The official `setupSkills` helper consumes this endpoint through
+/// `skills.versions.download()` and requires a ZIP archive, not a bare SKILL.md.
 async fn version_content(
     State(state): State<Arc<SkillsApi>>,
     RequiredWorkspaceScope(workspace): RequiredWorkspaceScope,
@@ -820,11 +923,11 @@ async fn version_content(
                 let mut headers = HeaderMap::new();
                 headers.insert(
                     header::CONTENT_TYPE,
-                    HeaderValue::from_static("application/x-tar"),
+                    HeaderValue::from_static("application/zip"),
                 );
                 headers.insert(
                     header::CONTENT_DISPOSITION,
-                    HeaderValue::from_static("attachment; filename=skill.tar"),
+                    HeaderValue::from_static("attachment; filename=skill.zip"),
                 );
                 (StatusCode::OK, headers, content).into_response()
             }
@@ -1041,12 +1144,48 @@ mod tests {
         );
         assert!(ga_version.get("directory").is_none(), "S2 no beta fields");
         assert!(ga_version.get("files").is_none(), "S2 no extension fields");
-        let deleted = serde_json::to_value(DeletedSkill {
-            id: "skill_1".into(),
-            kind: DeletedSkillObjectType::SkillDeleted,
-        })
+        let legacy_deleted = serde_json::to_value(project_deleted_skill(
+            "skill_1".into(),
+            ManagedResourceApiSurface::CapabilityBeta,
+        ))
         .unwrap();
-        assert_eq!(deleted.as_object().unwrap().len(), 2, "S3");
+        assert_eq!(
+            legacy_deleted.as_object().unwrap().len(),
+            2,
+            "S3 legacy capability beta"
+        );
+        assert!(
+            legacy_deleted.get("skill_id").is_none(),
+            "S3 legacy omits skill_id"
+        );
+        let deleted = serde_json::to_value(project_deleted_skill(
+            "skill_1".into(),
+            ManagedResourceApiSurface::QueryBeta,
+        ))
+        .unwrap();
+        assert_eq!(deleted.as_object().unwrap().len(), 3, "S3 query beta");
+        assert_eq!(deleted["skill_id"], "skill_1", "S3 query beta");
+        let legacy_deleted_ver = serde_json::to_value(project_deleted_version(
+            "1".into(),
+            ManagedResourceApiSurface::CapabilityBeta,
+        ))
+        .unwrap();
+        assert_eq!(
+            legacy_deleted_ver.as_object().unwrap().len(),
+            2,
+            "S3 legacy version"
+        );
+        assert!(
+            legacy_deleted_ver.get("skill_version_id").is_none(),
+            "S3 legacy omits skill_version_id"
+        );
+        let deleted_ver = serde_json::to_value(project_deleted_version(
+            "1".into(),
+            ManagedResourceApiSurface::Ga,
+        ))
+        .unwrap();
+        assert_eq!(deleted_ver.as_object().unwrap().len(), 3, "S3 GA version");
+        assert_eq!(deleted_ver["skill_version_id"], "1", "S3 GA version");
     }
 
     async fn purge_scheduler() -> Arc<dyn awaken_resource_contract::ResourcePurgeScheduler> {

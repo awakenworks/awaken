@@ -598,7 +598,7 @@ impl InstalledSessions {
     }
 
     #[cfg(test)]
-    pub fn remove(&self, session: &str) -> Option<InstalledSession> {
+    pub(crate) fn remove(&self, session: &str) -> Option<InstalledSession> {
         self.try_remove(session)
             .expect("session runtime installed Sessions mutex poisoned")
     }
@@ -615,6 +615,7 @@ impl InstalledSessions {
         Ok(removed)
     }
 
+    #[cfg(test)]
     pub(crate) fn realization_leases(
         &self,
     ) -> Result<
@@ -641,6 +642,37 @@ impl InstalledSessions {
             .collect())
     }
 
+    pub(crate) fn collect_renewal_sweep(
+        &self,
+        now: awaken_lease_contract::authority::AuthorityProofStarted,
+        owner: Option<(&str, &str)>,
+        renew_interval: std::time::Duration,
+    ) -> Result<RenewalSweepBatch, RealizationLock> {
+        let mut due = Vec::new();
+        let mut to_revoke = Vec::new();
+        for (session_id, installed) in self
+            .installed_sessions
+            .lock()
+            .map_err(|_| RealizationLock::InstalledSessions)?
+            .iter()
+        {
+            match installed
+                .realization
+                .renewal_sweep_action(now, owner, renew_interval)
+            {
+                crate::realization_state::ProjectionRenewalSweepAction::Skip => {}
+                crate::realization_state::ProjectionRenewalSweepAction::Renew {
+                    lease,
+                    remaining,
+                } => due.push((session_id.clone(), lease, remaining)),
+                crate::realization_state::ProjectionRenewalSweepAction::Revoke { lease, phase } => {
+                    to_revoke.push((session_id.clone(), lease, phase))
+                }
+            }
+        }
+        Ok(RenewalSweepBatch { due, to_revoke })
+    }
+
     pub(crate) fn session_ids(&self) -> Result<Vec<String>, RealizationLock> {
         Ok(self
             .installed_sessions
@@ -652,7 +684,7 @@ impl InstalledSessions {
     }
 
     #[cfg(test)]
-    pub fn contains(&self, session: &str) -> bool {
+    pub(crate) fn contains(&self, session: &str) -> bool {
         self.installed_sessions
             .lock()
             .unwrap_or_else(|poisoned| {
@@ -660,6 +692,19 @@ impl InstalledSessions {
             })
             .contains_key(session)
     }
+}
+
+pub(crate) struct RenewalSweepBatch {
+    pub(crate) due: Vec<(
+        String,
+        awaken_session_configuration_contract::resource::SessionRealizationLease,
+        std::time::Duration,
+    )>,
+    pub(crate) to_revoke: Vec<(
+        String,
+        awaken_session_configuration_contract::resource::SessionRealizationLease,
+        Arc<tokio::sync::Mutex<()>>,
+    )>,
 }
 
 #[cfg(test)]

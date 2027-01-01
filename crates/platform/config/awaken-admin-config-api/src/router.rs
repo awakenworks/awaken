@@ -169,6 +169,8 @@ pub struct ConfigCapabilitiesView {
     pub identity: IdentityCapabilityView,
     pub models: ModelSupplyCapabilityView,
     pub surfaces: ProductSurfaceCapabilityView,
+    #[serde(default)]
+    pub permission: awaken_runtime_contract::permission_evaluation::PermissionCapabilityView,
 }
 
 impl Default for ConfigCapabilitiesView {
@@ -181,8 +183,19 @@ impl Default for ConfigCapabilitiesView {
             },
             models: ModelSupplyCapabilityView::default(),
             surfaces: ProductSurfaceCapabilityView::default(),
+            permission:
+                awaken_runtime_contract::permission_evaluation::PermissionCapabilityView::default(),
         }
     }
+}
+
+/// Async resolver for per-Workspace live permission evaluation capability posture.
+#[async_trait::async_trait]
+pub trait PermissionCapabilityResolver: Send + Sync {
+    async fn resolve_permission_capability(
+        &self,
+        workspace: &str,
+    ) -> awaken_runtime_contract::permission_evaluation::PermissionCapabilityView;
 }
 
 /// Live presentation projection for deployment and identity capabilities.
@@ -190,6 +203,11 @@ impl Default for ConfigCapabilitiesView {
 /// composition root's canonical identity owner on every request.
 pub trait ConfigCapabilitiesSource: Send + Sync {
     fn current(&self) -> ConfigCapabilitiesView;
+
+    /// Optional default-workspace live permission capability resolver.
+    fn permission_resolver(&self) -> Option<(String, Arc<dyn PermissionCapabilityResolver>)> {
+        None
+    }
 }
 
 #[derive(Clone)]
@@ -211,6 +229,12 @@ struct AdminRouterState {
 impl FromRef<AdminRouterState> for AdminState {
     fn from_ref(state: &AdminRouterState) -> Self {
         state.admin.clone()
+    }
+}
+
+impl FromRef<AdminRouterState> for Arc<dyn ConfigCapabilitiesSource> {
+    fn from_ref(state: &AdminRouterState) -> Self {
+        state.capabilities.clone()
     }
 }
 
@@ -373,13 +397,17 @@ pub fn admin_router_with_runtime_capabilities(
 }
 
 async fn get_config_capabilities(
-    State(mut capabilities): State<ConfigCapabilitiesView>,
+    State(source): State<Arc<dyn ConfigCapabilitiesSource>>,
     authorization: Option<Extension<ModelSupplyAuthorization>>,
 ) -> Json<ConfigCapabilitiesView> {
+    let mut capabilities = source.current();
     if let Some(Extension(authorization)) = authorization {
         capabilities.models.byok_enabled &= authorization.connect;
         capabilities.models.profile_authoring_enabled &= authorization.write;
         capabilities.models.local_catalog_enabled &= authorization.write;
+    }
+    if let Some((workspace, resolver)) = source.permission_resolver() {
+        capabilities.permission = resolver.resolve_permission_capability(&workspace).await;
     }
     Json(capabilities)
 }

@@ -297,6 +297,7 @@ async fn running_session_budget_tightening_governs_the_next_model_request() {
     assert_eq!(frozen_pins(&current), pins_before, "R1/O0");
 }
 
+mod concurrency_sweep;
 mod frozen_versus_current;
 
 #[tokio::test]

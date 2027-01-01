@@ -260,12 +260,13 @@ test("live text grows without entering history or changing command authority", a
   const running = { id: "live-running", type: "session.status_running", processed_at: stamp(200) };
   state.status = "running";
   state.history.push(running);
-  // Idle closes SSE. Let the existing aggregate poll observe the new committed
-  // status, opening one active subscription without remounting the draft.
+  // Idle keeps SSE subscribed (SESSION_STREAM_POLICY.idle.subscribeSse = true).
+  // Let the existing aggregate poll observe the new committed status while
+  // reusing that active subscription without remounting the draft.
   await page.clock.runFor(16_000);
-  await expect.poll(() => page.evaluate(() => (window as unknown as { __previewStreams: string[] }).__previewStreams.length)).toBeGreaterThan(firstStreamCount);
-  await expect(draft).toHaveValue("Keep my unsent request while this response changes.");
   await expect(composer).toBeDisabled();
+  await expect.poll(() => page.evaluate(() => (window as unknown as { __previewStreams: string[] }).__previewStreams.length)).toBe(firstStreamCount);
+  await expect(draft).toHaveValue("Keep my unsent request while this response changes.");
   await previewFrame(page, { type: "event_start", event: { id: "live-response", type: "agent.message" } });
   await previewFrame(page, { type: "event_delta", event_id: "live-response", delta: { type: "content_delta", index: 0, content: { type: "text", text: "Visible" } } });
   const preview = page.locator(".transcript-live-preview");
@@ -346,22 +347,24 @@ test("long history, exact inspection and Back/reload share one activity surface"
   await navigation.getByRole("link", { name: "Conversation", exact: true }).click();
   await page.getByLabel("Message to agent", { exact: true }).fill("Keep this unsent follow-up while I inspect the run.");
   await navigation.getByRole("link", { name: "Trace", exact: true }).click();
-  await page.locator("summary").filter({ hasText: /^Tool diagnostics$/ }).click();
-  await expect(page.locator(".trace-tool-list")).toContainText("crm · search");
-  await expect(page.locator(".trace-tool-list")).toContainText("docs · search");
+  await expect(page.locator(".trace-tool-summary")).toHaveAttribute("open", "");
+  await expect(page.locator(".trace-tool-table")).toContainText("crm · search");
+  await expect(page.locator(".trace-tool-table")).toContainText("docs · search");
   // R18 a diagnostic names an MCP tool -> inspect the exact call and result,
   // with its readable name/source visible before opening raw technical JSON.
-  await page.locator(".trace-tool-list").getByRole("link", { name: "docs · search" }).click();
+  await page.locator(".trace-tool-table").getByRole("link", { name: "docs · search" }).click();
   const toolDetails = page.getByRole("dialog", { name: "Event details" });
   await expect(toolDetails.getByRole("heading", { name: "search", exact: true })).toBeVisible();
   await expect(toolDetails).toContainText("MCP · docs");
   await expect(toolDetails).toContainText("The document source is unavailable");
   await toolDetails.getByRole("button", { name: "Close", exact: true }).click();
-  await page.getByLabel("Show activity", { exact: true }).selectOption("errors");
+  const filterGroup = page.getByRole("group", { name: "Show activity" });
+  await filterGroup.getByRole("button", { name: /^Errors\b/ }).click();
+  await expect(filterGroup.getByRole("button", { name: /^Errors\b/ })).toHaveAttribute("aria-pressed", "true");
   await expect(page.locator("#event-docs-result")).toBeVisible();
   await expect(page.locator("#event-history-1")).toHaveCount(0);
   await page.goBack();
-  await expect(page.getByLabel("Show activity", { exact: true })).toHaveValue("all");
+  await expect(filterGroup.getByRole("button", { name: /^All activity\b/ })).toHaveAttribute("aria-pressed", "true");
   await expect(page.getByRole("link", { name: "Link to event history-1", exact: true })).toBeVisible();
   await navigation.getByRole("link", { name: "Conversation", exact: true }).click();
   await expect(page.getByLabel("Message to agent", { exact: true })).toHaveValue("Keep this unsent follow-up while I inspect the run.");

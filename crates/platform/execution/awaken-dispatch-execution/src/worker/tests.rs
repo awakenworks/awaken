@@ -50,6 +50,8 @@ mod claim_path_stack;
 mod operation_receipts;
 #[path = "tests/physical_quiescence.rs"]
 mod physical_quiescence;
+#[path = "tests/stateful_quiescence.rs"]
+mod stateful_quiescence;
 #[path = "tests/terminal_pending.rs"]
 mod terminal_pending;
 

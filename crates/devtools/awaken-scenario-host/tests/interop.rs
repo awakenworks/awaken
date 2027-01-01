@@ -103,6 +103,7 @@ impl ApplicationAccessAuthenticator for BoundApplicationAuthenticator {
                         agent_id: "assistant".into(),
                     },
                 )]),
+                allowed_origin: None,
             },
         })
     }

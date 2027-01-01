@@ -398,6 +398,10 @@ async fn infer_step_attempts(
             context.tool_capability_narrowing
                 == awaken_runtime_contract::permission::ToolCapabilityNarrowing::Configured,
         )?;
+        let prune_map = awaken_runtime_contract::plugin::ToolResultPruneMap::load_or_default(store);
+        if !prune_map.is_empty() {
+            apply_micro_compact_pruning(&mut request.messages, &prune_map);
+        }
         if final_step {
             // `max_steps` is a runaway bound, but a run that spends its last
             // allowance on another tool call cannot report the evidence it has
@@ -450,19 +454,26 @@ async fn infer_step_attempts(
             ledger, store, context, thread_id, run_id,
         );
         let observed_input = request.messages.clone();
-        let observed = infer_with_retry_observed(
-            llm,
-            request,
-            runtime.retry_policy(),
-            runtime.circuit_breaker(),
-            &delta_sink,
-            checkpoint_ref,
-            pending_resume.take(),
-            &context.capture.decision,
-            context.content_sink(),
-            runtime.metrics(),
-            context.ownership.as_deref(),
-            Some(&mut journal),
+        let call_controls = awaken_runtime_contract::llm::InferenceCallControls {
+            response_format: resolved.spec.plugin_config.response_format().cloned(),
+            prompt_cache: resolved.spec.plugin_config.prompt_cache(),
+        };
+        let observed = awaken_runtime_contract::llm::scope_inference_call_controls(
+            call_controls,
+            infer_with_retry_observed(
+                llm,
+                request,
+                runtime.retry_policy(),
+                runtime.circuit_breaker(),
+                &delta_sink,
+                checkpoint_ref,
+                pending_resume.take(),
+                &context.capture.decision,
+                context.content_sink(),
+                runtime.metrics(),
+                context.ownership.as_deref(),
+                Some(&mut journal),
+            ),
         )
         .await;
         let observed = match observed {
@@ -737,6 +748,32 @@ async fn drive_steps(
         return Ok(ledger.into_step_result(reached));
     }
 
+    let run_started = awaken_time::mono::now();
+    let run_budget = resolved
+        .spec
+        .plugin_config
+        .run_budget()
+        .tighten(awaken_runtime_contract::agent_bindings::current_run_budget());
+    let usage_baseline = ThreadUsageKey::load(&store)
+        .ok()
+        .map(|u| u.total())
+        .unwrap_or_default();
+    let run_tokens_used = |store: &Store| -> u64 {
+        let current = ThreadUsageKey::load(store)
+            .ok()
+            .map(|u| u.total())
+            .unwrap_or_default();
+        current
+            .prompt_tokens
+            .saturating_sub(usage_baseline.prompt_tokens)
+            .saturating_add(
+                current
+                    .completion_tokens
+                    .saturating_sub(usage_baseline.completion_tokens),
+            )
+    };
+    let mut run_tool_calls_used: usize = 0;
+
     for step in (0..).take_while(|step| {
         resolved
             .spec
@@ -766,6 +803,18 @@ async fn drive_steps(
 
         if context.is_cancelled() {
             disposition = Some(RunDisposition::ended(run_id.clone(), EndCause::Cancelled));
+            break;
+        }
+
+        if !run_budget.is_unlimited()
+            && let Some(reason) = run_budget
+                .check_wall_time(run_started.elapsed())
+                .or_else(|| run_budget.check_tokens(run_tokens_used(&store)))
+        {
+            disposition = Some(RunDisposition::ended(
+                run_id.clone(),
+                EndCause::Stopped(reason),
+            ));
             break;
         }
 
@@ -910,6 +959,10 @@ async fn drive_steps(
                     EndCause::Error(Failure::Inference {
                         code: err.code().to_string(),
                         message: err.to_string(),
+                        retry_after_secs: err
+                            .retry_after()
+                            .or_else(|| err.reset_hint())
+                            .map(|duration| duration.as_secs()),
                     }),
                 ));
                 break;
@@ -928,6 +981,20 @@ async fn drive_steps(
                 "thread usage state drifted; skipping record",
                 |usage| usage.record(&response_model_ref, step_usage),
             );
+            if context_window.is_none() && step_usage.prompt_tokens > 0 {
+                let pruned_tool_results =
+                    awaken_runtime_contract::plugin::ToolResultPruneMap::load_or_default(&store)
+                        .len();
+                let snap_cmd = awaken_runtime_contract::plugin::LastPromptUsage::write(
+                    &awaken_runtime_contract::plugin::LastPromptUsageSnapshot {
+                        prompt_tokens: step_usage.prompt_tokens,
+                        transcript_len: ledger.transcript.len(),
+                        pruned_tool_results,
+                    },
+                );
+                store.apply(&snap_cmd);
+                ledger.staged_state.push(snap_cmd);
+            }
         }
 
         run_phase_hooks(
@@ -984,6 +1051,7 @@ async fn drive_steps(
                     code: "max_tokens_exhausted".to_string(),
                     message: "model output remained truncated after the continuation budget was exhausted"
                         .to_string(),
+                    retry_after_secs: None,
                 }),
             ));
             break;
@@ -1088,6 +1156,22 @@ async fn drive_steps(
                 }
             }
         }
+
+        if !run_budget.is_unlimited()
+            && let Some(reason) = run_budget
+                .check_wall_time(run_started.elapsed())
+                .or_else(|| run_budget.check_tokens(run_tokens_used(&store)))
+                .or_else(|| {
+                    run_budget.check_tool_calls(run_tool_calls_used.saturating_add(calls.len()))
+                })
+        {
+            disposition = Some(RunDisposition::ended(
+                run_id.clone(),
+                EndCause::Stopped(reason),
+            ));
+            break;
+        }
+        run_tool_calls_used = run_tool_calls_used.saturating_add(calls.len());
 
         // Otherwise run each requested tool and feed the results back. A call that
         // awaits or fails the run returns its disposition here, ending the step

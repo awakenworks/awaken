@@ -197,12 +197,12 @@ fn progress_call_response(
         let sink = Arc::new(SseResponseSink {
             events: events_tx.clone(),
         });
-        let reply = awaken_mcp_server_core::jsonrpc_reply(
-            id.clone(),
-            service
-                .handle_request(&id, &method, params, sink.as_ref())
-                .await,
-        );
+        let outcome = tokio::select! {
+            biased;
+            _ = events_tx.closed() => return,
+            outcome = service.handle_request(&id, &method, params, sink.as_ref()) => outcome,
+        };
+        let reply = awaken_mcp_server_core::jsonrpc_reply(id.clone(), outcome);
         let _ = events_tx.send(reply).await;
     });
     let stream = ReceiverStream::new(events_rx)

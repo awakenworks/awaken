@@ -378,3 +378,116 @@ async fn a_real_http_timeout_and_queue_overflow_leave_visible_sequence_gaps() {
     );
     server.abort();
 }
+
+#[tokio::test]
+async fn real_tcp_drop_does_not_fallback_or_stall_and_501_falls_back_in_order() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (events_tx, mut events_rx) = mpsc::unbounded_channel::<(String, String)>();
+    let batch_hits = Arc::new(AtomicUsize::new(0));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn({
+        let batch_hits = batch_hits.clone();
+        async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let events_tx = events_tx.clone();
+                let batch_hits = batch_hits.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0_u8; 8192];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap_or("")
+                        .to_owned();
+                    if path == STREAM_PREVIEW_BATCH_PATH {
+                        let ordinal = batch_hits.fetch_add(1, Ordering::SeqCst);
+                        events_tx.send((path, format!("batch#{ordinal}"))).unwrap();
+                        match ordinal {
+                            // 1st batch: real abrupt TCP drop before any HTTP status.
+                            0 => {
+                                drop(socket);
+                            }
+                            // 2nd batch: 501 Not Implemented triggers legacy single-stream fallback.
+                            1 => {
+                                let _ = socket
+                                    .write_all(
+                                        b"HTTP/1.1 501 Not Implemented\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                    )
+                                    .await;
+                            }
+                            // Subsequent batches: delivered directly on batch endpoint.
+                            _ => {
+                                let _ = socket
+                                    .write_all(
+                                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                                    )
+                                    .await;
+                            }
+                        }
+                    } else {
+                        events_tx.send((path, "single".into())).unwrap();
+                        let _ = socket
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                            )
+                            .await;
+                    }
+                });
+            }
+        }
+    });
+
+    let identity = WorkerIdentity::new("preview-tcp-worker", "preview-boot", 1);
+    let queue = HttpDispatchQueue::new(url, identity.clone());
+    let run = claim(&identity, "tcp-resilient");
+
+    // 1. Abrupt TCP drop: must NOT fall back to `/v1/worker/dispatch/stream` and must NOT stall.
+    offer(&queue, &run, "dropped-by-tcp").await;
+    let first = tokio::time::timeout(Duration::from_secs(2), events_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first, (STREAM_PREVIEW_BATCH_PATH.into(), "batch#0".into()));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(60), events_rx.recv())
+            .await
+            .is_err(),
+        "ambiguous TCP drop must never replay through legacy single-stream route"
+    );
+
+    // 2. 501 Not Implemented on batch route: must fall back to legacy single-stream route.
+    offer(&queue, &run, "fallback-501").await;
+    let second = tokio::time::timeout(Duration::from_secs(2), events_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(second, (STREAM_PREVIEW_BATCH_PATH.into(), "batch#1".into()));
+    let legacy = tokio::time::timeout(Duration::from_secs(2), events_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        legacy,
+        ("/v1/worker/dispatch/stream".into(), "single".into())
+    );
+
+    // 3. Recovery: next delta uses batch route again and succeeds immediately.
+    offer(&queue, &run, "recovered").await;
+    let third = tokio::time::timeout(Duration::from_secs(2), events_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(third, (STREAM_PREVIEW_BATCH_PATH.into(), "batch#2".into()));
+    server.abort();
+}

@@ -210,6 +210,10 @@ fn assemble_components(dependencies: SessionExecutorBuilder) -> ExecutorComponen
     );
     let (mcp_root_authority, mcp_application_inputs) =
         mcp_application_inputs(&installed_sessions, &mcp, &durable_run_cancellation);
+    let mut agent = agent;
+    if agent.auto_permission_resolver.is_none() {
+        agent.auto_permission_resolver = session_execution.auto_permission_resolver.clone();
+    }
     let capabilities = Arc::new(crate::RunCapabilities {
         local_workspace: local_workspace.clone(),
         installed_sessions: installed_sessions.clone(),
@@ -254,6 +258,9 @@ fn assemble_components(dependencies: SessionExecutorBuilder) -> ExecutorComponen
         mcp_application_inputs,
         durable_run_cancellation,
         mcp_root_authority,
+        cold_terminal_cleanup_cursor: Arc::new(tokio::sync::Mutex::new(
+            awaken_session_realization_driver::TerminalCleanupSweepState::default(),
+        )),
     });
     let (dispatch, session_runs) = session_run_delivery(&run_assembly, &completion, dispatch_hint);
     ExecutorComponents {
@@ -575,6 +582,7 @@ impl ExecutorComponents {
             coordination: self.coordination.clone(),
             coordination_reads: self.session_runs.threads.clone(),
             dispatch_retirement: Some(self.session_runs.threads.clone()),
+            dispatch_reads: Some(self.session_runs.threads.clone()),
             budget: self.budget.clone(),
             streaming_runs: self.session_runs.clone(),
             thread_reads: self.thread_reads.clone(),

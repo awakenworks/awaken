@@ -320,6 +320,7 @@ pub async fn deployment_cas_decision_table<
             trigger: DeploymentTrigger::Manual,
             session_id: None,
             error: None,
+            launch_lease: None,
         },
     };
     repo.upsert_deployment_run(collision_run.clone(), None)
@@ -376,6 +377,7 @@ pub async fn deployment_cas_decision_table<
             },
             session_id: None,
             error: None,
+            launch_lease: None,
         },
     };
     let fact = DeploymentLifecycleFact {
@@ -429,6 +431,7 @@ pub async fn deployment_cas_decision_table<
                         trigger: DeploymentTrigger::Manual,
                         session_id: None,
                         error: None,
+                        launch_lease: None,
                     },
                 },
                 DeploymentLifecycleFact {
@@ -489,6 +492,7 @@ pub async fn deployment_cas_decision_table<
                         },
                         session_id: None,
                         error: None,
+                        launch_lease: None,
                     },
                 },
                 DeploymentLifecycleFact {

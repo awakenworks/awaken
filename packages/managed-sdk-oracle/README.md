@@ -298,7 +298,7 @@ feeds the exact Session-response gate. The standalone E2E package's
 `@anthropic-ai/sdk` dependency is an executable mirror only: `generate` and
 `check` reject it unless it exactly matches the current oracle version.
 
-The current TypeScript/Python anchors are 1.18.0/2.18.0. Python's empty query
+The current TypeScript/Python anchors are 1.25.0/2.25.0. Python's empty query
 and multipart text values now match the original TypeScript request witnesses;
 the retired empty-value omission exception has been removed. Empty positional
 or grouped path identities retain actual pre-HTTP SDK rejection evidence,

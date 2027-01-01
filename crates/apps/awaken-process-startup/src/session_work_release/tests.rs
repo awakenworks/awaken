@@ -7,8 +7,9 @@ use awaken_agent_contract::agent::thread::Id as ThreadId;
 use awaken_dispatch::{
     ConditionalSessionWorkRelease, DispatchAdministration as _, DispatchClaims as _,
     DispatchCommitAuthority as _, DispatchControlReads as _, DispatchEnqueue as _,
-    DispatchExecution as _, PhysicalAttempt, PostgresDispatchStore, RunClaim, RunDispatch,
+    DispatchExecution as _, PhysicalAttempt, RunClaim, RunDispatch,
 };
+use awaken_dispatch_store::PostgresDispatchStore;
 use awaken_session_application_contract::{
     SessionWorkAcquisition, SessionWorkGrant, SessionWorkOwnership,
     SessionWorkerLeaseAuthority as _,
@@ -471,7 +472,7 @@ async fn live_postgres_borrowed_primitives_preserve_the_callers_transaction() {
         .fetch_one(&mut *tx)
         .await
         .unwrap();
-    awaken_dispatch::lock_running_claim_for_commit(&mut tx, &e.claim)
+    awaken_dispatch_store::lock_running_claim_for_commit(&mut tx, &e.claim)
         .await
         .unwrap()
         .expect("held fresh claim");

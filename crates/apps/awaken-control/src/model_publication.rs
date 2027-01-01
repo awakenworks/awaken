@@ -110,6 +110,21 @@ impl CatalogModelPublicationResolver {
         if matches!(Backend::from_ref(binding.identity().2), Backend::Native)
             || !binding.identity().0.is_empty()
         {
+            if matches!(Backend::from_ref(binding.identity().2), Backend::Acp(_))
+                && let Some(profile) = self
+                    .acp_capabilities
+                    .iter()
+                    .find(|row| row.backend_ref == binding.identity().2)
+                && !profile.supports_external_llm()
+            {
+                return Err(PublicationResolutionError::CandidateUnavailable {
+                    binding,
+                    reason: format!(
+                        "ACP backend {} does not support external provider LLM injection; use backend-owned model selection",
+                        profile.backend_ref
+                    ),
+                });
+            }
             let offering = match exact_target {
                 Some(target) => offering_for_target(catalog, target, &[])?,
                 None => offering_for(catalog, &binding)?,
@@ -754,6 +769,35 @@ mod tests {
                         && reason.contains("DialectUnavailable")
             ),
             "incompatible dialect rule"
+        );
+    }
+
+    #[tokio::test]
+    async fn backend_only_acp_rejects_external_provider_llm_injection_at_publication() {
+        // Cause/effect graph: authored Provider offering (C1) + backend-only ACP
+        // executor (`acp:agy`, supports_external_llm=false) (C2) -> explicit
+        // CandidateUnavailable refusal before credential lookup or Worker dispatch.
+        let resolver = resolver_for_catalog(catalog_with_dialect(
+            &["responses-model"],
+            ApiDialect::OpenAiResponses,
+        ))
+        .await;
+        let selection = awaken_config_service::parse_managed_model_id(
+            "responses-model;provider=openai;api=open_ai_responses;executor=acp:agy",
+        )
+        .expect("canonical Managed model reference");
+        let error = resolver
+            .resolve_models(&ScopeId::from("workspace-a"), &selection, &[])
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                PublicationResolutionError::CandidateUnavailable { binding, reason }
+                    if binding.identity().2 == "acp:agy"
+                        && reason.contains("does not support external provider LLM injection")
+            ),
+            "backend-only ACP must refuse external provider LLM injection at publication"
         );
     }
 

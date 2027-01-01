@@ -11,9 +11,10 @@
 //!   2. configured OTLP endpoint — standard OTLP/HTTP
 //!      export over a Tokio batch span processor (Phoenix / Jaeger / collector).
 //!
-//! When neither is configured the layer is `None` and the process keeps the
-//! fmt-only logging path. The W3C `traceparent` propagator is installed
-//! unconditionally so an inbound trace continues across plane boundaries.
+//! When neither is configured the layer still attaches an export-free
+//! `SdkTracerProvider` (zero network/disk I/O, zero background threads) so
+//! inbound W3C `traceparent` headers continue across plane boundaries, logs
+//! carry non-empty `trace_id`, and outbound clients re-inject `traceparent`.
 
 use std::sync::OnceLock;
 
@@ -22,18 +23,22 @@ use opentelemetry::trace::TracerProvider as _;
 use opentelemetry_sdk::trace::{SdkTracer, SdkTracerProvider};
 use tracing_subscriber::registry::LookupSpan;
 
-use crate::config::{ObservabilityConfig, OtelConfig, OtelProtocol};
+use crate::config::{ObservabilityConfig, OtelConfig, OtelProtocol, TraceSampler};
 
 /// Kept for the process lifetime so the batch span processor keeps exporting;
 /// also the handle [`shutdown`] uses to flush buffered spans on exit.
 static PROVIDER: OnceLock<SdkTracerProvider> = OnceLock::new();
 
-/// Build the OpenTelemetry layer when a trace sink is configured. Generic over the
-/// subscriber `S` so the concrete layered type is inferred at the call site.
-/// Returns `None` when no sink is configured (fmt-only path).
+/// Build the OpenTelemetry layer when a trace sink is configured, plus any
+/// startup warnings to emit once the global tracing subscriber is installed.
+/// Generic over the subscriber `S` so the concrete layered type is inferred at
+/// the call site. Returns `None` when no sink is configured (fmt-only path).
 pub(crate) fn build_layer<S>(
     observability: &ObservabilityConfig,
-) -> Option<tracing_opentelemetry::OpenTelemetryLayer<S, SdkTracer>>
+) -> (
+    Option<tracing_opentelemetry::OpenTelemetryLayer<S, SdkTracer>>,
+    Vec<String>,
+)
 where
     S: tracing::Subscriber + for<'a> LookupSpan<'a>,
 {
@@ -49,23 +54,49 @@ where
         let tracer = provider.tracer("awaken-observability");
         opentelemetry::global::set_tracer_provider(provider.clone());
         let _ = PROVIDER.set(provider);
-        return Some(tracing_opentelemetry::layer().with_tracer(tracer));
+        return (
+            Some(tracing_opentelemetry::layer().with_tracer(tracer)),
+            Vec::new(),
+        );
     }
 
     let config = &observability.otel;
     if !config.is_configured() {
-        return None;
+        let (provider, tracer) = build_propagation_only_tracer(config);
+        opentelemetry::global::set_tracer_provider(provider.clone());
+        let _ = PROVIDER.set(provider);
+        return (
+            Some(tracing_opentelemetry::layer().with_tracer(tracer)),
+            Vec::new(),
+        );
     }
-    let (provider, tracer) = match init_otlp_tracer(config) {
+    let (result, mut warnings) = init_otlp_tracer_inner(config);
+    let (provider, tracer) = match result {
         Ok(pair) => pair,
         Err(error) => {
-            tracing::warn!(%error, "OTLP tracer init failed; continuing without trace export");
-            return None;
+            warnings.push(format!(
+                "OTLP tracer init failed; continuing without trace export: {error}"
+            ));
+            build_propagation_only_tracer(config)
         }
     };
     opentelemetry::global::set_tracer_provider(provider.clone());
     let _ = PROVIDER.set(provider);
-    Some(tracing_opentelemetry::layer().with_tracer(tracer))
+    (
+        Some(tracing_opentelemetry::layer().with_tracer(tracer)),
+        warnings,
+    )
+}
+
+/// Export-free tracer provider for sinkless deployments: preserves W3C
+/// `traceparent` inheritance, log `trace_id` correlation, and outbound
+/// propagation with zero exporter I/O or background threads.
+fn build_propagation_only_tracer(config: &OtelConfig) -> (SdkTracerProvider, SdkTracer) {
+    let provider = SdkTracerProvider::builder()
+        .with_sampler(sdk_sampler_for(config.traces_sampler))
+        .build();
+    let tracer = provider.tracer("awaken-observability");
+    (provider, tracer)
 }
 
 /// Initialise an OTLP/HTTP tracer from the given configuration. Returns the
@@ -73,29 +104,82 @@ where
 pub fn init_otlp_tracer(
     config: &OtelConfig,
 ) -> Result<(SdkTracerProvider, SdkTracer), Box<dyn std::error::Error + Send + Sync>> {
-    use opentelemetry_otlp::{SpanExporter, WithExportConfig};
+    let (result, warnings) = init_otlp_tracer_inner(config);
+    for warning in warnings {
+        tracing::warn!("{warning}");
+    }
+    result
+}
+
+pub(crate) fn unsupported_protocol_warning(
+    signal: &str,
+    protocol: &OtelProtocol,
+) -> Option<String> {
+    match protocol {
+        OtelProtocol::HttpProtobuf => None,
+        OtelProtocol::Grpc => Some(format!(
+            "OTLP {signal} protocol 'grpc' requested but only http/protobuf is compiled in; \
+             exporting {signal} over HTTP/protobuf"
+        )),
+        OtelProtocol::HttpJson => Some(format!(
+            "OTLP {signal} protocol 'http/json' requested but only http/protobuf is compiled in; \
+             exporting {signal} over HTTP/protobuf"
+        )),
+    }
+}
+
+type BoxError = Box<dyn std::error::Error + Send + Sync>;
+type OtlpTracerResult = Result<(SdkTracerProvider, SdkTracer), BoxError>;
+
+pub(crate) fn sdk_sampler_for(sampler: TraceSampler) -> opentelemetry_sdk::trace::Sampler {
+    use opentelemetry_sdk::trace::Sampler;
+    match sampler {
+        TraceSampler::AlwaysOn => Sampler::AlwaysOn,
+        TraceSampler::AlwaysOff => Sampler::AlwaysOff,
+        TraceSampler::TraceIdRatioPpm(ppm) => Sampler::TraceIdRatioBased(
+            f64::from(ppm.min(TraceSampler::MAX_PPM)) / f64::from(TraceSampler::MAX_PPM),
+        ),
+        TraceSampler::ParentBasedAlwaysOn => Sampler::ParentBased(Box::new(Sampler::AlwaysOn)),
+        TraceSampler::ParentBasedAlwaysOff => Sampler::ParentBased(Box::new(Sampler::AlwaysOff)),
+        TraceSampler::ParentBasedTraceIdRatioPpm(ppm) => {
+            Sampler::ParentBased(Box::new(Sampler::TraceIdRatioBased(
+                f64::from(ppm.min(TraceSampler::MAX_PPM)) / f64::from(TraceSampler::MAX_PPM),
+            )))
+        }
+    }
+}
+
+fn init_otlp_tracer_inner(config: &OtelConfig) -> (OtlpTracerResult, Vec<String>) {
+    use opentelemetry_otlp::{SpanExporter, WithExportConfig, WithHttpConfig};
     use opentelemetry_sdk::Resource;
     use opentelemetry_sdk::runtime;
     use opentelemetry_sdk::trace::span_processor_with_async_runtime::BatchSpanProcessor;
 
-    // Only HTTP/protobuf is compiled in (the `http-proto` exporter feature); a grpc
-    // request would need the tonic transport, so we fall back to HTTP. Surface the
-    // downgrade so a `grpc` misconfiguration is observable instead of silent.
-    if matches!(config.effective_traces_protocol(), OtelProtocol::Grpc) {
-        tracing::warn!(
-            "OTLP traces protocol 'grpc' requested but only http/protobuf is compiled in; \
-             exporting traces over HTTP"
-        );
+    let mut warnings = Vec::new();
+    // Only HTTP/protobuf is compiled in (the `http-proto` exporter feature); surface
+    // any downgrade so `grpc` or `http/json` misconfigurations are observable.
+    if let Some(warning) =
+        unsupported_protocol_warning("traces", config.effective_traces_protocol())
+    {
+        warnings.push(warning);
     }
 
-    let endpoint = config
-        .effective_traces_endpoint()
-        .ok_or("No OTLP endpoint configured")?;
+    let endpoint = match config.resolved_traces_http_endpoint() {
+        Some(endpoint) => endpoint,
+        None => return (Err("No OTLP endpoint configured".into()), warnings),
+    };
 
-    let exporter = SpanExporter::builder()
+    let mut exporter_builder = SpanExporter::builder()
         .with_http()
         .with_endpoint(endpoint)
-        .build()?;
+        .with_timeout(config.timeout);
+    if !config.headers.is_empty() {
+        exporter_builder = exporter_builder.with_headers(config.headers_map());
+    }
+    let exporter = match exporter_builder.build() {
+        Ok(exporter) => exporter,
+        Err(error) => return (Err(Box::new(error)), warnings),
+    };
 
     let mut resource_attrs = vec![];
     if let Some(name) = &config.service_name {
@@ -107,12 +191,13 @@ pub fn init_otlp_tracer(
 
     let batch = BatchSpanProcessor::builder(exporter, runtime::Tokio).build();
     let provider = SdkTracerProvider::builder()
+        .with_sampler(sdk_sampler_for(config.traces_sampler))
         .with_span_processor(batch)
         .with_resource(Resource::builder().with_attributes(resource_attrs).build())
         .build();
 
     let tracer = provider.tracer("awaken-observability");
-    Ok((provider, tracer))
+    (Ok((provider, tracer)), warnings)
 }
 
 /// Flush and shut down the exporter, if one was installed, so buffered spans are
@@ -590,5 +675,190 @@ mod file_sink_tests {
             Some("banana"),
             "the span attribute round-trips through the file line: {value}"
         );
+    }
+
+    #[test]
+    fn unsupported_protocol_warns_for_grpc_and_http_json_only() {
+        use crate::config::OtelProtocol;
+        assert!(
+            super::unsupported_protocol_warning("traces", &OtelProtocol::HttpProtobuf).is_none()
+        );
+        let grpc = super::unsupported_protocol_warning("traces", &OtelProtocol::Grpc)
+            .expect("grpc downgrade warning");
+        assert!(grpc.contains("grpc"), "{grpc}");
+        let json = super::unsupported_protocol_warning("metrics", &OtelProtocol::HttpJson)
+            .expect("http/json downgrade warning");
+        assert!(json.contains("http/json"), "{json}");
+    }
+
+    #[test]
+    fn otlp_http_tracer_posts_to_v1_traces_with_configured_headers() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        use opentelemetry::trace::Span as _;
+        use opentelemetry::trace::Tracer as _;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback collector");
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = mpsc::sync_channel::<String>(1);
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept otlp trace request");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                match stream.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        raw.extend_from_slice(&buf[..n]);
+                        if raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            let _ = tx.send(String::from_utf8_lossy(&raw).into_owned());
+        });
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("build tokio runtime");
+        let mut config = crate::config::OtelConfig::builder()
+            .endpoint(format!("http://{addr}"))
+            .service_name("awaken-otlp-test")
+            .build();
+        config.headers = vec![("x-awaken-auth".to_owned(), "token-123".to_owned())];
+        config.timeout = Duration::from_secs(2);
+
+        let (provider, tracer) =
+            rt.block_on(async { super::init_otlp_tracer(&config).expect("init otlp tracer") });
+        tracer.start("otlp.wire.check").end();
+        let _ = provider.force_flush();
+        let _ = provider.shutdown();
+        drop(rt);
+
+        let request = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("collector received trace POST");
+        server.join().unwrap();
+
+        let first_line = request.lines().next().unwrap_or_default();
+        assert!(
+            first_line.starts_with("POST /v1/traces "),
+            "base endpoint must append /v1/traces: {first_line:?}"
+        );
+        let lower = request.to_ascii_lowercase();
+        assert!(
+            lower.contains("x-awaken-auth: token-123"),
+            "configured OTLP headers must be sent on the wire: {request:?}"
+        );
+    }
+
+    #[test]
+    fn head_based_ratio_sampler_cuts_high_qps_span_volume_and_always_off_drops_all() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use opentelemetry::trace::{Span as _, Tracer as _, TracerProvider as _};
+        use opentelemetry_sdk::error::OTelSdkResult;
+        use opentelemetry_sdk::trace::{SdkTracerProvider, SpanData, SpanExporter};
+
+        #[derive(Clone, Debug, Default)]
+        struct CountingSpanExporter(Arc<AtomicUsize>);
+
+        impl SpanExporter for CountingSpanExporter {
+            fn export(
+                &self,
+                batch: Vec<SpanData>,
+            ) -> impl std::future::Future<Output = OTelSdkResult> + Send {
+                self.0.fetch_add(batch.len(), Ordering::SeqCst);
+                std::future::ready(Ok(()))
+            }
+        }
+
+        let run_burst = |sampler: crate::config::TraceSampler| -> usize {
+            let exporter = CountingSpanExporter::default();
+            let provider = SdkTracerProvider::builder()
+                .with_sampler(super::sdk_sampler_for(sampler))
+                .with_simple_exporter(exporter.clone())
+                .build();
+            let tracer = provider.tracer("sampler-burst-test");
+            for i in 0..400_u32 {
+                let mut span = tracer.start(format!("req.{i}"));
+                span.end();
+            }
+            let _ = provider.force_flush();
+            let count = exporter.0.load(Ordering::SeqCst);
+            let _ = provider.shutdown();
+            count
+        };
+
+        assert_eq!(run_burst(crate::config::TraceSampler::AlwaysOn), 400);
+        assert_eq!(run_burst(crate::config::TraceSampler::AlwaysOff), 0);
+        assert_eq!(
+            run_burst(crate::config::TraceSampler::ParentBasedAlwaysOff),
+            0
+        );
+        let sampled_5pct = run_burst(crate::config::TraceSampler::parent_based_ratio(0.05));
+        assert!(
+            sampled_5pct > 0 && sampled_5pct < 80,
+            "5% head-based ratio sampler must drastically cut 400-span burst volume, got {sampled_5pct}"
+        );
+    }
+
+    #[test]
+    fn unconfigured_otel_still_propagates_inbound_traceparent_and_populates_trace_id() {
+        use opentelemetry::trace::TraceContextExt as _;
+        use tracing_opentelemetry::OpenTelemetrySpanExt as _;
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        opentelemetry::global::set_text_map_propagator(
+            opentelemetry_sdk::propagation::TraceContextPropagator::new(),
+        );
+        let cfg = crate::config::OtelConfig::default();
+        assert!(!cfg.is_configured());
+        let (provider, tracer) = super::build_propagation_only_tracer(&cfg);
+        let subscriber =
+            tracing_subscriber::registry().with(tracing_opentelemetry::layer().with_tracer(tracer));
+
+        let inbound_trace_id = "0af7651916cd43dd8448eb211c80319c";
+        let inbound_tp = format!("00-{inbound_trace_id}-b7ad6b7169203331-01");
+
+        let (inherited_tid, outbound_tp, root_tid) =
+            tracing::subscriber::with_default(subscriber, || {
+                let child = crate::propagation::dispatch_span(Some(&inbound_tp));
+                let (tid, out_tp) = child.in_scope(|| {
+                    let cx = tracing::Span::current().context();
+                    let tid = cx.span().span_context().trace_id().to_string();
+                    (tid, crate::propagation::current_traceparent())
+                });
+                let fresh = tracing::info_span!("fresh.root");
+                let fresh_tid = fresh.in_scope(|| {
+                    let cx = tracing::Span::current().context();
+                    cx.span().span_context().trace_id().to_string()
+                });
+                (tid, out_tp, fresh_tid)
+            });
+        let _ = provider.shutdown();
+
+        assert_eq!(inherited_tid, inbound_trace_id);
+        let outbound =
+            outbound_tp.expect("outbound traceparent must be populated without OTLP sink");
+        assert!(
+            outbound.starts_with(&format!("00-{inbound_trace_id}-")),
+            "outbound traceparent must preserve inbound trace_id: {outbound}"
+        );
+        assert_ne!(root_tid, "00000000000000000000000000000000");
+        assert_eq!(root_tid.len(), 32);
     }
 }

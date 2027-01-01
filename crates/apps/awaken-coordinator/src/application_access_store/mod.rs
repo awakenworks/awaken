@@ -238,6 +238,12 @@ trait ApplicationAccessRepository: Send + Sync {
         token_hash: &ApplicationAccessTokenHash,
     ) -> Result<ApplicationAccessRecord, ApplicationAccessRepositoryError>;
 
+    async fn find_by_id(
+        &self,
+        workspace_id: &str,
+        id: &ApplicationAccessTokenId,
+    ) -> Result<ApplicationAccessRecord, ApplicationAccessRepositoryError>;
+
     async fn revoke(
         &self,
         workspace_id: &str,
@@ -416,6 +422,34 @@ impl ApplicationAccessStore {
             .await
     }
 
+    pub(crate) async fn revoke_for_session(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+        id: &str,
+        revoked_at_unix_ms: u64,
+    ) -> Result<(), ApplicationAccessRepositoryError> {
+        if workspace_id.trim().is_empty() {
+            return Err(ApplicationAccessRepositoryError::Invalid(
+                "workspace_id is empty".into(),
+            ));
+        }
+        let id = ApplicationAccessTokenId::parse(id)
+            .map_err(ApplicationAccessRepositoryError::Invalid)?;
+        let record = self.repository.find_by_id(workspace_id, &id).await?;
+        if !record
+            .grant
+            .thread_bindings
+            .values()
+            .any(|binding| binding.managed_session_id == session_id)
+        {
+            return Err(ApplicationAccessRepositoryError::NotFound);
+        }
+        self.repository
+            .revoke(workspace_id, &id, revoked_at_unix_ms)
+            .await
+    }
+
     pub(crate) async fn delete_terminal_before(
         &self,
         terminal_before_unix_ms: u64,
@@ -455,6 +489,14 @@ impl ApplicationAccessRepository for FailingApplicationAccessRepository {
     async fn find_by_token_hash(
         &self,
         _token_hash: &ApplicationAccessTokenHash,
+    ) -> Result<ApplicationAccessRecord, ApplicationAccessRepositoryError> {
+        Err(self.0.clone())
+    }
+
+    async fn find_by_id(
+        &self,
+        _workspace_id: &str,
+        _id: &ApplicationAccessTokenId,
     ) -> Result<ApplicationAccessRecord, ApplicationAccessRepositoryError> {
         Err(self.0.clone())
     }

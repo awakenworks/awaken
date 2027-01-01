@@ -361,6 +361,10 @@ impl LocalProvider {
     /// caller dropped there abandons the claimed root to the reconciler. That
     /// creation stays on the caller's task so this cancellation keeps working,
     /// as does any creation awaited outside a Tokio runtime.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "runs synchronous fsync-heavy sandbox creation whole on a blocking pool thread"
+    )]
     pub async fn create_sandbox(
         &self,
         spec: &pc::SandboxSpec,
@@ -422,6 +426,10 @@ impl LocalProvider {
     /// as inline: a dropped caller can only drop it before it starts or after
     /// it ends. Mounts resolve through async sources a caller may abandon, and
     /// a current-thread runtime has no worker to hand off to; both stay inline.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "runs borrowed-authority fsync critical section whole in block_in_place on multi-thread runtimes"
+    )]
     pub async fn create_sandbox_for_effect(
         &self,
         spec: &pc::SandboxSpec,

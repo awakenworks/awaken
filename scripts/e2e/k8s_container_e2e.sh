@@ -66,10 +66,14 @@ log "building offline fixture images"
 # Reuse the exact local fixture when present. Requiring a registry HEAD even
 # after the bytes are cached makes the otherwise-offline K8s proof depend on
 # Docker Hub availability.
-if ! docker image inspect busybox:1.36 >/dev/null 2>&1; then
-  docker pull --platform "$K3D_PLATFORM" busybox:1.36 >/dev/null
+PINNED_BUSYBOX="docker.io/library/busybox:1.36@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662"
+if ! docker image inspect "$PINNED_BUSYBOX" >/dev/null 2>&1; then
+  docker pull --platform "$K3D_PLATFORM" "$PINNED_BUSYBOX" >/dev/null
 fi
-FIXTURE_CONTAINER_ID=$(docker create --name "$FIXTURE_CONTAINER" --platform "$K3D_PLATFORM" busybox:1.36 true)
+if ! docker image inspect busybox:1.36 >/dev/null 2>&1; then
+  docker tag "$PINNED_BUSYBOX" busybox:1.36
+fi
+FIXTURE_CONTAINER_ID=$(docker create --name "$FIXTURE_CONTAINER" --platform "$K3D_PLATFORM" "$PINNED_BUSYBOX" true)
 [[ "$FIXTURE_CONTAINER_ID" =~ ^[0-9a-f]{64}$ ]] || exit 2
 docker start -a "$FIXTURE_CONTAINER_ID" >/dev/null
 docker commit "$FIXTURE_CONTAINER_ID" "$FIXTURE_IMAGE" >/dev/null

@@ -47,6 +47,16 @@ impl ResumeResult {
     pub fn deny(reason: Option<String>) -> Self {
         Self::Permission(PermissionDecision::Deny { reason })
     }
+
+    /// Reject the pending tool call with a human-readable reason for the model.
+    pub fn deny_with_reason(reason: impl Into<String>) -> Self {
+        Self::deny(Some(reason.into()))
+    }
+
+    /// Reject the pending tool call without attaching an extra reason string.
+    pub fn deny_silent() -> Self {
+        Self::deny(None)
+    }
 }
 
 /// Neutral resume input. Pure data so it can cross an ingress boundary, be

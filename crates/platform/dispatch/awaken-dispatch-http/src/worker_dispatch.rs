@@ -233,6 +233,102 @@ pub fn worker_source_retention_router(
         .with_state(state)
 }
 
+type DirectoryListResult = Result<Arc<Vec<WorkerSnapshot>>, String>;
+
+#[derive(Default)]
+struct DirectoryListFlightState {
+    next_generation: u64,
+    in_flight: Option<(
+        u64,
+        tokio::sync::watch::Receiver<Option<DirectoryListResult>>,
+    )>,
+}
+
+/// Cancel-safe single-flight coalescer for `directory.list()` so bursts of
+/// concurrent Worker `claim` calls share one database read with zero staleness.
+#[derive(Default)]
+struct DirectoryListFlight {
+    state: awaken_sync::LeafLock<DirectoryListFlightState>,
+}
+
+struct DirectoryFlightGuard<'a> {
+    flight: &'a DirectoryListFlight,
+    generation: u64,
+}
+
+impl Drop for DirectoryFlightGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self.flight.state.lock();
+        if state
+            .in_flight
+            .as_ref()
+            .is_some_and(|(current_gen, _)| *current_gen == self.generation)
+        {
+            state.in_flight = None;
+        }
+    }
+}
+
+impl DirectoryListFlight {
+    async fn run<F, Fut>(&self, fetch: F) -> Result<Vec<WorkerSnapshot>, String>
+    where
+        F: Fn() -> Fut,
+        Fut: std::future::Future<Output = DirectoryListResult>,
+    {
+        enum ListRole {
+            Leader(u64, tokio::sync::watch::Sender<Option<DirectoryListResult>>),
+            Follower(tokio::sync::watch::Receiver<Option<DirectoryListResult>>),
+        }
+
+        loop {
+            let role = {
+                let mut state = self.state.lock();
+                if let Some((_, rx)) = state.in_flight.as_ref() {
+                    ListRole::Follower(rx.clone())
+                } else {
+                    state.next_generation = state.next_generation.wrapping_add(1);
+                    let generation = state.next_generation;
+                    let (tx, rx) = tokio::sync::watch::channel(None);
+                    state.in_flight = Some((generation, rx));
+                    ListRole::Leader(generation, tx)
+                }
+            };
+            match role {
+                ListRole::Leader(generation, tx) => {
+                    let _cleanup = DirectoryFlightGuard {
+                        flight: self,
+                        generation,
+                    };
+                    let outcome = fetch().await;
+                    {
+                        let mut state = self.state.lock();
+                        if state
+                            .in_flight
+                            .as_ref()
+                            .is_some_and(|(current_gen, _)| *current_gen == generation)
+                        {
+                            state.in_flight = None;
+                        }
+                    }
+                    let _ = tx.send(Some(outcome.clone()));
+                    return outcome.map(|arc| (*arc).clone());
+                }
+                ListRole::Follower(mut rx) => match rx.wait_for(|value| value.is_some()).await {
+                    Ok(guard) => {
+                        if let Some(result) = guard.as_ref() {
+                            return result.clone().map(|arc| (*arc).clone());
+                        }
+                    }
+                    Err(_) => {
+                        // Leader cancelled before delivering; retry as a fresh caller.
+                        continue;
+                    }
+                },
+            }
+        }
+    }
+}
+
 /// Explicit application service mounted by the worker HTTP adapter.
 ///
 /// Every collaborator the Coordinator composition always supplies is a required
@@ -241,6 +337,7 @@ pub fn worker_source_retention_router(
 /// closed when absent (see [`RegisteredDispatchDependencies`]).
 pub struct WorkerDispatchService {
     ready_shards: Arc<ready_shards::ReadyShards>,
+    directory_list_flight: Arc<DirectoryListFlight>,
     claim_persistence: crate::WorkerClaimPersistence,
     dispatch: Arc<dyn WorkerDispatchAuthority>,
     authenticator: Arc<dyn WorkerRequestAuthenticator>,
@@ -280,6 +377,7 @@ pub struct WorkerDispatchService {
     max_attempts: u64,
     execution_bindings: Option<Arc<dyn awaken_dispatch::WorkerExecutionBindingSource>>,
     execution_stops: Option<Arc<dyn awaken_dispatch::WorkerExecutionStopSource>>,
+    permission_evaluator: Option<Arc<dyn awaken_dispatch_contract::WorkerPermissionEvaluator>>,
 }
 
 impl WorkerDispatchService {
@@ -319,6 +417,7 @@ impl WorkerDispatchService {
         } = dependencies;
         Self {
             ready_shards: ready_shards::ReadyShards::new(wake),
+            directory_list_flight: Arc::new(DirectoryListFlight::default()),
             claim_persistence,
             dispatch,
             authenticator,
@@ -348,7 +447,20 @@ impl WorkerDispatchService {
             max_attempts: max_attempts.max(1),
             execution_bindings,
             execution_stops,
+            permission_evaluator: None,
         }
+    }
+
+    /// Install the optional remote Worker permission evaluation authority
+    /// serving `POST /v1/worker/permission/evaluate` without exposing Control
+    /// credentials or stores to Worker nodes.
+    #[must_use]
+    pub fn with_permission_evaluator(
+        mut self,
+        evaluator: Arc<dyn awaken_dispatch_contract::WorkerPermissionEvaluator>,
+    ) -> Self {
+        self.permission_evaluator = Some(evaluator);
+        self
     }
 
     /// Bind the condition-consuming realization renewal selected at startup.
@@ -361,6 +473,25 @@ impl WorkerDispatchService {
     ) -> Self {
         self.conditional_realization_renewal = Some(renewal);
         self
+    }
+
+    async fn list_worker_snapshots(&self) -> Result<Vec<WorkerSnapshot>, String> {
+        self.directory_list_flight
+            .run(|| async {
+                self.directory
+                    .list()
+                    .await
+                    .map(|records| {
+                        Arc::new(
+                            records
+                                .into_iter()
+                                .map(|record| record.snapshot)
+                                .collect::<Vec<_>>(),
+                        )
+                    })
+                    .map_err(|error| error.to_string())
+            })
+            .await
     }
 }
 
@@ -379,6 +510,7 @@ pub(crate) fn worker_identity_failure(
 
 /// Claim authority is always derived from the current registered incarnation:
 /// there is no directory-less mode that grants `owner = worker_id`.
+#[derive(Clone)]
 struct ClaimAuthority {
     owner: String,
     lease_ms: u64,
@@ -607,6 +739,10 @@ pub fn dispatch_transport_router_with_service(service: Arc<WorkerDispatchService
             "/v1/worker/dispatch/credential_grant",
             post(credential_grant::credential_grant),
         )
+        .route(
+            awaken_dispatch_contract::WORKER_PERMISSION_EVALUATE_PATH,
+            post(evaluate_worker_permission),
+        )
         .route("/v1/worker/dispatch/settle", post(settle))
         .route(
             "/v1/worker/dispatch/stream",
@@ -727,6 +863,36 @@ pub fn dispatch_transport_router_with_service(service: Arc<WorkerDispatchService
         .with_state(service)
 }
 
+async fn evaluate_worker_permission(
+    State(service): State<Arc<WorkerDispatchService>>,
+    Extension(_worker): Extension<VerifiedWorkerContext>,
+    Json(request): Json<awaken_dispatch_contract::WorkerPermissionEvalRequest>,
+) -> (StatusCode, Json<Value>) {
+    let Some(evaluator) = &service.permission_evaluator else {
+        return (
+            StatusCode::OK,
+            Json(
+                serde_json::to_value(awaken_dispatch_contract::WorkerPermissionEvalResponse {
+                    decision: None,
+                    process_bound: true,
+                    remote_required: false,
+                })
+                .unwrap_or_else(|_| json!({ "process_bound": true, "remote_required": false })),
+            ),
+        );
+    };
+    match evaluator.evaluate(request).await {
+        Ok(response) => (
+            StatusCode::OK,
+            Json(serde_json::to_value(response).unwrap_or_else(|_| json!({}))),
+        ),
+        Err(error) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": error })),
+        ),
+    }
+}
+
 pub fn respond(result: Result<Value, ApplicationError>) -> (StatusCode, Json<Value>) {
     match result {
         Ok(value) => (StatusCode::OK, Json(value)),
@@ -781,7 +947,17 @@ impl From<awaken_runtime_contract::runs::RunError> for RealizationHttpError {
 fn respond_realization(result: Result<Value, RealizationHttpError>) -> (StatusCode, Json<Value>) {
     match result {
         Ok(value) => (StatusCode::OK, Json(value)),
-        Err(RealizationHttpError::Boundary(error)) => respond(Err(error)),
+        Err(RealizationHttpError::Boundary(error)) => {
+            let (status, body) = respond(Err(error));
+            if status.is_server_error() {
+                tracing::warn!(
+                    status = status.as_u16(),
+                    error_reason = %body.0,
+                    "worker realization boundary returned server error"
+                );
+            }
+            (status, body)
+        }
         Err(RealizationHttpError::Binding(error)) => {
             let status = match error.kind {
                 awaken_runtime_contract::runs::RunErrorKind::BadRequest => StatusCode::BAD_REQUEST,
@@ -793,6 +969,14 @@ fn respond_realization(result: Result<Value, RealizationHttpError>) -> (StatusCo
                 }
                 awaken_runtime_contract::runs::RunErrorKind::Conflict => StatusCode::CONFLICT,
             };
+            if status.is_server_error() {
+                tracing::warn!(
+                    status = status.as_u16(),
+                    error_code = %error.code,
+                    error_reason = %error.message,
+                    "worker realization binding returned server error"
+                );
+            }
             (
                 status,
                 Json(json!({ "error": error.message, "code": error.code })),
@@ -811,6 +995,13 @@ fn respond_realization(result: Result<Value, RealizationHttpError>) -> (StatusCo
                 SessionRealizationControlFailure::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
                 SessionRealizationControlFailure::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             };
+            if status.is_server_error() {
+                tracing::warn!(
+                    status = status.as_u16(),
+                    error_reason = %error,
+                    "worker realization control returned server error"
+                );
+            }
             (
                 status,
                 Json(json!({
@@ -839,6 +1030,7 @@ async fn bind_claimed_session_work_authority(
         return Ok(None);
     };
     if !claimed_run.request.requires_session_work_authority() {
+        attach_claim_piggyback(service, authority, claimed_run).await;
         return Ok(claimed);
     }
     let session_id = claimed_run.request.session_thread_id().0.as_str();
@@ -882,7 +1074,172 @@ async fn bind_claimed_session_work_authority(
         }
     };
     claimed_run.session_work_authority = Some(receipt);
+    attach_claim_piggyback(service, authority, claimed_run).await;
     Ok(claimed)
+}
+
+/// Best-effort piggyback of initial recovery snapshot and frozen Session
+/// realization directive inside the `Claimed` response. Works identically for
+/// single-node SQLite/Memory and distributed PostgreSQL/Object deployments so
+/// Workers skip redundant `/v1/worker/dispatch/claim_is_current`,
+/// `/v1/worker/session/resume`, and `/v1/worker/recovery/snapshot` RPCs on the
+/// hot path. Any unavailable/contested case leaves the field `None` so the
+/// Worker transparently falls back to the explicit RPCs.
+async fn attach_claim_piggyback(
+    service: &WorkerDispatchService,
+    authority: &ClaimAuthority,
+    claimed_run: &mut awaken_dispatch::Claimed,
+) {
+    if claimed_run.cancellation_requested || claimed_run.session_activity_admission_required {
+        return;
+    }
+    let claim = RunClaim::from(&claimed_run.lease);
+    let session_id = claimed_run.request.session_thread_id().0.clone();
+    let registry_expiry = authority.snapshot.expires_at_ms;
+    let realization_expiry = authority
+        .now_ms
+        .saturating_add(authority.lease_ms)
+        .min(registry_expiry);
+    let make_resume_command =
+        |receipt: &awaken_session_application_contract::SessionWorkAuthorityReceipt| {
+            crate::WorkerSessionResumeCommand {
+                claim: claim.clone(),
+                session_id: awaken_session_types::SessionId::from(&session_id),
+                work_authority: Some(receipt.clone()),
+                continuation: None,
+                target: awaken_session_execution_contract::SessionRealizationTarget {
+                    owner: authority.snapshot.identity.worker_id.clone(),
+                    runtime_incarnation: authority.owner.clone(),
+                    lease_expires_at_unix_ms: realization_expiry,
+                    // Never forcibly reassign an existing lease during claim piggyback:
+                    // fresh Sessions assign epoch 1, warm Sessions on the same incarnation
+                    // reuse their live lease with zero write, and contested leases fall
+                    // back cleanly to explicit `/v1/worker/session/resume`.
+                    reassign_existing_lease: false,
+                },
+                registry_expires_at_unix_ms: registry_expiry,
+            }
+        };
+
+    if let crate::WorkerClaimPersistence::Postgres {
+        checkpoints,
+        sessions,
+        ..
+    } = &service.claim_persistence
+    {
+        if claimed_run.sandbox.is_some()
+            && let Ok(awaken_agent_contract::thread::read::recovery::LoadedRunRecovery::Full {
+                snapshot,
+                prefix,
+            }) = checkpoints
+                .load_recovery(&claim, claimed_run.session_work_authority.as_ref(), None)
+                .await
+        {
+            claimed_run.initial_recovery_snapshot =
+                Some(awaken_dispatch_contract::ClaimedRecoverySnapshot { snapshot, prefix });
+        }
+        if claimed_run.sandbox.is_some()
+            && let Some(receipt) = claimed_run.session_work_authority.as_ref()
+        {
+            let command = make_resume_command(receipt);
+            if let Ok(Some(realization)) = sessions
+                .resume(command, service.session_control.as_ref())
+                .await
+                && receipt.binds_realization(
+                    &session_id,
+                    &realization.authority.lease.runtime_incarnation,
+                    realization.projection.baseline.environment.self_hosted,
+                    &realization.projection.baseline.environment.environment_id,
+                )
+            {
+                claimed_run.initial_session_directive = serde_json::to_value(&realization).ok();
+            }
+        }
+        return;
+    }
+
+    let Ok(Some(mut guard)) = service.dispatch.acquire_commit_authority(&claim).await else {
+        return;
+    };
+    if !guard.is_live_at(authority.now_ms) || guard.request().run_id() != &claim.run_id {
+        let _ = claimed_preparation::release(guard).await;
+        return;
+    }
+    let dispatch = guard.request().clone();
+    // 1. Piggyback recovery snapshot (read-only) only for warm Sessions
+    //    (`sandbox.is_some()`), preserving exact work-epoch recovery isolation
+    //    on cold claims before preparation completes.
+    let loaded_recovery = if claimed_run.sandbox.is_none() {
+        None
+    } else if let crate::WorkerClaimPersistence::Object(persistence) = &service.claim_persistence {
+        persistence
+            .checkpoints
+            .load_recovery(&claim, claimed_run.session_work_authority.as_ref(), None)
+            .await
+            .ok()
+    } else if let Ok(source) = service.recovery.clone().prepare_claimed_recovery(&guard) {
+        source
+            .load_recovery(
+                dispatch.session_thread_id(),
+                dispatch.thread_id(),
+                dispatch.run_id(),
+                None,
+            )
+            .await
+            .ok()
+    } else {
+        None
+    };
+    if let Some(awaken_agent_contract::thread::read::recovery::LoadedRunRecovery::Full {
+        snapshot,
+        prefix,
+    }) = loaded_recovery
+    {
+        claimed_run.initial_recovery_snapshot =
+            Some(awaken_dispatch_contract::ClaimedRecoverySnapshot { snapshot, prefix });
+    }
+    // 2. Piggyback frozen Session realization directive ONLY for warm Sessions
+    // (`sandbox.is_some()`), where initial preparation is already complete and
+    // `reassign_existing_lease: false` hits the read-only `Reuse` fast path
+    // without racing `session_preparation_claim_next` or holding `dispatch.db`
+    // across a fresh `sessions.db` write.
+    if claimed_run.sandbox.is_some()
+        && let Some(receipt) = claimed_run.session_work_authority.as_ref()
+    {
+        let command = make_resume_command(receipt);
+        if let Ok(expected_resources) = command.resources_for(guard.request())
+            && claimed_preparation::require_worker_claimed_preparation(
+                guard.observation(),
+                &claim,
+                receipt,
+                service.clock.now_ms(),
+            )
+            .is_ok()
+            && let Ok(realization) = claimed_preparation::begin(
+                service.session_control.as_ref(),
+                &mut guard,
+                &claim,
+                receipt,
+                service.clock.as_ref(),
+                awaken_session_execution_contract::BeginSessionRealization {
+                    session_id: command.session_id.clone(),
+                    expected_resources,
+                    target: command.target.clone(),
+                },
+            )
+            .await
+            && receipt.binds_realization(
+                &session_id,
+                &realization.authority.lease.runtime_incarnation,
+                realization.projection.baseline.environment.self_hosted,
+                &realization.projection.baseline.environment.environment_id,
+            )
+            && guard.is_live_at(service.clock.now_ms())
+        {
+            claimed_run.initial_session_directive = serde_json::to_value(&realization).ok();
+        }
+    }
+    let _ = claimed_preparation::release(guard).await;
 }
 
 async fn claim_is_current(
@@ -898,18 +1255,18 @@ async fn claim_is_current(
                 "authenticated worker does not own the claim",
             ));
         }
-        let guard = service
+        let observation = service
             .dispatch
-            .acquire_commit_authority(&request.claim)
+            .observe_commit_epoch(&request.claim)
             .await
             .map_err(|error| ApplicationError::internal(error.to_string()))?;
-        let Some(guard) = guard else {
+        let Some(observation) = observation else {
             return Ok(json!({ "current": false }));
         };
-        if !guard.is_live_at(authority.now_ms) {
+        if !observation.is_live_at(authority.now_ms) {
             return Ok(json!({ "current": false }));
         }
-        let dispatch = guard.request();
+        let dispatch = &observation.request;
         if dispatch.run_id() != &request.claim.run_id {
             return Err(ApplicationError::invalid(
                 "guarded dispatch does not match the claim",
@@ -1421,20 +1778,17 @@ async fn settle(
         };
         let authorized = service
             .dispatch
-            .acquire_commit_authority(&claim)
+            .observe_commit_epoch(&claim)
             .await
             .map_err(|error| {
                 RealizationHttpError::from(ApplicationError::internal(error.to_string()))
             })?;
-        let Some(guard) = authorized else {
+        let Some(observation) = authorized else {
             return Ok(json!({ "settled": false }));
         };
         // No observer, Memory extraction, or Work release may run merely
         // because logical Ended truth exists while a predecessor still runs.
-        if !guard.permits_settlement() {
-            guard.release().await.map_err(|error| {
-                RealizationHttpError::from(ApplicationError::unavailable(error))
-            })?;
+        if !observation.permits_settlement() {
             // A committed-terminal recovery claim never re-enters physical
             // admission. Give it the same independent predecessor-stop
             // progression as a blocked begin, then require the ordinary settle
@@ -1448,19 +1802,13 @@ async fn settle(
             );
             return Ok(json!({ "settled": false }));
         }
-        let dispatch = guard.request().clone();
+        let dispatch = observation.request;
         let thread_id = dispatch.thread_id().clone();
         let session_thread_id = dispatch.session_thread_id().clone();
         let owns_session_work = thread_id == session_thread_id;
         let terminal_observer = (request.outcome == awaken_dispatch::DispatchOutcome::Done)
             .then_some(&service.terminal_observer);
         let coordinated_dispatch = dispatch.session_activity_epoch.is_some();
-        // A recovery read may borrow Dispatch's PostgreSQL pool. Release the
-        // first exact slot observation before calling the selected read owner,
-        // then revalidate this same original dispatch before any observer runs.
-        guard.release().await.map_err(|error| {
-            RealizationHttpError::from(ApplicationError::unavailable(error))
-        })?;
         let recovery = match &service.claim_persistence {
             crate::WorkerClaimPersistence::Independent | crate::WorkerClaimPersistence::Object(_) => service
                 .recovery
@@ -1507,9 +1855,9 @@ async fn settle(
             None => None,
         };
 
-        let Some(guard) = service
+        let Some(rechecked) = service
             .dispatch
-            .acquire_commit_authority(&claim)
+            .observe_commit_epoch(&claim)
             .await
             .map_err(|error| {
                 RealizationHttpError::from(ApplicationError::internal(error.to_string()))
@@ -1517,16 +1865,10 @@ async fn settle(
         else {
             return Ok(json!({ "settled": false }));
         };
-        if !guard.request().same_original_dispatch(&dispatch) {
-            guard.release().await.map_err(|error| {
-                RealizationHttpError::from(ApplicationError::unavailable(error))
-            })?;
+        if !rechecked.request.same_original_dispatch(&dispatch) {
             return Ok(json!({ "settled": false }));
         }
-        if !guard.permits_settlement() {
-            guard.release().await.map_err(|error| {
-                RealizationHttpError::from(ApplicationError::unavailable(error))
-            })?;
+        if !rechecked.permits_settlement() {
             let observation = observe_expired_predecessor(&service, &claim, authority.lease_ms)
                 .await
                 .map_err(RealizationHttpError::from)?;
@@ -1536,13 +1878,7 @@ async fn settle(
             );
             return Ok(json!({ "settled": false }));
         }
-        let cancellation_requested = guard.cancellation_requested();
-        // The exact/idempotent terminal observer may call Session/Dispatch again.
-        // It must run without either Dispatch guard; the final settlement CAS
-        // still rejects a superseding epoch and Ended truth cannot restart a Run.
-        guard.release().await.map_err(|error| {
-            RealizationHttpError::from(ApplicationError::unavailable(error))
-        })?;
+        let cancellation_requested = rechecked.cancellation_requested;
         if let Some(observer) = terminal_observer {
             let committed_state = committed_state.as_ref().ok_or_else(|| {
                 RealizationHttpError::from(ApplicationError::invalid(
@@ -1831,6 +2167,172 @@ mod application_response_tests {
                 "{rule} exact one-field error"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn directory_list_flight_coalesces_concurrent_callers_and_recovers_on_leader_cancel() {
+        // Decision table M4-1 / M4-2 / M4-3:
+        // C1: 16 concurrent callers arrive while Leader blocks on a gate -> E1: backend called once.
+        // C2: Leader is cancelled/dropped while 4 Followers wait -> E2: a Follower promotes to Leader
+        //     and all 4 complete without hanging.
+        // C3: Stale Leader 1 guard drops after Leader 2 installed generation 2 -> E3: Leader 2 slot
+        //     remains intact.
+        use super::{DirectoryFlightGuard, DirectoryListFlight};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::Notify;
+
+        let flight = Arc::new(DirectoryListFlight::default());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+
+        // M4-1: 16 concurrent callers collapse to 1 backend fetch.
+        let leader = {
+            let flight = Arc::clone(&flight);
+            let calls = Arc::clone(&calls);
+            let entered = Arc::clone(&entered);
+            let release = Arc::clone(&release);
+            tokio::spawn(async move {
+                flight
+                    .run(|| {
+                        let calls = Arc::clone(&calls);
+                        let entered = Arc::clone(&entered);
+                        let release = Arc::clone(&release);
+                        async move {
+                            calls.fetch_add(1, Ordering::SeqCst);
+                            entered.notify_one();
+                            tokio::time::timeout(
+                                std::time::Duration::from_secs(5),
+                                release.notified(),
+                            )
+                            .await
+                            .expect("M4-1 release signal");
+                            Ok(Arc::new(Vec::new()))
+                        }
+                    })
+                    .await
+            })
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
+            .await
+            .expect("M4-1 leader entered");
+        let mut handles = Vec::with_capacity(15);
+        for _ in 0..15 {
+            let flight = Arc::clone(&flight);
+            let calls = Arc::clone(&calls);
+            handles.push(tokio::spawn(async move {
+                flight
+                    .run(|| {
+                        let calls = Arc::clone(&calls);
+                        async move {
+                            calls.fetch_add(1, Ordering::SeqCst);
+                            Ok(Arc::new(Vec::new()))
+                        }
+                    })
+                    .await
+            }));
+        }
+        // On current-thread #[tokio::test], yielding polls all 15 followers
+        // until they park on the Leader's watch::Receiver.
+        for _ in 0..32 {
+            tokio::task::yield_now().await;
+        }
+        release.notify_waiters();
+        assert!(leader.await.unwrap().is_ok(), "M4-1 leader");
+        for h in handles {
+            assert!(h.await.unwrap().is_ok(), "M4-1 follower");
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "M4-1 single backend call");
+
+        // M4-2: Leader cancelled mid-flight while 4 Followers wait -> Followers promote cleanly.
+        let cancel_calls = Arc::new(AtomicUsize::new(0));
+        let cancel_entered = Arc::new(Notify::new());
+        let never_release = Arc::new(Notify::new());
+        let doomed = {
+            let flight = Arc::clone(&flight);
+            let cancel_calls = Arc::clone(&cancel_calls);
+            let cancel_entered = Arc::clone(&cancel_entered);
+            let never_release = Arc::clone(&never_release);
+            tokio::spawn(async move {
+                flight
+                    .run(|| {
+                        let cancel_calls = Arc::clone(&cancel_calls);
+                        let cancel_entered = Arc::clone(&cancel_entered);
+                        let never_release = Arc::clone(&never_release);
+                        async move {
+                            cancel_calls.fetch_add(1, Ordering::SeqCst);
+                            cancel_entered.notify_one();
+                            let _ = tokio::time::timeout(
+                                std::time::Duration::from_secs(5),
+                                never_release.notified(),
+                            )
+                            .await;
+                            Ok(Arc::new(Vec::new()))
+                        }
+                    })
+                    .await
+            })
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), cancel_entered.notified())
+            .await
+            .expect("M4-2 doomed leader entered");
+        let mut followers = Vec::with_capacity(4);
+        for _ in 0..4 {
+            let flight = Arc::clone(&flight);
+            let cancel_calls = Arc::clone(&cancel_calls);
+            followers.push(tokio::spawn(async move {
+                flight
+                    .run(|| {
+                        let cancel_calls = Arc::clone(&cancel_calls);
+                        async move {
+                            cancel_calls.fetch_add(1, Ordering::SeqCst);
+                            Ok(Arc::new(Vec::new()))
+                        }
+                    })
+                    .await
+            }));
+        }
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        doomed.abort();
+        let _ = doomed.await;
+        for f in followers {
+            let result = tokio::time::timeout(std::time::Duration::from_secs(2), f)
+                .await
+                .expect("M4-2 follower must not hang after leader cancel")
+                .expect("M4-2 join");
+            assert!(result.is_ok(), "M4-2 promoted follower succeeds");
+        }
+        assert!(
+            cancel_calls.load(Ordering::SeqCst) >= 2,
+            "M4-2 replacement leader executed"
+        );
+
+        // M4-3: Generation guard prevents stale Leader 1 drop from clearing Leader 2 slot.
+        let guard_flight = DirectoryListFlight::default();
+        let (_tx2, rx2) = tokio::sync::watch::channel(None);
+        {
+            let mut st = guard_flight.state.lock();
+            st.next_generation = 2;
+            st.in_flight = Some((2, rx2));
+        }
+        let stale_guard = DirectoryFlightGuard {
+            flight: &guard_flight,
+            generation: 1,
+        };
+        drop(stale_guard);
+        assert_eq!(
+            guard_flight
+                .state
+                .lock()
+                .in_flight
+                .as_ref()
+                .map(|(g, _)| *g),
+            Some(2),
+            "M4-3 stale guard drop must not clear generation 2"
+        );
     }
 }
 

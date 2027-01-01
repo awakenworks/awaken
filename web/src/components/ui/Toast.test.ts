@@ -1,13 +1,13 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import type { ToastRequest } from "@awaken/ui";
+import type { ToastRequest } from "@awaken/ui/core";
 import { beforeEach, expect, test, vi } from "vitest";
 import { ApiClientError } from "../../lib/api/client";
 import { ToastProvider, useToast } from "./Toast";
 
 const fixture = vi.hoisted(() => ({ requests: [] as ToastRequest[], dismissed: [] as number[] }));
-vi.mock("@awaken/ui", async importOriginal => {
-  const actual = await importOriginal<typeof import("@awaken/ui")>();
+vi.mock("@awaken/ui/core", async importOriginal => {
+  const actual = await importOriginal<typeof import("@awaken/ui/core")>();
   return { ...actual, useToast: () => ({
     push: (request: ToastRequest) => { fixture.requests.push(request); return fixture.requests.length; },
     dismiss: (id: number) => { fixture.dismissed.push(id); },
@@ -52,13 +52,14 @@ test("new protocol feedback replaces the shared error handle without accumulatin
   expect(fixture.requests[2]).toMatchObject({ tone: "success", message: "Success feedback", duration: 3200 });
 });
 
-test.each(["ok", "info", "err"] as const)("authored %s strings keep their original notification semantics", tone => {
-  // T3 already-localized authored string -> exact existing message/tone and
-  // finite lifetime. No classifier guesses an HTTP status from display text.
+test.each(["ok", "info", "err"] as const)("authored %s strings keep their original notification semantics with dedupeKey", tone => {
+  // T3 already-localized authored string -> exact existing message/tone,
+  // finite lifetime, and stable dedupeKey for in-place coalescing.
   function Probe() { useToast()[tone]("Authored message"); return null; }
   renderToStaticMarkup(createElement(ToastProvider, { children: createElement(Probe) }));
   expect(fixture.requests).toEqual([{
     message: "Authored message", tone: tone === "ok" ? "success" : tone === "err" ? "error" : "info",
     duration: tone === "err" ? 6000 : 3200,
+    dedupeKey: `${tone}:Authored message`,
   }]);
 });

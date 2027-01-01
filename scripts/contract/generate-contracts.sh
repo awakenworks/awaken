@@ -15,6 +15,8 @@ repo_root="$(cd "$(dirname "$0")/../.." && pwd)"
 out_dir="$repo_root/contracts"
 schema_json="$out_dir/model-schemas.generated.json"
 openapi_json="$out_dir/openapi.generated.json"
+app_backend_openapi_json="$out_dir/openapi.app-backend.generated.json"
+browser_client_openapi_json="$out_dir/openapi.browser-client.generated.json"
 ts_out="$out_dir/model-config.d.ts"
 
 # `--check` was matched with a bare test and every other argument ignored, so a
@@ -45,6 +47,10 @@ cargo run --locked -q -p awaken-admin-config-api --features schema --example exp
     > "$tmp/schemas.json"
 cargo run --locked -q -p awaken-admin-config-api --features schema --example export_openapi \
     > "$tmp/openapi.generated.json"
+cargo run --locked -q -p awaken-admin-config-api --features schema --example export_openapi -- --surface=app-backend \
+    > "$tmp/openapi.app-backend.generated.json"
+cargo run --locked -q -p awaken-admin-config-api --features schema --example export_openapi -- --surface=browser-client \
+    > "$tmp/openapi.browser-client.generated.json"
 cargo run --locked -q -p awaken-protocol-managed --features schema --example export_managed_schemas \
     > "$tmp/managed-agents.schemas.json"
 
@@ -156,6 +162,10 @@ if [ "$check" = 1 ]; then
         || { echo "✗ $schema_json is stale — run scripts/contract/generate-contracts.sh"; exit 1; }
     diff -u "$openapi_json" "$tmp/openapi.generated.json" >/dev/null \
         || { echo "✗ $openapi_json is stale — run scripts/contract/generate-contracts.sh"; exit 1; }
+    diff -u "$app_backend_openapi_json" "$tmp/openapi.app-backend.generated.json" >/dev/null \
+        || { echo "✗ $app_backend_openapi_json is stale — run scripts/contract/generate-contracts.sh"; exit 1; }
+    diff -u "$browser_client_openapi_json" "$tmp/openapi.browser-client.generated.json" >/dev/null \
+        || { echo "✗ $browser_client_openapi_json is stale — run scripts/contract/generate-contracts.sh"; exit 1; }
     diff -u "$ts_out" "$tmp/final.d.ts" >/dev/null \
         || { echo "✗ $ts_out is stale — run scripts/contract/generate-contracts.sh"; exit 1; }
     diff -u "$model_selection_ts" "$tmp/model-selection.generated.d.ts" >/dev/null \
@@ -167,6 +177,8 @@ if [ "$check" = 1 ]; then
 else
     cp "$tmp/schemas.json" "$schema_json"
     cp "$tmp/openapi.generated.json" "$openapi_json"
+    cp "$tmp/openapi.app-backend.generated.json" "$app_backend_openapi_json"
+    cp "$tmp/openapi.browser-client.generated.json" "$browser_client_openapi_json"
     cp "$tmp/final.d.ts" "$ts_out"
     cp "$tmp/model-selection.generated.d.ts" "$model_selection_ts"
     cp "$tmp/managed-agents.schemas.json" "$managed_agents_json"

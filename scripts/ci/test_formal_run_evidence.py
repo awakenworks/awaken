@@ -1288,20 +1288,25 @@ class EvidenceTests(unittest.TestCase):
             validate_record(passed, windows, 110)
 
     def test_scoped_formal_evidence_requires_complete_partition_and_merges_cleanly(self):
-        # S1 partial kani, tla, tla-1, or tla-2 record alone is rejected by validate_record.
-        # S2 merging complete {kani, tla} OR {kani, tla-1, tla-2} bound to the same commit
-        #    produces a canonical full-scope record that passes validate_record.
+        # S1 partial kani, kani-1, kani-2, tla, tla-1, or tla-2 record alone is rejected by validate_record.
+        # S2 merging any complete partition ({kani, tla}, {kani, tla-1, tla-2},
+        #    {kani-1, kani-2, tla}, or {kani-1, kani-2, tla-1, tla-2}) bound to the
+        #    same commit produces a canonical full-scope record that passes validate_record.
         # S3 missing/duplicate/mixed scope, mismatched source/selection/toolchain, or
         #    non-passed/non-strict record is rejected by merge_scoped_records.
         kani = finish_record(begin_record(self.root, True, 100, FULL_SELECTION, scope="kani"), self.root, False, 140)
+        kani1 = finish_record(begin_record(self.root, True, 102, FULL_SELECTION, scope="kani-1"), self.root, False, 138)
+        kani2 = finish_record(begin_record(self.root, True, 104, FULL_SELECTION, scope="kani-2"), self.root, False, 142)
         tla = finish_record(begin_record(self.root, True, 110, FULL_SELECTION, scope="tla"), self.root, False, 150)
         tla1 = finish_record(begin_record(self.root, True, 105, FULL_SELECTION, scope="tla-1"), self.root, False, 145)
         tla2 = finish_record(begin_record(self.root, True, 115, FULL_SELECTION, scope="tla-2"), self.root, False, 155)
         self.assertEqual(kani["scope"], "kani")
+        self.assertEqual(kani1["scope"], "kani-1")
+        self.assertEqual(kani2["scope"], "kani-2")
         self.assertEqual(tla["scope"], "tla")
         self.assertEqual(tla1["scope"], "tla-1")
         self.assertEqual(tla2["scope"], "tla-2")
-        for partial in (kani, tla, tla1, tla2):
+        for partial in (kani, kani1, kani2, tla, tla1, tla2):
             with self.assertRaisesRegex(ValueError, "partial scope"):
                 validate_record(partial, self.root, 160)
 
@@ -1322,12 +1327,41 @@ class EvidenceTests(unittest.TestCase):
         )
         validate_record(merged_sharded, self.root, 160)
 
+        merged_kani_sharded = merge_scoped_records([kani1, kani2, tla], self.root)
+        self.assertNotIn("scope", merged_kani_sharded)
+        self.assertEqual(merged_kani_sharded["started_at_unix"], 102)
+        self.assertEqual(merged_kani_sharded["finished_at_unix"], 150)
+        self.assertEqual(
+            merged_kani_sharded["constituent_runs"],
+            {"kani-1": kani1["run_id"], "kani-2": kani2["run_id"], "tla": tla["run_id"]},
+        )
+        validate_record(merged_kani_sharded, self.root, 160)
+
+        merged_four_way = merge_scoped_records([kani1, kani2, tla1, tla2], self.root)
+        self.assertNotIn("scope", merged_four_way)
+        self.assertEqual(merged_four_way["started_at_unix"], 102)
+        self.assertEqual(merged_four_way["finished_at_unix"], 155)
+        self.assertEqual(
+            merged_four_way["constituent_runs"],
+            {
+                "kani-1": kani1["run_id"],
+                "kani-2": kani2["run_id"],
+                "tla-1": tla1["run_id"],
+                "tla-2": tla2["run_id"],
+            },
+        )
+        validate_record(merged_four_way, self.root, 160)
+
         with self.assertRaisesRegex(ValueError, "complete partition"):
             merge_scoped_records([kani], self.root)
         with self.assertRaisesRegex(ValueError, "complete partition"):
             merge_scoped_records([kani, tla1], self.root)
         with self.assertRaisesRegex(ValueError, "complete partition"):
             merge_scoped_records([kani, tla, tla1], self.root)
+        with self.assertRaisesRegex(ValueError, "complete partition"):
+            merge_scoped_records([kani1, tla1, tla2], self.root)
+        with self.assertRaisesRegex(ValueError, "complete partition"):
+            merge_scoped_records([kani, kani1, tla1, tla2], self.root)
         with self.assertRaisesRegex(ValueError, "duplicate formal scope"):
             merge_scoped_records([kani, kani], self.root)
         with self.assertRaisesRegex(ValueError, "mismatch on selection"):
@@ -1342,6 +1376,12 @@ class EvidenceTests(unittest.TestCase):
                 self.root, False, 155,
             )
             merge_scoped_records([kani, tla1, pr_tla2], self.root)
+        with self.assertRaisesRegex(ValueError, "mismatch on selection"):
+            pr_kani2 = finish_record(
+                begin_record(self.root, True, 104, {"tier": "pr", "affected_base": None}, scope="kani-2"),
+                self.root, False, 142,
+            )
+            merge_scoped_records([kani1, pr_kani2, tla1, tla2], self.root)
         with self.assertRaisesRegex(ValueError, "commit mismatch"):
             merge_scoped_records([kani, tla], self.root, expected_commit="0" * 40)
         with self.assertRaisesRegex(ValueError, "not a completed strict run"):

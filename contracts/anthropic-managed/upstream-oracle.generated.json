@@ -126,7 +126,7 @@
       "version": "0.121.0"
     },
     {
-      "declaration_file_count": 74,
+      "declaration_file_count": 73,
       "id": "current",
       "managed_export_count": 32,
       "managed_export_fingerprint": "ccaa28658729c9ccab5ec52398847d0ea6cb8101381fe570899373b333d1c49d",
@@ -134,14 +134,14 @@
       "only_in_current": [],
       "operation_fingerprint": "cc107bce78d72ece5f836882d619b1700c82dfa6ed396426d011839b39f30655",
       "role": "current_oracle",
-      "runtime_file_count": 145,
-      "runtime_fingerprint": "3f7f4c2c6c02e41874658c32d448c2095483b49fe3279656794db9dada2e833d",
-      "type_fingerprint": "78bf695ffe9d2772f87df872c837292c060fac09b126b06dc503d0101a234383",
-      "version": "1.18.0"
+      "runtime_file_count": 157,
+      "runtime_fingerprint": "ffd22a586cd939441500a91f6456646f9f2945577a8b8599a5bb21abde6613ff",
+      "type_fingerprint": "9d89f6a201f34a76672f56b4524f6fd480a2e814c1e7da4cec2cc00afeb3a14a",
+      "version": "1.25.0"
     }
   ],
   "current": {
-    "declaration_file_count": 74,
+    "declaration_file_count": 73,
     "declared_types": [
       "AbstractPage",
       "AccumulatedEvent",
@@ -374,6 +374,7 @@
       "BetaManagedAgentsFileImageSource",
       "BetaManagedAgentsFileNotFoundDeploymentPausedReasonError",
       "BetaManagedAgentsFileNotFoundDeploymentPausedReasonErrorObject",
+      "BetaManagedAgentsFileNotFoundErrorObject",
       "BetaManagedAgentsFileNotFoundRunError",
       "BetaManagedAgentsFileNotFoundRunErrorObject",
       "BetaManagedAgentsFileResource",
@@ -389,6 +390,7 @@
       "BetaManagedAgentsGrepToolConfig",
       "BetaManagedAgentsGrepToolConfigParams",
       "BetaManagedAgentsImageBlock",
+      "BetaManagedAgentsImageDimensionsTooLargeErrorObject",
       "BetaManagedAgentsInjectionLocationParams",
       "BetaManagedAgentsInjectionLocationResponse",
       "BetaManagedAgentsInjectionLocationUpdateParams",
@@ -421,6 +423,9 @@
       "BetaManagedAgentsManualTriggerContext",
       "BetaManagedAgentsMaxWorkflowRunsWorkflowRunError",
       "BetaManagedAgentsMaxWorkflowRunsWorkflowRunErrorObject",
+      "BetaManagedAgentsMediaDownloadFailedErrorObject",
+      "BetaManagedAgentsMediaProcessingFailedErrorObject",
+      "BetaManagedAgentsMediaRejectedErrorObject",
       "BetaManagedAgentsMemory",
       "BetaManagedAgentsMemoryListItem",
       "BetaManagedAgentsMemoryListItemsPageCursor",
@@ -530,6 +535,12 @@
       "BetaManagedAgentsSessionActor",
       "BetaManagedAgentsSessionAgent",
       "BetaManagedAgentsSessionAgentUpdate",
+      "BetaManagedAgentsSessionAsyncTools",
+      "BetaManagedAgentsSessionAsyncToolsDisabled",
+      "BetaManagedAgentsSessionAsyncToolsDisabledParams",
+      "BetaManagedAgentsSessionAsyncToolsEnabled",
+      "BetaManagedAgentsSessionAsyncToolsEnabledParams",
+      "BetaManagedAgentsSessionAsyncToolsParams",
       "BetaManagedAgentsSessionBudgetReached",
       "BetaManagedAgentsSessionCreationRejectedRunError",
       "BetaManagedAgentsSessionCreationRejectedRunErrorObject",
@@ -829,7 +840,6 @@
       "Credentials",
       "DEFAULT_MEMORY_SYNC_INTERVAL_MS",
       "DELETE_CORROBORATION_MS",
-      "DIR_CREATE_MODE",
       "DataControlRetrieveParams",
       "DataControlUpdateParams",
       "DataControls",
@@ -874,7 +884,6 @@
       "EventSendParams",
       "EventStreamParams",
       "Events",
-      "FILE_CREATE_MODE",
       "FileDeleteParams",
       "FileDownloadParams",
       "FileExpiredError",
@@ -1046,8 +1055,6 @@
       "WorkStopParams",
       "WorkUpdateParams",
       "accumulateManagedAgentsEvent",
-      "assertOnlyPlainEntries",
-      "atomicWriteFile",
       "backoff",
       "betaAgentToolset20260401",
       "betaBashTool",
@@ -1058,16 +1065,8 @@
       "betaWriteTool",
       "betaZodOutputFormat",
       "betaZodTool",
-      "canonicalize",
       "checkMemorySyncInterval",
-      "classifyArchiveListing",
-      "confineToRoot",
-      "containingRoot",
-      "errnoCode",
       "extractSkillArchive",
-      "fsErrorMessage",
-      "isWithin",
-      "isWithinAnyCase",
       "resolvePath",
       "setupSkills"
     ],
@@ -2275,10 +2274,10 @@
       }
     ],
     "role": "current_oracle",
-    "runtime_file_count": 145,
-    "runtime_fingerprint": "3f7f4c2c6c02e41874658c32d448c2095483b49fe3279656794db9dada2e833d",
-    "type_fingerprint": "78bf695ffe9d2772f87df872c837292c060fac09b126b06dc503d0101a234383",
-    "version": "1.18.0",
+    "runtime_file_count": 157,
+    "runtime_fingerprint": "ffd22a586cd939441500a91f6456646f9f2945577a8b8599a5bb21abde6613ff",
+    "type_fingerprint": "9d89f6a201f34a76672f56b4524f6fd480a2e814c1e7da4cec2cc00afeb3a14a",
+    "version": "1.25.0",
     "wire_contract": {
       "events": {
         "inbound": [
@@ -2340,7 +2339,56 @@
         ],
         "shapes": {
           "agent.custom_tool_use": {
+            "nested": {
+              "evaluation": {
+                "always_allow": {
+                  "optional": [],
+                  "required": [
+                    "type"
+                  ]
+                },
+                "always_ask": {
+                  "optional": [],
+                  "required": [
+                    "type"
+                  ]
+                },
+                "auto": {
+                  "nested": {
+                    "evaluated_permission": {
+                      "allow": {
+                        "optional": [],
+                        "required": [
+                          "type"
+                        ]
+                      },
+                      "ask": {
+                        "optional": [],
+                        "required": [
+                          "reason_code",
+                          "type"
+                        ]
+                      },
+                      "deny": {
+                        "optional": [],
+                        "required": [
+                          "reason_code",
+                          "type"
+                        ]
+                      }
+                    }
+                  },
+                  "optional": [],
+                  "required": [
+                    "evaluated_permission",
+                    "type"
+                  ]
+                }
+              }
+            },
             "optional": [
+              "evaluated_permission",
+              "evaluation",
               "session_thread_id"
             ],
             "required": [
@@ -2650,6 +2698,70 @@
                     "vault_id"
                   ]
                 },
+                "file_not_found_error": {
+                  "nested": {
+                    "retry_status": {
+                      "exhausted": {
+                        "optional": [],
+                        "required": [
+                          "type"
+                        ]
+                      },
+                      "retrying": {
+                        "optional": [],
+                        "required": [
+                          "type"
+                        ]
+                      },
+                      "terminal": {
+                        "optional": [],
+                        "required": [
+                          "type"
+                        ]
+                      }
+                    }
+                  },
+                  "optional": [],
+                  "required": [
+                    "content_index",
+                    "event_id",
+                    "message",
+                    "retry_status",
+                    "type"
+                  ]
+                },
+                "image_dimensions_too_large_error": {
+                  "nested": {
+                    "retry_status": {
+                      "exhausted": {
+                        "optional": [],
+                        "required": [
+                          "type"
+                        ]
+                      },
+                      "retrying": {
+                        "optional": [],
+                        "required": [
+                          "type"
+                        ]
+                      },
+                      "terminal": {
+                        "optional": [],
+                        "required": [
+                          "type"
+                        ]
+                      }
+                    }
+                  },
+                  "optional": [],
+                  "required": [
+                    "content_index",
+                    "event_id",
+                    "message",
+                    "retry_status",
+                    "type"
+                  ]
+                },
                 "mcp_authentication_failed_error": {
                   "nested": {
                     "retry_status": {
@@ -2707,6 +2819,102 @@
                   "optional": [],
                   "required": [
                     "mcp_server_name",
+                    "message",
+                    "retry_status",
+                    "type"
+                  ]
+                },
+                "media_download_failed_error": {
+                  "nested": {
+                    "retry_status": {
+                      "exhausted": {
+                        "optional": [],
+                        "required": [
+                          "type"
+                        ]
+                      },
+                      "retrying": {
+                        "optional": [],
+                        "required": [
+                          "type"
+                        ]
+                      },
+                      "terminal": {
+                        "optional": [],
+                        "required": [
+                          "type"
+                        ]
+                      }
+                    }
+                  },
+                  "optional": [],
+                  "required": [
+                    "content_index",
+                    "event_id",
+                    "message",
+                    "retry_status",
+                    "type"
+                  ]
+                },
+                "media_processing_failed_error": {
+                  "nested": {
+                    "retry_status": {
+                      "exhausted": {
+                        "optional": [],
+                        "required": [
+                          "type"
+                        ]
+                      },
+                      "retrying": {
+                        "optional": [],
+                        "required": [
+                          "type"
+                        ]
+                      },
+                      "terminal": {
+                        "optional": [],
+                        "required": [
+                          "type"
+                        ]
+                      }
+                    }
+                  },
+                  "optional": [],
+                  "required": [
+                    "content_index",
+                    "event_id",
+                    "message",
+                    "retry_status",
+                    "type"
+                  ]
+                },
+                "media_rejected_error": {
+                  "nested": {
+                    "retry_status": {
+                      "exhausted": {
+                        "optional": [],
+                        "required": [
+                          "type"
+                        ]
+                      },
+                      "retrying": {
+                        "optional": [],
+                        "required": [
+                          "type"
+                        ]
+                      },
+                      "terminal": {
+                        "optional": [],
+                        "required": [
+                          "type"
+                        ]
+                      }
+                    }
+                  },
+                  "optional": [],
+                  "required": [
+                    "content_index",
+                    "event_id",
                     "message",
                     "retry_status",
                     "type"
@@ -3732,6 +3940,7 @@
         "required": [
           "agent",
           "archived_at",
+          "async_tools",
           "budget",
           "created_at",
           "environment_id",

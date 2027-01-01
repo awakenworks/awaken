@@ -181,6 +181,8 @@ pub struct ColocatedExecutionInputs {
     pub agent_publications: Arc<dyn awaken_runtime_contract::PublishedAgentSnapshotSource>,
     pub capture_sink: Arc<dyn awaken_runtime_contract::CaptureSink>,
     pub capture_policy: awaken_data_governance_contract::CapturePolicySources,
+    pub auto_permission_resolver:
+        Option<Arc<dyn awaken_ext_permission::AutoPermissionEvaluatorResolver>>,
     pub admin_tools: Vec<Arc<dyn RawTool>>,
 }
 

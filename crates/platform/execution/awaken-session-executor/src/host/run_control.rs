@@ -467,11 +467,14 @@ mod durable_cancellation_tests {
         // | D3   | yes           | yes            | no         | BadRequest (not found)  | 0     |
         // | D4   | yes           | yes            | yes        | persisted               | 1     |
         let installed = Arc::new(crate::InstalledSessions::default());
-        let owner: Arc<awaken_dispatch_erasure::AnyCoordinatorDispatch> = Arc::new(
-            awaken_dispatch::open_sqlite_dispatch_store_in_memory(awaken_time::system_clock())
+        let owner: Arc<awaken_dispatch_erasure::AnyCoordinatorDispatch> =
+            Arc::new(
+                awaken_dispatch_store::open_sqlite_dispatch_store_in_memory(
+                    awaken_time::system_clock(),
+                )
                 .await
                 .unwrap(),
-        );
+            );
         let cases: [(&str, bool, bool, bool); 5] = [
             ("D1", false, true, true),
             ("D1", false, false, false),

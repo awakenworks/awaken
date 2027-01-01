@@ -107,7 +107,7 @@ impl ConditionalSessionWorkRelease for PostgresSessionWorkRelease {
             .map_err(DispatchError::unavailable)?;
         let result = async {
             let Some(current) =
-                awaken_dispatch::lock_running_claim_for_commit(&mut tx, claim).await?
+                awaken_dispatch_store::lock_running_claim_for_commit(&mut tx, claim).await?
             else {
                 return Ok(false);
             };

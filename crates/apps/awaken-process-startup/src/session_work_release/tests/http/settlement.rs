@@ -154,6 +154,7 @@ async fn memory_observer(
         memory_extractions: extractions.clone(),
         skill_catalog: None,
         wake: None,
+        worker_directory: None,
         clock: f.clock.clone(),
         default_model: "default/parking-model".into(),
     });

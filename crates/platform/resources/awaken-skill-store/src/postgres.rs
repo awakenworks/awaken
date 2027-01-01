@@ -153,18 +153,40 @@ impl PgSkillStore {
         &self,
         workspace_id: &str,
     ) -> Result<Vec<SkillAggregate>, SkillStoreError> {
-        let rows = sqlx::query("SELECT id, data FROM skill_store_aggregate WHERE workspace_id = $1 ORDER BY id COLLATE \"C\"")
-        .bind(workspace_id)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(storage)?;
+        const PAGE_SIZE: i64 = 32;
+        let mut cursor = String::new();
         let mut aggregates = Vec::new();
-        for row in rows {
-            let id = row.try_get::<String, _>("id").map_err(storage)?;
-            let data = row.try_get::<String, _>("data").map_err(storage)?;
-            let aggregate = decode_aggregate(data.as_bytes(), workspace_id, &id)?;
-            if !aggregate.deleted {
-                aggregates.push(aggregate);
+        loop {
+            // Keyset-paginate on `id COLLATE "C"` so a Workspace with large
+            // Skill version bundles never inflates a pooled `sqlx` `PgStream`
+            // read buffer to tens of MiB in one response.
+            let rows = sqlx::query(
+                "SELECT id, data FROM skill_store_aggregate \
+                 WHERE workspace_id = $1 AND ($2 = '' OR id COLLATE \"C\" > $2 COLLATE \"C\") \
+                 ORDER BY id COLLATE \"C\" \
+                 LIMIT $3",
+            )
+            .bind(workspace_id)
+            .bind(&cursor)
+            .bind(PAGE_SIZE)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(storage)?;
+            let batch_len = rows.len();
+            if batch_len == 0 {
+                break;
+            }
+            for row in rows {
+                let id = row.try_get::<String, _>("id").map_err(storage)?;
+                let data = row.try_get::<String, _>("data").map_err(storage)?;
+                cursor = id.clone();
+                let aggregate = decode_aggregate(data.as_bytes(), workspace_id, &id)?;
+                if !aggregate.deleted {
+                    aggregates.push(aggregate);
+                }
+            }
+            if i64::try_from(batch_len).unwrap_or(i64::MAX) < PAGE_SIZE {
+                break;
             }
         }
         Ok(aggregates)
@@ -275,6 +297,40 @@ impl SkillStore for PgSkillStore {
             .into_iter()
             .map(|aggregate| aggregate.definition)
             .collect())
+    }
+
+    async fn list_active_skill_ids(
+        &self,
+        workspace_id: &str,
+    ) -> Result<Vec<String>, SkillStoreError> {
+        const PAGE_SIZE: i64 = 256;
+        let mut cursor = String::new();
+        let mut ids = Vec::new();
+        loop {
+            let page: Vec<String> = sqlx::query_scalar(
+                "SELECT id FROM skill_store_aggregate \
+                 WHERE workspace_id = $1 \
+                   AND ($2 = '' OR id COLLATE \"C\" > $2 COLLATE \"C\") \
+                   AND COALESCE((data::jsonb->>'deleted')::boolean, false) = false \
+                 ORDER BY id COLLATE \"C\" \
+                 LIMIT $3",
+            )
+            .bind(workspace_id)
+            .bind(&cursor)
+            .bind(PAGE_SIZE)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(storage)?;
+            let batch_len = page.len();
+            if let Some(last) = page.last() {
+                cursor = last.clone();
+            }
+            ids.extend(page);
+            if i64::try_from(batch_len).unwrap_or(i64::MAX) < PAGE_SIZE {
+                break;
+            }
+        }
+        Ok(ids)
     }
 
     async fn snapshot_latest_versions(

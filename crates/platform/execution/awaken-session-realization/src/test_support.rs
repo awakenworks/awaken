@@ -37,6 +37,10 @@ pub fn test_expired_observed_lease(
         remaining_ms: std::num::NonZeroU64::new(1).unwrap(),
     }
     .observed(started);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "synchronous test-support helper intentionally ages a 1ms local proof on the real platform clock"
+    )]
     std::thread::sleep(std::time::Duration::from_millis(2));
     assert!(
         proof

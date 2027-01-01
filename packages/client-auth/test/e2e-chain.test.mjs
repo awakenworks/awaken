@@ -8,6 +8,7 @@ describe("DT-E2E-CHAIN: browser @awaken/client-auth -> BFF @awaken/server -> Awa
     let clockMs = Date.parse("2030-01-01T00:00:00Z");
     const db = new Map(); // userId:threadId -> sessionId
     const awakenCalls = [];
+    let sessionSeq = 0;
     let tokenSeq = 0;
     let activeToken = "";
 
@@ -17,13 +18,25 @@ describe("DT-E2E-CHAIN: browser @awaken/client-auth -> BFF @awaken/server -> Awa
     const awakenFetch = async (url, init) => {
       const parsed = new URL(String(url));
       const auth = new Headers(init?.headers).get("authorization");
-      if (parsed.pathname === "/v1/awaken/client-tokens") {
+      if (parsed.pathname === "/v1/sessions") {
         assert.equal(auth, `Bearer ${serverKey}`);
         const body = JSON.parse(String(init?.body));
-        awakenCalls.push(body);
+        awakenCalls.push({ kind: "create", body });
+        sessionSeq += 1;
+        const sessionId = `sesn_new_${sessionSeq}`;
+        return new Response(
+          JSON.stringify({ id: sessionId, type: "session" }),
+          { status: 201, headers: { "cache-control": "no-store" } },
+        );
+      }
+      const mintMatch = /^\/v1\/awaken\/sessions\/([^/]+)\/tokens$/.exec(parsed.pathname);
+      if (mintMatch) {
+        assert.equal(auth, `Bearer ${serverKey}`);
+        const sessionId = decodeURIComponent(mintMatch[1]);
+        const body = JSON.parse(String(init?.body));
+        awakenCalls.push({ kind: "mint", sessionId, body });
         tokenSeq += 1;
         activeToken = `awaken_aat_${tokenSeq}`;
-        const sessionId = body.session_id ?? `sesn_new_${tokenSeq}`;
         return new Response(
           JSON.stringify({
             id: `aat_${tokenSeq}`,
@@ -88,11 +101,14 @@ describe("DT-E2E-CHAIN: browser @awaken/client-auth -> BFF @awaken/server -> Awa
       fetch: browserFetch,
     });
 
-    // Turn 1: cold start creates Session via BFF + stores mapping in DB
+    // Turn 1: cold start creates Session via canonical POST /v1/sessions + mints token, storing mapping in DB
     const runUrl = await provider.aiSdkUrl();
     assert.equal(runUrl, "https://awaken.test/v1/ai-sdk/threads/chat_e2e/runs");
     assert.equal(db.get("alice:chat_e2e"), "sesn_new_1");
-    assert.equal("create_session" in awakenCalls[0], true);
+    assert.equal(awakenCalls.length, 2);
+    assert.equal(awakenCalls[0].kind, "create");
+    assert.equal(awakenCalls[1].kind, "mint");
+    assert.equal(awakenCalls[1].sessionId, "sesn_new_1");
 
     const turn1 = await provider.authorizedFetch(runUrl, { method: "POST", body: "{}" });
     assert.equal(turn1.status, 200);
@@ -101,15 +117,16 @@ describe("DT-E2E-CHAIN: browser @awaken/client-auth -> BFF @awaken/server -> Awa
     clockMs += 250_000;
     const turn2 = await provider.authorizedFetch(runUrl, { method: "POST", body: "{}" });
     assert.equal(turn2.status, 200);
-    assert.equal(awakenCalls.length, 2);
-    assert.equal(awakenCalls[1].session_id, "sesn_new_1");
-    assert.equal("create_session" in awakenCalls[1], false);
+    assert.equal(awakenCalls.length, 3);
+    assert.equal(awakenCalls[2].kind, "mint");
+    assert.equal(awakenCalls[2].sessionId, "sesn_new_1");
 
     // Turn 3: simulate server-side revocation (activeToken invalidated) -> 401 -> single refresh -> succeeds
     activeToken = "revoked-fixture"; // awaken-allow(secret): synthetic unit-test fixture
     const turn3 = await provider.authorizedFetch(runUrl, { method: "POST", body: "{}" });
     assert.equal(turn3.status, 200);
-    assert.equal(awakenCalls.length, 3);
-    assert.equal(awakenCalls[2].session_id, "sesn_new_1");
+    assert.equal(awakenCalls.length, 4);
+    assert.equal(awakenCalls[3].kind, "mint");
+    assert.equal(awakenCalls[3].sessionId, "sesn_new_1");
   });
 });

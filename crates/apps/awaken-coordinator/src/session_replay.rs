@@ -100,6 +100,7 @@ impl PostgresSessionReplay {
 
     async fn begin(&self) -> Result<Transaction<'_, Postgres>, SessionReplayError> {
         let mut tx = self.pool.begin().await.map_err(unavailable)?;
+        // awaken-allow(writable-repeatable-read): read queries plus append-only UUIDv7 replay-point INSERT (no FOR UPDATE/UPDATE).
         sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
             .execute(&mut *tx)
             .await

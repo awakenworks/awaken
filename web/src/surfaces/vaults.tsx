@@ -4,7 +4,7 @@
 import { text as uiText, useTranslationUpdates } from "../i18n";
 import ApiProblemNotice from "../components/app/ApiProblemNotice";
 import { Info, Plus } from "@awaken/ui/icons";
-import { InlineNotice, Button, Card } from "@awaken/ui";
+import { Button, Card, InlineNotice } from "@awaken/ui/core";
 // Workspace · Runtime secrets: tool/integration credentials only. Inference
 // credentials have one separate authority in the model supply domain.
 // MCP OAuth (auto-refreshed), static bearer, and env-var secrets,
@@ -76,7 +76,7 @@ function CredentialRow({ vaultId, cred, credentialPath }: { vaultId: string; cre
         <Pill tone="neutral">{(typeInfo ? typeInfo.label : kind)}</Pill>
       </td>
       <td><strong>{entityDisplayName(cred.display_name, identifierLabel(target))}</strong>{cred.display_name && <div className="mono mut">{target}</div>}<TechnicalId value={cred.id} /></td>
-      <td style={{ textAlign: "right" }}>
+      <td className="responsive-table-actions" style={{ textAlign: "end" }}>
         <span className="row" style={{ justifyContent: "flex-end" }}>
           {kind === "mcp_oauth" ? (
             <>
@@ -273,7 +273,7 @@ function VaultsWorkspace() {
   return (
     <>
       <div className="row" style={{ justifyContent: "space-between", alignItems: "flex-end" }}>
-        <span className="mut" style={{ flex: 1, marginRight: 10 }}>
+        <span className="mut" style={{ flex: 1, marginInlineEnd: 10 }}>
           {uiText("Vaults group credentials; their resource type stays vault. Each credential declares its own authentication type and target.")}
         </span>
         <form className="row" style={{ alignItems: "flex-end" }} onSubmit={(event) => { event.preventDefault(); create.mutate(); }}>

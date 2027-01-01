@@ -21,7 +21,7 @@ fails closed before touching network or leaking secrets.
 | T1 | Both `sessionId` and `createSession` supplied | Throws `AwakenValidationError`, 0 fetch calls |
 | T2 | Neither `sessionId` nor `createSession` supplied | Throws `AwakenValidationError`, 0 fetch calls |
 | T3 | Blank `externalThreadId`, `expiresInSeconds <= 0` or `> 900`, empty `protocols`/`operations`, bad `idempotencyKey`, credentials in `baseUrl` | Throws `AwakenValidationError`, 0 fetch calls |
-| T4 | Valid `createSession` (string or `{ id, version }`, omitted `environmentId`) | Sends `POST /v1/awaken/client-tokens` with `Bearer <apiKey>`, `redirect: "error"`, optional `Idempotency-Key` & `anthropic-workspace-id` |
+| T4 | Valid `createSession` (string or `{ id, version }`, omitted `environmentId`) | Sends `POST /v1/awaken/client-sessions` with `client_access`, `Bearer <apiKey>`, `redirect: "error"`, optional `Idempotency-Key` & `anthropic-workspace-id` |
 | T5 | Valid `sessionId` attach | Sends `{ external_thread_id, session_id }` without `create_session` |
 | T6 | Malformed / incomplete upstream JSON | Fails closed with `AwakenApiError` |
 | T7 | Upstream `401`/`409`/`422`/`503` Problem Details | Throws `AwakenApiError` preserving status/detail without exposing `apiKey` |
@@ -44,7 +44,8 @@ fails closed before touching network or leaking secrets.
 | S1 | `200 OK` (`hibernated` + `checkpoint_id` or `unmaterialized`) | Returns `{ sessionId, sandboxState, checkpointId?, accepted: false }` |
 | S2 | `202 Accepted` (`suspending`) | Returns `{ sessionId, sandboxState: "suspending", accepted: true }` |
 | S3 | `409 Conflict` or `404 Not Found` | Throws `AwakenApiError` with exact status |
-| S4 | `revokeClientToken(id)` -> `204 No Content` | Sends `DELETE /v1/awaken/client-tokens/{encodedId}` and resolves `void` |
+| S4 | `revokeClientSessionToken(sid, id)` / deprecated `revokeClientToken(id)` -> `204 No Content` | Sends `DELETE /v1/awaken/client-sessions/{sid}/tokens/{id}` (or legacy `/v1/awaken/client-tokens/{id}`) and resolves `void` |
+| CS1 | Client Sessions CRUD, cursor pagination, `confirm`, `suspend`, bounded `trace?limit=2`, and `listActiveCatalogModels()` | Filters catalog strictly on `status === "active"`, strips `client_token` from list/get reads, and propagates `truncated` / `next_page` on bounded trace |
 
 ## Running
 

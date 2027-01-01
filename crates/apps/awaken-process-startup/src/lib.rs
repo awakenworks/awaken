@@ -49,6 +49,7 @@ mod executable_projection_refresh;
 mod hosted_model_publication;
 mod identity;
 mod installation_binding;
+mod llm_gateway;
 pub mod local_console;
 pub mod local_data_ops;
 pub use local_data_ops::DataCommand;
@@ -63,6 +64,7 @@ mod process_stores;
 #[cfg(any(test, feature = "test-support"))]
 pub use process_stores::independent_session_persistence;
 pub use process_stores::postgres_session_persistence_sources;
+mod auto_permission_resolver;
 mod process_surface;
 mod runtime_process_router;
 #[cfg(any(test, feature = "test-support"))]

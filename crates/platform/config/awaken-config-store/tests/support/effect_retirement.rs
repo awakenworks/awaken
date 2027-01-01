@@ -2,6 +2,8 @@
 // @formal evidence resource_binding.pending_effect_survives_until_readback
 // @formal evidence resource_binding.replay_is_idempotent_and_identity_stable
 //! Shared durable-journal schedule; application readback wiring has Host tests.
+#![allow(unreachable_pub)]
+
 use awaken_agent_config::{
     AgentConfig, AgentInputConfig, AuditedConfigWrite, ManagementAuditRecord, ManagementEffect,
     ScopeId, ScopedConfigRegistry,

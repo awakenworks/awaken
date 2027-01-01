@@ -840,6 +840,14 @@ fn mode_uses_shared_scenario_runtime(mode: Option<&str>) -> bool {
 )]
 fn scenario_observability() -> awaken_observability::ObservabilityConfig {
     let mut config = awaken_observability::ObservabilityConfig {
+        filter: std::env::var("RUST_LOG")
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| "info".to_owned()),
+        log_format: match std::env::var("AWAKEN_LOG_FORMAT").ok().as_deref() {
+            Some("json") => awaken_observability::LogFormat::Json,
+            _ => awaken_observability::LogFormat::Text,
+        },
         trace_file: std::env::var_os("AWAKEN_TRACE_FILE").map(Into::into),
         ..Default::default()
     };
@@ -852,6 +860,43 @@ fn scenario_observability() -> awaken_observability::ObservabilityConfig {
     config.otel.traces_protocol = std::env::var("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL")
         .ok()
         .and_then(|value| value.parse().ok());
+    let (traces_sampler, _) = awaken_observability::TraceSampler::from_spec(
+        std::env::var("OTEL_TRACES_SAMPLER").ok().as_deref(),
+        std::env::var("OTEL_TRACES_SAMPLER_ARG").ok().as_deref(),
+    );
+    config.otel.traces_sampler = traces_sampler;
+    config.profiling.pyroscope_url = std::env::var("AWAKEN_PYROSCOPE_URL")
+        .ok()
+        .filter(|value| !value.trim().is_empty());
+    config.profiling.application_name = std::env::var("AWAKEN_PROFILING_APP_NAME")
+        .ok()
+        .filter(|value| !value.trim().is_empty());
+    if let Some(secs) = std::env::var("AWAKEN_PROFILING_INTERVAL_SECS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+    {
+        config.profiling.push_interval = std::time::Duration::from_secs(secs);
+    }
+    if let Some(freq) = std::env::var("AWAKEN_PROFILING_FREQUENCY_HZ")
+        .ok()
+        .and_then(|value| value.parse::<u32>().ok())
+    {
+        config.profiling.frequency_hz = freq;
+    }
+    config.profiling = awaken_observability::normalize_profiling_config(config.profiling);
+    if let Ok(raw_headers) = std::env::var("OTEL_EXPORTER_OTLP_HEADERS") {
+        config.otel.headers = raw_headers
+            .split(',')
+            .filter_map(|pair| {
+                let (key, value) = pair.split_once('=')?;
+                let key = key.trim();
+                if key.is_empty() {
+                    return None;
+                }
+                Some((key.to_owned(), value.trim().to_owned()))
+            })
+            .collect();
+    }
     config.otel.service_name = std::env::var("OTEL_SERVICE_NAME").ok();
     config.otel.service_version = std::env::var("OTEL_SERVICE_VERSION").ok();
     config.otel.metric_export_interval = std::env::var("OTEL_METRIC_EXPORT_INTERVAL")

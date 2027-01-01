@@ -725,6 +725,7 @@ async function main() {
           betas,
           path.join(directory, 'dispatch.db'),
           'brokered Cloud invalid response retains unknown execution',
+          { holdMs: 2_500 },
         )).events;
       }
       // T3/T6-T8 receipt rule: C1=exact brokered input; C2=committed idle or

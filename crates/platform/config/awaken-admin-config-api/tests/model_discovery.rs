@@ -130,6 +130,7 @@ fn cloud_capabilities(authenticated: bool) -> ConfigCapabilitiesView {
             profile_authoring_enabled: true,
         },
         surfaces: Default::default(),
+        permission: Default::default(),
     }
 }
 
@@ -147,6 +148,7 @@ fn hosted_capabilities() -> ConfigCapabilitiesView {
             profile_authoring_enabled: false,
         },
         surfaces: Default::default(),
+        permission: Default::default(),
     }
 }
 

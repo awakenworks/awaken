@@ -2,31 +2,46 @@
 // @formal reason: Assistant visibility uses route and local storage presentation state only;
 // @formal reason: classification is not proof.
 import { text as uiText, useTranslationUpdates } from "../../i18n";
-import { Sparkles, X } from "@awaken/ui/icons";
-import { Button } from "@awaken/ui";
+import { Maximize2, Plus, Sparkles, X } from "@awaken/ui/icons";
+import { Button, ErrorBoundary, Tooltip } from "@awaken/ui/core";
+import { CopilotDock } from "@awaken/ui/ai";
 // The single Console Assistant entry in the top chrome opens the authoring copilot
-// as a NON-MODAL panel (the console stays usable behind it; Escape closes; open state
-// persists across navigation). On an Agent editor it targets that Agent and
-// receives the editor's repair requests; there is no second embedded conversation.
-// Reuses <AssistantPanel>, so every surface keeps the same Session and authoring engine.
+// as a NON-MODAL CopilotDock (the console stays usable behind it; Focus Mode
+// expands on demand; Escape exits Focus Mode first, then closes while respecting
+// higher-priority overlays; open state persists across navigation). On an Agent
+// editor it targets that Agent and receives the editor's repair requests; there
+// is no second embedded conversation. Reuses <AssistantPanel>, so every surface
+// keeps the same Session and authoring engine.
 
-import { Activity, Suspense, useEffect, useLayoutEffect, useState } from "react";
+import { Suspense, useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
+import { useLocation, useNavigate } from "react-router";
 import { lazySurface } from "../../lib/surface-load";
-import { useLocation } from "react-router";
-import { assistantContextForLocation } from "../../lib/assistant-guidance";
+import { assistantContextForLocation, type AssistantSurfaceContext } from "../../lib/assistant-guidance";
+import { hasHigherPriorityOverlay } from "../../lib/escape-stack";
 import { hasSurface } from "../../lib/navigation/paths";
 import { useConfigCapabilities } from "../../lib/useConfigCapabilities";
+import {
+  AssistantConversationsMenu,
+  CompactAssistantMenuTrigger,
+  assistantSessionsToSummaries,
+  useAssistantConversations,
+} from "../assistant/AssistantConversationControls";
 import {
   AGENT_DRAFT_CHANGED_EVENT,
   ASSISTANT_REQUEST_EVENT,
   ASSISTANT_SETTLED_EVENT,
+  DEPLOYMENT_PROPOSAL_EVENT,
   MANAGE_MODELS_EVENT,
   type AssistantRequestDetail,
   type AgentDraftChangedDetail,
   type AssistantSettledDetail,
+  type DeploymentProposalDetail,
 } from "../../lib/assistant-events";
 
+export { assistantSessionsToSummaries };
+
 const OPEN_KEY = "awaken.console.assistantOpen";
+
 const AssistantPanel = lazySurface(() => import("../../surfaces/assistant").then((module) => ({
   default: module.AssistantPanel,
 })));
@@ -43,10 +58,162 @@ export function routeContext(pathname: string): { wsId: string; targetAgentId?: 
   return { wsId, targetAgentId: agent && agent !== "new" ? agent : undefined };
 }
 
+function WorkspaceAssistantDock({
+  wsId,
+  open,
+  onOpenChange,
+  targetAgentId,
+  authoringSession,
+  onAgentEditor,
+  surfaceContext,
+  repair,
+  triggerRef,
+  onOpenFullPage,
+}: {
+  wsId: string;
+  open: boolean;
+  onOpenChange: (nextOpen: boolean) => void;
+  targetAgentId?: string;
+  authoringSession: string | null;
+  onAgentEditor: boolean;
+  surfaceContext: AssistantSurfaceContext;
+  repair: AssistantRequestDetail | null;
+  triggerRef: RefObject<HTMLButtonElement | null>;
+  onOpenFullPage: () => void;
+}) {
+  useTranslationUpdates();
+  const activeContextLabel = targetAgentId || surfaceContext.label;
+  const {
+    savedConversations,
+    activeId,
+    activeSessionId,
+    selectConversation,
+    upsertConversation,
+    startNewConversation,
+    handleSessionCreated,
+  } = useAssistantConversations({
+    wsId,
+    initialSessionId: authoringSession,
+    enabled: open,
+    contextLabel: activeContextLabel,
+  });
+
+  // "Open draft" from an authoring conversation lands on the Agent with its
+  // Session id; select that exact conversation so continuity is preserved.
+  useEffect(() => {
+    if (!authoringSession) return;
+    upsertConversation({
+      id: authoringSession,
+      title: uiText("Assistant conversation"),
+      isLocalDraft: false,
+    });
+    selectConversation(authoringSession);
+  }, [authoringSession, selectConversation, upsertConversation]);
+
+  const openFullPageLabel = uiText("Open full page");
+  const headerActions = (
+    <div className="assistant-dock-header-actions">
+      <AssistantConversationsMenu
+        savedConversations={savedConversations}
+        activeId={activeId}
+        onSelect={selectConversation}
+        placement="bottom-end"
+        trigger={<CompactAssistantMenuTrigger count={savedConversations.length} />}
+      />
+      <Button
+        variant="ghost"
+        size="sm"
+        className="assistant-dock-new-btn"
+        icon={<Plus size={14} />}
+        onClick={startNewConversation}
+        aria-label={uiText("New conversation")}
+        title={uiText("New conversation")}
+      >
+        {uiText("New")}
+      </Button>
+      <Tooltip content={openFullPageLabel} side="bottom">
+        <button
+          type="button"
+          className="assistant-fab-action"
+          onClick={onOpenFullPage}
+          aria-label={openFullPageLabel}
+        >
+          <Maximize2 aria-hidden="true" />
+        </button>
+      </Tooltip>
+    </div>
+  );
+
+  return (
+    <CopilotDock
+      open={open}
+      onOpenChange={onOpenChange}
+      allowFocusMode
+      keepMounted
+      forcePresentation="inline"
+      restoreFocusTo={triggerRef}
+      activeContextLabel={activeContextLabel}
+      title={
+        <span className="row" style={{ gap: 8 }}>
+          <Sparkles className="assistant-fab-mark" />
+          <strong>{uiText("Console Assistant")}</strong>
+          {targetAgentId && <span className="mut" style={{ fontSize: 12 }}>· {targetAgentId}</span>}
+        </span>
+      }
+      headerActions={headerActions}
+      classes={{
+        panel: "assistant-fab-panel",
+        header: "assistant-fab-head",
+        body: "assistant-fab-body",
+        closeButton: "assistant-fab-x",
+      }}
+      labels={{
+        closeLabel: uiText("Close"),
+        enterFocusModeLabel: uiText("Focus mode"),
+        exitFocusModeLabel: uiText("Exit focus mode"),
+        dismissContextSwitchLabel: uiText("Dismiss"),
+      }}
+    >
+      {/* Keep one conversation while navigating. Every message receives the
+          latest route/Agent context, so follow-up questions retain continuity. */}
+      <ErrorBoundary
+        resetKeys={[wsId, activeId]}
+        title={uiText("Console Assistant could not load")}
+        retryLabel={uiText("Try again")}
+      >
+        <Suspense fallback={<div className="loading" role="status">{uiText("Loading Assistant…")}</div>}>
+          <AssistantPanel
+            key={wsId}
+            wsId={wsId}
+            targetAgentId={targetAgentId}
+            compactGuide
+            sessionId={activeSessionId}
+            onSessionCreated={handleSessionCreated}
+            onManageModels={onAgentEditor ? () => window.dispatchEvent(new CustomEvent(MANAGE_MODELS_EVENT)) : undefined}
+            surfaceContext={surfaceContext}
+            autoMessage={repair?.message ? { id: repair.requestId, text: repair.message } : undefined}
+            onAgentChanged={(changedId, paths, tool, sessionId) => {
+              window.dispatchEvent(new CustomEvent<AgentDraftChangedDetail>(AGENT_DRAFT_CHANGED_EVENT, { detail: { workspaceId: wsId, id: changedId, paths, tool, sessionId } }));
+            }}
+            onDeploymentProposed={(callId, proposal, sessionId) => {
+              window.dispatchEvent(new CustomEvent<DeploymentProposalDetail>(DEPLOYMENT_PROPOSAL_EVENT, { detail: { workspaceId: wsId, sessionId, callId, proposal } }));
+            }}
+            onRunSettled={() => {
+              window.dispatchEvent(new CustomEvent<AssistantSettledDetail>(ASSISTANT_SETTLED_EVENT, { detail: { workspaceId: wsId, id: targetAgentId } }));
+            }}
+          />
+        </Suspense>
+      </ErrorBoundary>
+    </CopilotDock>
+  );
+}
+
 export default function AssistantFab() {
   const locale = useTranslationUpdates();
   const capabilities = useConfigCapabilities();
   const location = useLocation();
+  const nav = useNavigate();
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
   const available = location.pathname.startsWith("/w/") && !location.pathname.endsWith("/assistant")
     && hasSurface(capabilities.data, "managed_runtime");
   const [open, setOpen] = useState(() => {
@@ -95,14 +262,19 @@ export default function AssistantFab() {
     return () => { delete root.dataset.assistantDocked; };
   }, [open, available]);
   useEffect(() => { if (authoringSession) setOpen(true); }, [authoringSession]);
-  // Escape closes (non-modal: focus is never trapped, so the console stays usable).
+  // Escape closes when focus is inside the non-modal dock and no higher-priority
+  // overlay is active (CopilotDock's window capture listener exits Focus Mode
+  // first and calls preventDefault/stopPropagation; listening on document capture
+  // runs after window capture and before Base UI's bubble-phase Escape handler).
   useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !e.defaultPrevented && document.activeElement?.closest(".assistant-fab-panel")) close();
+      if (e.key !== "Escape" || e.defaultPrevented) return;
+      if (hasHigherPriorityOverlay(document)) return;
+      if (document.activeElement?.closest(".assistant-fab-panel")) close();
     };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+    document.addEventListener("keydown", onKey, true);
+    return () => document.removeEventListener("keydown", onKey, true);
   }, [open]);
 
   // The assistant is a workspace tool; hide the FAB on the workspace picker / root.
@@ -113,42 +285,29 @@ export default function AssistantFab() {
 
   return (
     <>
-      {mounted && <Activity mode={open ? "visible" : "hidden"}>
-        <section className="assistant-fab-panel" aria-label={uiText("Console Assistant")}>
-          <div className="assistant-fab-head">
-            <span className="row" style={{ gap: 8 }}>
-              <Sparkles className="assistant-fab-mark" />
-              <strong>{uiText("Console Assistant")}</strong>
-              {targetAgentId && <span className="mut" style={{ fontSize: 12 }}>· {targetAgentId}</span>}
-            </span>
-            <button className="assistant-fab-x" onClick={close} aria-label={uiText("Close")}>
-              <X />
-            </button>
-          </div>
-          <div className="assistant-fab-body">
-            {/* Keep one conversation while navigating. Every message receives the
-                latest route/Agent context, so follow-up questions retain continuity. */}
-            <Suspense fallback={<div className="loading" role="status">{uiText("Loading Assistant…")}</div>}>
-              <AssistantPanel
-                key={wsId}
-                wsId={wsId}
-                targetAgentId={targetAgentId}
-                compactGuide
-                onManageModels={onAgentEditor ? () => window.dispatchEvent(new CustomEvent(MANAGE_MODELS_EVENT)) : undefined}
-                surfaceContext={surfaceContext}
-                autoMessage={repair?.message ? { id: repair.requestId, text: repair.message } : undefined}
-                onAgentChanged={(changedId, paths) => {
-                  window.dispatchEvent(new CustomEvent<AgentDraftChangedDetail>(AGENT_DRAFT_CHANGED_EVENT, { detail: { workspaceId: wsId, id: changedId, paths } }));
-                }}
-                onRunSettled={() => {
-                  window.dispatchEvent(new CustomEvent<AssistantSettledDetail>(ASSISTANT_SETTLED_EVENT, { detail: { workspaceId: wsId, id: targetAgentId } }));
-                }}
-              />
-            </Suspense>
-          </div>
-        </section>
-      </Activity>}
+      {mounted && (
+        <WorkspaceAssistantDock
+          key={wsId}
+          wsId={wsId}
+          open={open}
+          onOpenChange={(nextOpen) => {
+            if (nextOpen) setOpen(true);
+            else close();
+          }}
+          targetAgentId={targetAgentId}
+          authoringSession={authoringSession}
+          onAgentEditor={onAgentEditor}
+          surfaceContext={surfaceContext}
+          repair={repair}
+          triggerRef={triggerRef}
+          onOpenFullPage={() => {
+            close();
+            void nav(`/w/${encodeURIComponent(wsId)}/assistant`);
+          }}
+        />
+      )}
       <Button
+        ref={triggerRef}
         className="chrome-btn assistant-fab"
         variant="ghost"
         type="button"

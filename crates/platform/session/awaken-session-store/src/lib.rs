@@ -29,6 +29,7 @@ use awaken_session_contract::{
     LifecycleOutbox, SessionReconciliation, SessionRepository, SessionRepositoryReads,
 };
 use awaken_session_types::SessionRevision;
+#[cfg(test)]
 use futures_util::TryStreamExt;
 use {
     awaken_session_contract::{
@@ -40,11 +41,6 @@ use {
     awaken_session_types::SessionRecoveryQuarantine,
 };
 
-mod object;
-pub use awaken_object_storage::{
-    ImmutableSessionRecord, SessionObject, SessionObjectStore, SessionObjectUpdate,
-};
-pub use object::ObjectManagedSessionRepository;
 mod catalog_sql;
 mod content_visibility;
 mod creation_intents;
@@ -208,8 +204,41 @@ fn decode_session_receipt(
     ))
 }
 
-const ENVIRONMENT_COUNT_SQL: &str =
-    "SELECT session_id, aggregate_json, revision FROM managed_session ORDER BY session_id";
+/// Canonical string encoding for the materialized `managed_session.environment_phase`
+/// column and its covering index `(environment_phase, session_id)`.
+pub(crate) const fn environment_phase_str(phase: SessionEnvironmentPhase) -> &'static str {
+    match phase {
+        SessionEnvironmentPhase::Unmaterialized => "unmaterialized",
+        SessionEnvironmentPhase::Resident => "resident",
+        SessionEnvironmentPhase::Suspending => "suspending",
+        SessionEnvironmentPhase::Hibernated => "hibernated",
+        SessionEnvironmentPhase::Restoring => "restoring",
+    }
+}
+
+/// Prefix for internal monotonic realization lease renewal receipts.
+/// Keeping only the latest renewal receipt per Session keeps
+/// `managed_session_idempotency` O(1) across unbounded heartbeat renewals while
+/// preserving exact response-loss replay for the just-committed renewal.
+pub(crate) const LEASE_RENEWAL_IDEMPOTENCY_OPERATION: &str = "renew-session-realization-lease";
+
+pub(crate) fn lease_renewal_idempotency_prefix(session_id: &str) -> String {
+    format!("session:{LEASE_RENEWAL_IDEMPOTENCY_OPERATION}:{session_id}:")
+}
+
+/// Exclusive ASCII upper bound for SQLite `BINARY`-collated range deletes over
+/// `(session_id, idempotency_key)` (`':'` = 0x3A, `';'` = 0x3B).
+pub(crate) fn lease_renewal_idempotency_upper_bound(session_id: &str) -> String {
+    format!("session:{LEASE_RENEWAL_IDEMPOTENCY_OPERATION}:{session_id};")
+}
+
+pub(crate) fn is_lease_renewal_idempotency_key(key: &str, session_id: &str) -> bool {
+    key.strip_prefix("session:")
+        .and_then(|rest| rest.strip_prefix(LEASE_RENEWAL_IDEMPOTENCY_OPERATION))
+        .and_then(|rest| rest.strip_prefix(':'))
+        .and_then(|rest| rest.strip_prefix(session_id))
+        .is_some_and(|rest| rest.starts_with(':'))
+}
 
 /// Keep the bound exclusive key in the index condition of a cached plan.
 /// A nullable-parameter OR instead leaves it as a prefix filter in PostgreSQL
@@ -251,6 +280,7 @@ fn reconciliation_scan_sql(
     )
 }
 
+#[cfg(test)]
 async fn count_environment_phase(
     rows: impl futures_util::TryStream<Ok = (String, String, i64), Error = SessionRepositoryError>,
     phase: SessionEnvironmentPhase,
@@ -694,8 +724,10 @@ mod sqlite;
 
 pub use postgres::{
     PostgresManagedSessionRepository, PostgresObservedSessionMutation, REPLAY_COMPATIBLE_VERSIONS,
-    REPLAY_MIGRATION_TARGET, lock_session_for_run_archive, postgres_session_fence_on,
-    postgres_session_root_on, replay_bundle, session_activity_revision, session_revision_at,
+    REPLAY_MIGRATION_TARGET, SessionArchiveLockInput, lock_session_and_activity_revision,
+    lock_session_for_run_archive, lock_sessions_and_activity_revisions_batch,
+    postgres_session_fence_on, postgres_session_root_on, replay_bundle, session_activity_revision,
+    session_revision_at,
 };
 pub use sqlite::SqliteManagedSessionRepository;
 

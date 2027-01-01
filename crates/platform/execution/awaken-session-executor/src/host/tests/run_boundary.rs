@@ -916,7 +916,7 @@ async fn standalone_queued_interrupt_settles_without_starting_a_pool_or_calling_
         calls: AtomicUsize::new(0),
     });
     let dispatch = Arc::new(
-        awaken_dispatch::open_sqlite_dispatch_store_in_memory(system_clock())
+        awaken_dispatch_store::open_sqlite_dispatch_store_in_memory(system_clock())
             .await
             .unwrap(),
     );
@@ -1026,7 +1026,7 @@ async fn durable_interrupt_returns_after_intent_before_the_blocked_attempt_finis
     let reached = Arc::new(tokio::sync::Notify::new());
     let gate = Arc::new(tokio::sync::Notify::new());
     let dispatch = Arc::new(
-        awaken_dispatch::open_sqlite_dispatch_store_in_memory(system_clock())
+        awaken_dispatch_store::open_sqlite_dispatch_store_in_memory(system_clock())
             .await
             .expect("dispatch store"),
     );
@@ -1129,7 +1129,7 @@ async fn durable_resume_commands_read_committed_tickets_without_a_pool_or_enviro
         for local in [false, true] {
             for decision in [None, Some(false), Some(true)] {
                 let dispatch = Arc::new(
-                    awaken_dispatch::open_sqlite_dispatch_store_in_memory(system_clock())
+                    awaken_dispatch_store::open_sqlite_dispatch_store_in_memory(system_clock())
                         .await
                         .unwrap(),
                 );
@@ -1319,7 +1319,7 @@ async fn live_only_durable_control_never_materializes_a_cold_session() {
     );
 
     let dispatch = Arc::new(
-        awaken_dispatch::open_sqlite_dispatch_store_in_memory(system_clock())
+        awaken_dispatch_store::open_sqlite_dispatch_store_in_memory(system_clock())
             .await
             .expect("live-control dispatch store"),
     );
@@ -1406,7 +1406,7 @@ async fn managed_interrupt_cancels_cold_dispatch_without_realizing_an_environmen
     let run_id = RunId("cold-managed-interrupt-run".into());
     let clock = std::sync::Arc::new(awaken_lease_testkit::ManualClock::new(0));
     let dispatch = Arc::new(
-        awaken_dispatch::open_sqlite_dispatch_store_in_memory(clock.clone())
+        awaken_dispatch_store::open_sqlite_dispatch_store_in_memory(clock.clone())
             .await
             .expect("dispatch store"),
     );
@@ -1578,7 +1578,7 @@ async fn managed_primary_interrupt_recovers_the_active_dispatch_without_a_local_
         .expect("coherent active remote candidate");
     let clock = std::sync::Arc::new(awaken_lease_testkit::ManualClock::new(0));
     let dispatch = Arc::new(
-        awaken_dispatch::open_sqlite_dispatch_store_in_memory(clock.clone())
+        awaken_dispatch_store::open_sqlite_dispatch_store_in_memory(clock.clone())
             .await
             .expect("dispatch store"),
     );
@@ -1683,7 +1683,7 @@ async fn managed_primary_interrupt_cancels_every_exact_session_dispatch() {
     // | A2 | two | two | yes | E1+E2+E3 |
     let thread = "queued-managed-primary-interrupt";
     let dispatch = Arc::new(
-        awaken_dispatch::open_sqlite_dispatch_store_in_memory(system_clock())
+        awaken_dispatch_store::open_sqlite_dispatch_store_in_memory(system_clock())
             .await
             .expect("dispatch store"),
     );

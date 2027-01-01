@@ -57,6 +57,34 @@ Scenario program and its Run/Session integration. They do not certify a
 production Claude/Codex/Gemini CLI NoTools profile, Windows, whole214 or full13;
 those claims need their own source-bound acceptance.
 
+Each catalog row declares two orthogonal permission/restriction capabilities on
+`AcpCli` (projected into `AcpBackendDescriptor` and `AcpPublicationCapability`):
+
+- `unattended_permission_policy`: `SessionMode(mode_id)` (e.g. Claude
+  `bypassPermissions`, Codex `agent-full-access`), `LaunchArgs(flags)` (e.g.
+  `agy` `&["--dangerously-skip-permissions"]`), or `None`. Default/interactive
+  launches omit unattended bypasses so Chat and approval-guarded runs pass
+  through ACP `session/request_permission`; callers opt into unattended mode
+  explicitly via `AcpLaunch::project_unattended_mode_with_capabilities`, which
+  fails closed when a negotiated `SessionMode` is not advertised (no silent
+  fallback).
+- `tool_restriction`: `NativeNoTools` (certified hard `DenyAll`),
+  `ApprovalDenyOnly` (best-effort dynamic denial when launched without
+  unattended bypasses; never satisfies hard `DenyAll`), or `Opaque`. Upstream
+  orchestrators consult this capability explicitly rather than relying on
+  silent runtime fallback.
+- `supports_external_llm` (`model_delivery.is_some() && !model_api_dialects.is_empty()`):
+  projected into `GET /v1/capabilities` (`availability.provider` and
+  `features.external_llm_injection`) and enforced fail-closed at publication
+  time so backend-owned-only CLIs (such as `acp:agy`) explicitly reject external
+  Provider LLM injection during authoring/publication.
+
+Standalone single-line upstream provider error banners streamed as assistant
+text (such as `⚠ NOT_FOUND (code 404): Requested entity was not found.`) fail
+closed as `AcpError::StreamedFailure` instead of landing as `NaturalEnd`, while
+normal assistant prose, JSON, or multiline output quoting error strings remains
+unaffected.
+
 ## Before and after
 
 Before, an ACP publication could list `write`, while runtime exported only Web,

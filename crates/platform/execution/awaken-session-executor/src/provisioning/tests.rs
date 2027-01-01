@@ -1415,7 +1415,8 @@ async fn agent_authored_skill_remains_run_scoped_until_explicit_publication() {
     // disposing the Sandbox cannot promote it as a cleanup side effect.
     // Constraint: explicit control-plane publication is covered separately
     // by the durable-catalog test below and is the only route to that store.
-    let dir = std::env::temp_dir().join(format!("awaken-skillharvest-{}", std::process::id()));
+    let temp = tempfile::tempdir().expect("skill harvest temp dir");
+    let dir = temp.path().to_path_buf();
     let host = (crate::SessionExecutorBuilder::ephemeral(Arc::new(NoLlm), "test")
         .await
         .with_skill_store(dir.join("store")))
@@ -1468,7 +1469,6 @@ async fn agent_authored_skill_remains_run_scoped_until_explicit_publication() {
             .is_empty(),
         "R1/E2-E3: cleanup must not self-promote an Agent-authored Skill"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -1479,7 +1479,8 @@ async fn a_durable_skill_is_advertised_by_a_resolvable_catalog_id() {
     // display names and host-static specs cannot satisfy E2, so they cannot
     // enter this Managed id set. The static exclusion row is covered by
     // `managed_session_folds_builtins_into_the_agent_toolset`.
-    let dir = std::env::temp_dir().join(format!("awaken-skillid-{}", std::process::id()));
+    let temp = tempfile::tempdir().expect("skill catalog temp dir");
+    let dir = temp.path().to_path_buf();
     let host = (crate::SessionExecutorBuilder::ephemeral(Arc::new(NoLlm), "test")
         .await
         .with_skill_store(dir.join("store")))
@@ -1526,6 +1527,4 @@ async fn a_durable_skill_is_advertised_by_a_resolvable_catalog_id() {
             .find(|version| version.skill_id.as_str() == "skill_deadbeefdeadbeef")
             .is_none()
     );
-
-    let _ = std::fs::remove_dir_all(&dir);
 }

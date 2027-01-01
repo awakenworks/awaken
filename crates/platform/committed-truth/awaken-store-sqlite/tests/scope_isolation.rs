@@ -143,12 +143,9 @@ async fn event_scope_thread_isolates_across_threads() {
 // committed facts survive each time.
 #[tokio::test]
 async fn reopening_reruns_migrations_idempotently() {
-    let path = std::env::temp_dir().join(format!(
-        "awaken_store_sqlite_idempotent_migrate_{}.db",
-        std::process::id()
-    ));
+    let temp = tempfile::tempdir().expect("idempotent migrate temp dir");
+    let path = temp.path().join("idempotent_migrate.db");
     let path = path.to_str().unwrap().to_string();
-    let _ = std::fs::remove_file(&path);
 
     {
         let store = SqliteCommitCoordinator::open(&path).await.expect("open 1");
@@ -173,7 +170,6 @@ async fn reopening_reruns_migrations_idempotently() {
             1
         );
     }
-    let _ = std::fs::remove_file(&path);
 }
 
 // Empty-store event reads are absent (complements g13_projection_absent_before_commit,

@@ -39,9 +39,21 @@ function validGrant(value: unknown, protocol: ApplicationProtocol): value is Gra
     && (protocol !== 'ag-ui' || ('agent_id' in value && typeof value.agent_id === 'string' && Boolean(value.agent_id.trim())));
 }
 
+function isSafeCrossOriginProtocolBase(base: URL, pageOrigin: string): boolean {
+  if (base.origin === pageOrigin) return true;
+  if (base.protocol === 'https:') return true;
+  if (base.protocol === 'http:') {
+    const host = base.hostname;
+    return host === 'localhost' || host === '127.0.0.1' || host === '[::1]' || host === '::1';
+  }
+  return false;
+}
+
 /** Default demo uses /api/connection and its original /awaken proxy. Existing
- * apps explicitly supply their authenticated endpoint, protocol prefix and
- * conversation id. That id is not a browser grant; the backend must authorize it.
+ * apps explicitly supply their authenticated same-origin token endpoint,
+ * protocol prefix (either a same-origin proxy path like `/awaken/v1/ai-sdk` or
+ * a public hosted Awaken data-plane URL like `https://client.awaken.dev/v1/ai-sdk`),
+ * and conversation id. That id is not a browser grant; the backend must authorize it.
  * Nothing here stores a service key, creates a Session or persists a transcript.
  */
 export async function connectAwaken<Message = unknown>(options: BrowserAccessOptions = {}): Promise<BrowserAccess<Message>> {
@@ -50,9 +62,17 @@ export async function connectAwaken<Message = unknown>(options: BrowserAccessOpt
   const origin = location.origin;
   const authorization = new URL(options.authorizationUrl ?? '/api/connection', origin);
   const base = new URL(options.protocolBase ?? `/awaken/v1/${protocol}`, origin);
-  if (authorization.origin !== origin || base.origin !== origin || base.search || base.hash) {
+  if (
+    authorization.origin !== origin
+    || !isSafeCrossOriginProtocolBase(base, origin)
+    || base.username
+    || base.password
+    || base.search
+    || base.hash
+  ) {
     throw new Error('Unexpected authorization or protocol destination');
   }
+  const protocolOrigin = base.origin;
   const prefix = base.pathname.replace(/\/+$/, '');
   if (!prefix.endsWith(`/v1/${protocol}`)) throw new Error('Unexpected protocol prefix');
   const conversationId = options.conversationId;
@@ -85,13 +105,13 @@ export async function connectAwaken<Message = unknown>(options: BrowserAccessOpt
   const initial = await authorize();
   const threadId = initial.thread_id;
   const threadPath = `${prefix}/threads/${encodeURIComponent(threadId)}`;
-  const runUrl = new URL(`${threadPath}/runs`, origin).href;
+  const runUrl = new URL(`${threadPath}/runs`, protocolOrigin).href;
 
   async function request(input: RequestInfo | URL, init: RequestInit = {}): Promise<Response> {
     const requestSignal = init.signal ?? signal;
     requestSignal?.throwIfAborted();
-    const url = new URL(input instanceof Request ? input.url : String(input), origin);
-    if (url.origin !== origin || !url.pathname.startsWith(`${prefix}/`)) {
+    const url = new URL(input instanceof Request ? input.url : String(input), protocolOrigin);
+    if (url.origin !== protocolOrigin || !url.pathname.startsWith(`${prefix}/`)) {
       throw new Error('Unexpected protocol destination');
     }
     if (!grant || Date.parse(grant.expires_at) <= Date.now() + 30_000) await authorize();
@@ -116,7 +136,7 @@ export async function connectAwaken<Message = unknown>(options: BrowserAccessOpt
   }
 
   async function readMessages(): Promise<Message[]> {
-    const response = await request(new URL(`${threadPath}/messages`, origin));
+    const response = await request(new URL(`${threadPath}/messages`, protocolOrigin));
     if (!response.ok) throw new Error(`History unavailable (HTTP ${response.status})`);
     const body: unknown = await response.json();
     if (typeof body !== 'object' || body === null || !('items' in body) || !Array.isArray(body.items)) {
@@ -130,10 +150,10 @@ export async function connectAwaken<Message = unknown>(options: BrowserAccessOpt
   const messages = await readMessages();
   return {
     threadId, agentId: initial.agent_id, runUrl,
-    agentUrl: initial.agent_id ? new URL(`${prefix}/agents/${encodeURIComponent(initial.agent_id)}`, origin).href : undefined,
+    agentUrl: initial.agent_id ? new URL(`${prefix}/agents/${encodeURIComponent(initial.agent_id)}`, protocolOrigin).href : undefined,
     messages, request, readMessages,
     reconnectUrl(afterMessageId) {
-      const url = new URL(`${threadPath}/stream`, origin);
+      const url = new URL(`${threadPath}/stream`, protocolOrigin);
       if (afterMessageId) url.searchParams.set('after', afterMessageId);
       return url.href;
     },

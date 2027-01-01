@@ -25,7 +25,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
-use awaken_runtime_contract::runs::{EventForwardingSink, RunError, RunResume, Runs, StepOutcome};
+use awaken_runtime_contract::runs::{RunError, RunResume, Runs, StepOutcome};
 
 use crate::card::agent_card;
 use crate::encoder::{encode_task, working_task};
@@ -274,18 +274,15 @@ async fn stream_send(
     let task_id = processed.task_id.clone();
     let agent_id = processed.agent_id.clone();
 
-    let (out_tx, out_rx) = mpsc::unbounded_channel::<String>();
+    const A2A_SSE_CHANNEL_CAPACITY: usize = 256;
+    let (out_tx, out_rx) = mpsc::channel::<String>(A2A_SSE_CHANNEL_CAPACITY);
     let initial = StreamResponse::Task(working);
-    let _ = out_tx.send(sse_event(&initial, rpc_id.as_ref(), version));
+    let _ = out_tx.try_send(sse_event(&initial, rpc_id.as_ref(), version));
 
     let workspace = crate::state::current_workspace();
     tokio::spawn(crate::state::scope_workspace(workspace, async move {
-        let (live_tx, mut live_rx) = mpsc::unbounded_channel::<AgentEvent>();
-        let sink: Arc<dyn StreamSink> = Arc::new(EventForwardingSink::new(move |event| {
-            live_tx
-                .send(event)
-                .map_err(|_| awaken_agent_contract::stream::sink::Error::Closed)
-        }));
+        let (live_tx, mut live_rx) = mpsc::channel::<AgentEvent>(A2A_SSE_CHANNEL_CAPACITY);
+        let sink: Arc<dyn StreamSink> = crate::response::bounded_stream_sink(live_tx);
         let runtime = Arc::clone(&rt.runtime);
         let turn_thread = thread.clone();
         let turn_agent = agent_id.clone();
@@ -317,15 +314,20 @@ async fn stream_send(
                 .publish(&task_id, agent_id.as_deref(), response.clone())
                 .await
             {
+                drop(live_rx);
                 let _ = rt.runtime.interrupt(&thread).await;
                 let failure = state_failure_update(&task_id, &thread, error, rt.timestamp());
-                let _ = out_tx.send(sse_event(&failure, rpc_id.as_ref(), version));
+                let _ = out_tx
+                    .send(sse_event(&failure, rpc_id.as_ref(), version))
+                    .await;
                 return;
             }
             if out_tx
                 .send(sse_event(&response, rpc_id.as_ref(), version))
+                .await
                 .is_err()
             {
+                drop(live_rx);
                 let _ = rt.runtime.interrupt(&thread).await;
                 return;
             }
@@ -338,6 +340,7 @@ async fn stream_send(
                 EndCause::Error(Failure::Inference {
                     code: "a2a_run_failed".into(),
                     message: error.to_string(),
+                    retry_after_secs: None,
                 }),
             ),
             Err(error) => StepOutcome::ended(
@@ -345,6 +348,7 @@ async fn stream_send(
                 EndCause::Error(Failure::Inference {
                     code: "a2a_run_cancelled".into(),
                     message: error.to_string(),
+                    retry_after_secs: None,
                 }),
             ),
         };
@@ -357,6 +361,7 @@ async fn stream_send(
                     EndCause::Error(Failure::Inference {
                         code: error.code,
                         message: error.message,
+                        retry_after_secs: None,
                     }),
                 ),
             ),
@@ -388,7 +393,9 @@ async fn stream_send(
             final_: true,
             metadata: None,
         });
-        let _ = out_tx.send(sse_event(&terminal, rpc_id.as_ref(), version));
+        let _ = out_tx
+            .send(sse_event(&terminal, rpc_id.as_ref(), version))
+            .await;
     }));
 
     stream_response(out_rx)
@@ -821,21 +828,51 @@ async fn subscribe_response(
             "task is not subscribable",
         );
     }
-    let (tx, rx) = mpsc::unbounded_channel();
+    const A2A_SSE_CHANNEL_CAPACITY: usize = 256;
+    let (tx, rx) = mpsc::channel(A2A_SSE_CHANNEL_CAPACITY);
     let initial = StreamResponse::Task(task);
-    let _ = tx.send(sse_event(&initial, rpc_id.as_ref(), version));
-    tokio::spawn(async move {
-        while let Ok(response) = receiver.recv().await {
-            let terminal = response.is_terminal();
-            if tx
-                .send(sse_event(&response, rpc_id.as_ref(), version))
-                .is_err()
-                || terminal
-            {
-                break;
+    let _ = tx.try_send(sse_event(&initial, rpc_id.as_ref(), version));
+    let workspace = crate::state::current_workspace();
+    tokio::spawn(crate::state::scope_workspace(workspace, async move {
+        loop {
+            let received = tokio::select! {
+                biased;
+                _ = tx.closed() => break,
+                received = receiver.recv() => received,
+            };
+            match received {
+                Ok(response) => {
+                    let terminal = response.is_terminal();
+                    if tx
+                        .send(sse_event(&response, rpc_id.as_ref(), version))
+                        .await
+                        .is_err()
+                        || terminal
+                    {
+                        break;
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    // Recover from slow-consumer lag by re-projecting the canonical
+                    // task snapshot rather than silently terminating the SSE stream.
+                    let Some(latest) = get_task(&rt, &task_id, agent_id.as_deref()).await else {
+                        break;
+                    };
+                    let terminal = latest.status.state.is_terminal();
+                    let snapshot = StreamResponse::Task(latest);
+                    if tx
+                        .send(sse_event(&snapshot, rpc_id.as_ref(), version))
+                        .await
+                        .is_err()
+                        || terminal
+                    {
+                        break;
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
         }
-    });
+    }));
     stream_response(rx)
 }
 
@@ -872,6 +909,7 @@ async fn run_send(
                         EndCause::Error(Failure::Inference {
                             code: "a2a_run_failed".into(),
                             message: error.to_string(),
+                            retry_after_secs: None,
                         }),
                     )
                 });
@@ -884,6 +922,7 @@ async fn run_send(
                         EndCause::Error(Failure::Inference {
                             code: error.code,
                             message: error.message,
+                            retry_after_secs: None,
                         }),
                     ),
                 ),
@@ -1827,3 +1866,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "router_lag_tests.rs"]
+mod router_lag_tests;

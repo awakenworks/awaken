@@ -36,6 +36,27 @@ spec:
   selector:
     {{- include "awaken.selectorLabels" . | nindent 4 }}
     app.kubernetes.io/component: coordinator
+{{- if gt (int .Values.coordinator.adminPort) 0 }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "awaken.fullname" . }}-coordinator-admin
+  labels:
+    {{- include "awaken.labels" . | nindent 4 }}
+    app.kubernetes.io/component: coordinator
+    awaken.works/admin-metrics: "true"
+spec:
+  type: ClusterIP
+  ports:
+    - name: admin
+      port: {{ .Values.coordinator.adminPort }}
+      targetPort: admin
+      protocol: TCP
+  selector:
+    {{- include "awaken.selectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: coordinator
+{{- end }}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -79,16 +100,21 @@ spec:
             - name: internal
               containerPort: {{ .Values.coordinator.service.internalPort }}
               protocol: TCP
+            {{- if gt (int .Values.coordinator.adminPort) 0 }}
+            - name: admin
+              containerPort: {{ .Values.coordinator.adminPort }}
+              protocol: TCP
+            {{- end }}
           readinessProbe:
             httpGet:
               path: /readyz
-              port: public
+              port: {{ if gt (int .Values.coordinator.adminPort) 0 }}admin{{ else }}public{{ end }}
             initialDelaySeconds: 5
             periodSeconds: 10
           livenessProbe:
             httpGet:
-              path: /healthz
-              port: public
+              path: /livez
+              port: {{ if gt (int .Values.coordinator.adminPort) 0 }}admin{{ else }}public{{ end }}
             initialDelaySeconds: 15
             periodSeconds: 20
           resources:

@@ -39,12 +39,14 @@ pub enum AgentTool {
         name: String,
         description: String,
         input_schema: CustomToolInputSchema,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        permission_policy: Option<AgentToolPermissionPolicy>,
     },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct CustomToolInputSchema {
-    #[serde(rename = "type")]
+    #[serde(rename = "type", default)]
     pub kind: ObjectSchemaKind,
     #[serde(flatten)]
     pub keywords: BTreeMap<String, serde_json::Value>,
@@ -56,8 +58,9 @@ impl CustomToolInputSchema {
     }
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub enum ObjectSchemaKind {
+    #[default]
     #[serde(rename = "object")]
     Object,
 }

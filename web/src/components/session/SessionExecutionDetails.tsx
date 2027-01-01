@@ -1,6 +1,6 @@
 // @formal surface requirement=session.lifecycle.session_state
 // @formal reason: Session execution details present original Session execution records.
-import { Button } from "@awaken/ui";
+import { Button } from "@awaken/ui/core";
 import { text as uiText, useTranslationUpdates } from "../../i18n";
 import type { SessionExecutionEvidence } from "../../lib/session-execution-evidence";
 import ApiProblemNotice from "../app/ApiProblemNotice";

@@ -293,7 +293,13 @@ export interface ModelCandidate {
   backend_ref: string;
 }
 
-export type AgentToolPermissionPolicy = { type: "always_allow" | "always_ask" };
+export type AgentToolPermissionPolicy = { type: "always_allow" | "always_ask" | "auto" };
+
+export interface PermissionCapabilityView {
+  auto_mode: "unavailable" | "observing_only" | "model_backed";
+  evaluator_kind?: "system_one" | "llm" | null;
+  reason?: string | null;
+}
 
 export interface AgentToolDefaultConfig {
   enabled?: boolean;

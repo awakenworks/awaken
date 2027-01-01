@@ -4,7 +4,7 @@ import { agentEditorPath, memoryReturnPath, memoryStorePath } from "../lib/navig
 import { text as uiText, useTranslationUpdates } from "../i18n";
 import ApiProblemNotice from "../components/app/ApiProblemNotice";
 import { ArrowLeft, ArrowRight, Plus, Settings } from "@awaken/ui/icons";
-import { Button, Card, InlineNotice } from "@awaken/ui";
+import { Button, Card, InlineNotice } from "@awaken/ui/core";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate, useParams, useSearchParams } from "react-router";
 import DreamCreateModal from "../components/memory/DreamCreateModal";

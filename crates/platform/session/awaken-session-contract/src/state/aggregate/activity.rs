@@ -144,6 +144,17 @@ impl SessionActivityOperations<'_> {
     /// Publish physical readiness together with the admitted activity's
     /// execution state and its first runtime interval.
     pub fn realization_ready(&mut self, now: u64) -> Result<bool, SessionExecutionTransitionError> {
+        self.realization_ready_at(now, 0)
+    }
+
+    /// Publish physical readiness while anchoring any newly opened runtime
+    /// interval at or above both the live Runtime store cursor and every
+    /// commit cursor already recorded on the Session root.
+    pub fn realization_ready_at(
+        &mut self,
+        now: u64,
+        runtime_commit_cursor: u64,
+    ) -> Result<bool, SessionExecutionTransitionError> {
         let state = &mut self.aggregate.state;
         let initial_ready = !state.has_active_activities()
             && state.activity_epoch == 0
@@ -156,7 +167,7 @@ impl SessionActivityOperations<'_> {
                 }
                 next.transition_execution(SessionExecutionState::Running)?;
             }
-            let admitted_after = next.recorded_runtime_commit_cursor();
+            let admitted_after = runtime_commit_cursor.max(next.recorded_runtime_commit_cursor());
             next.begin_runtime_interval(now, admitted_after);
         } else if next.execution != SessionExecutionState::Running {
             next.transition_execution(SessionExecutionState::Idle)?;

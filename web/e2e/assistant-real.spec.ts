@@ -1,6 +1,6 @@
 import { expect, test, type APIRequestContext } from "@playwright/test";
 import { MANAGED_HEADERS, MEMORY_HEADERS } from "./betas";
-import { workspaceId } from "./workspace";
+import { workspaceApiPath, workspaceId } from "./workspace";
 import { typedAgentTools } from "../test-support/agent-tools.mjs";
 import { openAgentConfiguration } from "./agent-editor-journey";
 
@@ -270,6 +270,41 @@ test("Publish hands an invalid Draft to KIMI, highlights the repair, then asks o
   const repaired = await (await request.get(`/v1/config/agents/${id}`)).json();
   expect(repaired.tools).not.toContain("tool_that_does_not_exist");
   await expect(page.getByRole("tab", { name: "Build" }).locator(".agent-change-dot")).toBeVisible();
+});
+
+test("POST /v1/config/assist/suggest returns schema-valid agent_co_optimize patches (real model)", async ({ request }) => {
+  await configureKimi(request);
+  const path = await workspaceApiPath(request, "/v1/config/assist/suggest");
+  const response = await request.post(path, {
+    data: {
+      kind: "agent_co_optimize",
+      current: {
+        name: "weekly report",
+        id: "weekly-report",
+        description: "",
+        system: "",
+        tools: ["read"],
+      },
+      instruction: "Generate clear system instructions and a concise description for a weekly engineering status report agent.",
+    },
+  });
+  expect(response.status(), await response.text()).toBe(200);
+  const proposal = await response.json() as {
+    id?: string;
+    rationale?: string;
+    sourceLabel?: string;
+    patches?: Array<{ field?: string; label?: string; before?: string; after?: string; defaultSelected?: boolean }>;
+  };
+  expect(typeof proposal.id === "string" && proposal.id.trim().length > 0).toBe(true);
+  expect(typeof proposal.rationale === "string" && proposal.rationale.trim().length > 0).toBe(true);
+  expect(typeof proposal.sourceLabel === "string" && proposal.sourceLabel.trim().length > 0).toBe(true);
+  expect(Array.isArray(proposal.patches) && proposal.patches.length > 0).toBe(true);
+  const fields = new Set((proposal.patches ?? []).map((patch) => patch.field));
+  expect(fields.has("system") || fields.has("description")).toBe(true);
+  for (const patch of proposal.patches ?? []) {
+    expect(typeof patch.field === "string" && patch.field.length > 0).toBe(true);
+    expect(typeof patch.after === "string" && patch.after.trim().length > 0).toBe(true);
+  }
 });
 
 async function throwOnSessionFailure(request: APIRequestContext, sessionId: string) {

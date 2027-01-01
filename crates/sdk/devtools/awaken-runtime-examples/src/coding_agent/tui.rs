@@ -27,6 +27,10 @@ type Term = Terminal<CrosstermBackend<Stdout>>;
 
 /// Run the TUI loop until the user quits. `runtime` is the Tokio runtime used to
 /// drive each (async) turn synchronously.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "interactive TUI example owns a top-level Tokio runtime on its terminal event thread"
+)]
 pub fn run(
     runtime: tokio::runtime::Runtime,
     session: CodingSession,

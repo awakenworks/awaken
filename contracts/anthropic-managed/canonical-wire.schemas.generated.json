@@ -927,9 +927,12 @@
         }
       },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
-      "description": "`DeletedSkill`.",
+      "description": "`DeletedSkill` (SDK `1.25.0+`, `?beta=true` and GA).",
       "properties": {
         "id": {
+          "type": "string"
+        },
+        "skill_id": {
           "type": "string"
         },
         "type": {
@@ -938,6 +941,7 @@
       },
       "required": [
         "id",
+        "skill_id",
         "type"
       ],
       "title": "DeletedSkill",
@@ -954,9 +958,12 @@
         }
       },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
-      "description": "`DeletedSkillVersion`.",
+      "description": "`DeletedSkillVersion` (SDK `1.25.0+`, `?beta=true` and GA).",
       "properties": {
         "id": {
+          "type": "string"
+        },
+        "skill_version_id": {
           "type": "string"
         },
         "type": {
@@ -965,6 +972,7 @@
       },
       "required": [
         "id",
+        "skill_version_id",
         "type"
       ],
       "title": "DeletedSkillVersion",

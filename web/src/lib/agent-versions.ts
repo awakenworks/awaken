@@ -51,6 +51,14 @@ export function useAgentVersions(agentId: string | undefined, enabled = true) {
   return { current, history, rows: agentVersionRows(history.data?.pages) };
 }
 
+export function usePublishedAgentVersion(agentId: string | undefined, enabled = true): number | undefined {
+  const versions = useAgentVersions(agentId, enabled);
+  const head = versions.current.data;
+  return !versions.history.isError && head && agentVersionLifecycle(head) === "published" && safeAgentVersion(head.version)
+    ? head.version
+    : undefined;
+}
+
 export async function refreshAgentVersions(client: QueryClient, workspace: string, agentId: string) {
   await client.invalidateQueries({ queryKey: ["config-agent-versions", workspace, agentId] });
 }

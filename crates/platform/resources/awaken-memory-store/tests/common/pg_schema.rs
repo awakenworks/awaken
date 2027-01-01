@@ -1,6 +1,6 @@
 //! One fresh, uniquely named PostgreSQL schema per test, and independent pools
 //! on it. Shared by the Memory acceptance files that need two real clients.
-#![allow(dead_code)] // Each integration binary uses a different subset.
+#![allow(dead_code, unreachable_pub)] // Each integration binary uses a different subset.
 
 use sqlx::Executor as _;
 use sqlx::postgres::{PgConnectOptions, PgPool};

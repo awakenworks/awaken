@@ -91,6 +91,24 @@ use crate::tools::compile_agent_tools;
 use super::agent::{AgentMcpServer, AgentSkill};
 use super::resource::{ResourceInput, SessionResource};
 
+/// `BetaManagedAgentsSessionAsyncTools` / `BetaManagedAgentsSessionAsyncToolsParams`.
+///
+/// Whether the agent can keep working while its tool calls run. Struct variants
+/// (not unit variants) keep `deny_unknown_fields` real on the internally tagged
+/// enum so extra sibling properties fail closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SessionAsyncTools {
+    Enabled {},
+    Disabled {},
+}
+
+impl Default for SessionAsyncTools {
+    fn default() -> Self {
+        Self::Disabled {}
+    }
+}
+
 /// `SessionCreateParams`.
 ///
 /// `POST /v1/sessions` request body. The boundary is deliberately closed: an
@@ -99,6 +117,8 @@ use super::resource::{ResourceInput, SessionResource};
 #[serde(deny_unknown_fields)]
 pub struct SessionCreateParams {
     pub agent: AgentRef,
+    #[serde(default, deserialize_with = "super::presence::optional_non_null")]
+    pub async_tools: Option<SessionAsyncTools>,
     #[serde(default)]
     pub budget: Option<BudgetLimit>,
     /// Events admitted atomically with Session creation. The state layer validates
@@ -128,6 +148,7 @@ impl SessionCreateParams {
     pub fn new(agent: impl Into<String>, environment_id: impl Into<String>) -> Self {
         Self {
             agent: AgentRef::Id(agent.into()),
+            async_tools: None,
             budget: None,
             initial_events: Vec::new(),
             environment_id: environment_id.into(),
@@ -156,6 +177,9 @@ impl SessionCreateParams {
 
     pub fn validate_public(&self) -> Result<(), String> {
         self.validate_common()?;
+        if matches!(self.async_tools, Some(SessionAsyncTools::Enabled {})) {
+            return Err("async_tools enabled is not supported on this service".into());
+        }
         if self.initial_events.iter().any(|event| {
             !matches!(
                 event,
@@ -521,6 +545,7 @@ pub struct Session {
     #[serde(rename = "type")]
     pub kind: &'static str,
     pub agent: SessionAgent,
+    pub async_tools: SessionAsyncTools,
     pub budget: Option<BudgetLimit>,
     pub environment_id: String,
     pub created_at: String,
@@ -573,7 +598,7 @@ pub enum ConfirmResult {
 
 /// The SDK's closed permission decision attached to Agent tool-use events.
 ///
-/// SDK: inline — `BetaManagedAgentsAgentToolUseEvent.evaluated_permission` (also on the MCP tool-use event).
+/// SDK: inline — `BetaManagedAgentsAgentToolUseEvent.evaluated_permission` (also on the MCP and custom tool-use events).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EvaluatedPermission {
@@ -868,6 +893,10 @@ pub enum OutboundKind {
     AgentCustomToolUse {
         name: String,
         input: Value,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        evaluated_permission: Option<EvaluatedPermission>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        evaluation: Option<ToolEvaluation>,
         #[serde(skip_serializing_if = "Option::is_none")]
         session_thread_id: Option<String>,
     },
@@ -1681,6 +1710,42 @@ mod tests {
             }))
             .unwrap();
         assert!(unsupported_initial_event.validate_public().is_err(), "R5");
+
+        let disabled_async: SessionCreateParams = serde_json::from_value(serde_json::json!({
+            "agent":"assistant", "environment_id":"environment_1",
+            "async_tools":{"type":"disabled"}
+        }))
+        .unwrap();
+        assert_eq!(
+            disabled_async.async_tools,
+            Some(SessionAsyncTools::Disabled {})
+        );
+        assert!(disabled_async.validate_public().is_ok(), "R6 disabled");
+
+        let enabled_async: SessionCreateParams = serde_json::from_value(serde_json::json!({
+            "agent":"assistant", "environment_id":"environment_1",
+            "async_tools":{"type":"enabled"}
+        }))
+        .unwrap();
+        assert_eq!(
+            enabled_async.async_tools,
+            Some(SessionAsyncTools::Enabled {})
+        );
+        assert!(
+            enabled_async.validate_public().is_err(),
+            "R7 enabled rejected"
+        );
+
+        for invalid_async in [
+            serde_json::json!({"agent":"assistant","environment_id":"environment_1","async_tools":null}),
+            serde_json::json!({"agent":"assistant","environment_id":"environment_1","async_tools":{"type":"disabled","extra":1}}),
+            serde_json::json!({"agent":"assistant","environment_id":"environment_1","async_tools":{"type":"unknown"}}),
+        ] {
+            assert!(
+                serde_json::from_value::<SessionCreateParams>(invalid_async).is_err(),
+                "R8 closed async_tools wire shape"
+            );
+        }
     }
 
     #[test]
@@ -1991,6 +2056,7 @@ mod tests {
             SessionError::from_run_state(&RunState::Ended(EndCause::Error(Failure::Inference {
                 code: "rate_limited".into(),
                 message: "slow down".into(),
+                retry_after_secs: None,
             })))
             .unwrap();
         assert_eq!(error.kind, "model_rate_limited_error");
@@ -1999,6 +2065,7 @@ mod tests {
             SessionError::from_run_state(&RunState::Ended(EndCause::Error(Failure::Inference {
                 code: "overloaded".into(),
                 message: "provider capacity exhausted".into(),
+                retry_after_secs: None,
             })))
             .unwrap();
         assert_eq!(overloaded.kind, "model_overloaded_error");

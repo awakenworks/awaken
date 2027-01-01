@@ -204,11 +204,17 @@ pub(super) async fn converge(
             if let Some(effect_fence) = context.effect_fence {
                 runtime.validate_effect_fence(effect_fence)?;
             }
-            dispose_unscheduled_pod(
+            let claim_disposition = UnscheduledClaimDisposition::from_realization(
+                context.intent,
+                continuation::claim_required(plan, runtime.continuation_volume.is_some()),
+                context.effect_fence,
+            );
+            dispose_unscheduled_pod_with_claim(
                 runtime,
                 pod_name,
                 expected_pod_uid,
                 context.attempt.as_str(),
+                claim_disposition,
                 &admit,
             )
             .await
@@ -246,15 +252,103 @@ pub(super) async fn converge(
     }
 }
 
+/// Why an unscheduled Pod's Continuation PVC is preserved or skipped during
+/// capacity-unavailability cleanup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ClaimPreservationReason {
+    /// `Rebuild` reuses an existing user continuation PVC; unscheduled cleanup
+    /// must never delete it.
+    RebuildPreservesExistingClaim,
+    /// Ephemeral realization has no continuation PVC.
+    NoContinuationClaim,
+    /// Unfenced test or legacy call has no effect-fence authority to delete a PVC.
+    NoEffectFence,
+}
+
+/// Compile-time exhaustive disposition for Continuation PVC cleanup when a Pod
+/// fails scheduling (`CapacityUnavailable`). Every caller must obtain this
+/// through [`Self::from_realization`], which matches `ContainerRealizationIntent`
+/// exhaustively so adding a new realization intent forces an explicit disposal
+/// decision at compile time.
+#[must_use]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum UnscheduledClaimDisposition<'a> {
+    DisposeUnboundCreateClaim(&'a SandboxEffectFence),
+    PreserveOrNoClaim(ClaimPreservationReason),
+}
+
+impl<'a> UnscheduledClaimDisposition<'a> {
+    pub(super) fn from_realization(
+        intent: &ContainerRealizationIntent,
+        claim_required: bool,
+        effect_fence: Option<&'a SandboxEffectFence>,
+    ) -> Self {
+        match intent {
+            ContainerRealizationIntent::Rebuild { .. } => {
+                Self::PreserveOrNoClaim(ClaimPreservationReason::RebuildPreservesExistingClaim)
+            }
+            ContainerRealizationIntent::Create => {
+                if !claim_required {
+                    return Self::PreserveOrNoClaim(ClaimPreservationReason::NoContinuationClaim);
+                }
+                match effect_fence {
+                    Some(fence) => Self::DisposeUnboundCreateClaim(fence),
+                    None => Self::PreserveOrNoClaim(ClaimPreservationReason::NoEffectFence),
+                }
+            }
+        }
+    }
+
+    pub(super) fn disposal_fence(self) -> Option<&'a SandboxEffectFence> {
+        match self {
+            Self::DisposeUnboundCreateClaim(fence) => Some(fence),
+            Self::PreserveOrNoClaim(_) => None,
+        }
+    }
+}
+
+/// Pure decision predicate for deleting an observed PVC after an unscheduled
+/// `Create` Pod has been disposed. Never returns `true` for a bound volume,
+/// non-Pending claim, mismatched UID, or mismatched effect fence.
+#[must_use]
+pub(super) fn should_dispose_observed_claim(
+    matches_uid: bool,
+    volume_bound: bool,
+    is_pending: bool,
+    fence_matches: bool,
+) -> bool {
+    matches_uid && !volume_bound && is_pending && fence_matches
+}
+
 /// Delete one exact unscheduled Pod incarnation through the UID- and
 /// resourceVersion-fenced Pod disposal, releasing the broker's original-Create
 /// guard this attempt's Create installed. Another incarnation under the stable
 /// name, or an absent Pod, is not ours to delete.
+#[cfg(test)]
 pub(super) async fn dispose_unscheduled_pod(
     runtime: &K8sRuntime,
     name: &str,
     uid: &str,
     attempt: &str,
+    admit: &(dyn Fn() -> Result<(), RuntimeError> + Sync),
+) -> Result<(), RuntimeError> {
+    dispose_unscheduled_pod_with_claim(
+        runtime,
+        name,
+        uid,
+        attempt,
+        UnscheduledClaimDisposition::PreserveOrNoClaim(ClaimPreservationReason::NoEffectFence),
+        admit,
+    )
+    .await
+}
+
+pub(super) async fn dispose_unscheduled_pod_with_claim(
+    runtime: &K8sRuntime,
+    name: &str,
+    uid: &str,
+    attempt: &str,
+    claim_disposition: UnscheduledClaimDisposition<'_>,
     admit: &(dyn Fn() -> Result<(), RuntimeError> + Sync),
 ) -> Result<(), RuntimeError> {
     admit()?;
@@ -298,7 +392,44 @@ pub(super) async fn dispose_unscheduled_pod(
             .await?;
     }
     super::lifecycle::await_exact_pod_deleted(runtime, name, uid, admit).await?;
-    participants::finish_projected(runtime, &projected, name, false, admit).await
+    participants::finish_projected(runtime, &projected, name, false, admit).await?;
+    // Reclaim a freshly created, never-bound Pending continuation PVC owned by
+    // this exact Create effect so repeated Unschedulable attempts cannot leak
+    // orphan Pending PVCs. Rebuild claims and already-Bound PVCs are untouched.
+    if let (Some(expected_fence), Some(claim_uid)) = (
+        claim_disposition.disposal_fence(),
+        continuation::bound_claim_uid(&pod),
+    ) {
+        admit()?;
+        let claim_name = super::continuation_claim_for_pod(name)?;
+        let claims = runtime.persistent_volume_claims();
+        if let Some(claim) = super::get_optional(&claims, &claim_name).await? {
+            admit()?;
+            let volume_bound = claim
+                .spec
+                .as_ref()
+                .and_then(|spec| spec.volume_name.as_deref())
+                .is_some_and(|vol| !vol.trim().is_empty());
+            let is_pending = claim
+                .status
+                .as_ref()
+                .and_then(|status| status.phase.as_deref())
+                .is_none_or(|phase| phase == "Pending");
+            let same_effect = pod_effect_fence(claim.metadata.annotations.as_ref())?
+                .as_ref()
+                .is_some_and(|fence| {
+                    continuation::original_claim_effect_matches(expected_fence, fence)
+                });
+            let matches_uid = claim.metadata.uid.as_deref() == Some(claim_uid);
+            if should_dispose_observed_claim(matches_uid, volume_bound, is_pending, same_effect)
+                && let Some(pending) =
+                    continuation::initiate_claim_deletion(&claims, name, claim_uid, admit).await?
+            {
+                continuation::await_claim_deletion(&claims, &pending, admit).await?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Realize or adopt the one exact checkpoint-restore target. Ordinary

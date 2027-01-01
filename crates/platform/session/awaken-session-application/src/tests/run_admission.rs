@@ -309,6 +309,8 @@ struct ActivationOnlySessionRunRuntime {
     >,
     adoptions: Mutex<Vec<(String, String, String)>>,
     already_reserved: AtomicBool,
+    coordinated: Mutex<Vec<awaken_session_execution_contract::CoordinatedThreadLink>>,
+    interrupted_children: Mutex<Vec<(String, String)>>,
 }
 
 #[async_trait::async_trait]
@@ -650,6 +652,13 @@ impl awaken_session_execution_contract::ChildRunCoordination for ActivationOnlyS
         session_id: &awaken_session_types::SessionId,
         child_thread_id: &awaken_agent_contract::agent::thread::Id,
     ) -> Result<(), awaken_runtime_contract::runs::RunError> {
+        if !self.coordinated.lock().unwrap().is_empty() {
+            self.interrupted_children
+                .lock()
+                .unwrap()
+                .push((session_id.as_str().to_owned(), child_thread_id.0.clone()));
+            return Ok(());
+        }
         awaken_session_execution_contract::NeutralRuntime
             .interrupt_session_thread(session_id, child_thread_id)
             .await
@@ -816,6 +825,23 @@ impl awaken_session_execution_contract::SessionCoordinationReads
         Vec<awaken_session_execution_contract::CoordinatedThreadLink>,
         awaken_runtime_contract::runs::RunError,
     > {
+        let matched: Option<Vec<_>> = {
+            let configured = self.coordinated.lock().unwrap();
+            if configured.is_empty() {
+                None
+            } else {
+                Some(
+                    configured
+                        .iter()
+                        .filter(|link| link.session_id == *session_id)
+                        .cloned()
+                        .collect(),
+                )
+            }
+        };
+        if let Some(matched) = matched {
+            return Ok(matched);
+        }
         awaken_session_execution_contract::NeutralRuntime
             .coordinated_threads(session_id, observed_root)
             .await
@@ -2765,4 +2791,132 @@ async fn unreadable_admission_scope_refuses_the_run_before_any_reservation() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn child_thread_ownership_list_history_and_stop_are_fenced_to_parent_and_owner() {
+    use awaken_runtime_contract::runs::OwnedRuns as _;
+
+    let repository: Arc<dyn crate::SessionStore> = Arc::new(
+        awaken_session_store::SqliteManagedSessionRepository::open_in_memory()
+            .await
+            .expect("session repository"),
+    );
+    create(
+        repository.as_ref(),
+        persisted("sesn_parent_owned", false, "idle"),
+    )
+    .await;
+
+    let runtime = Arc::new(ActivationOnlySessionRunRuntime::default());
+    runtime.coordinated.lock().unwrap().push(
+        awaken_session_execution_contract::CoordinatedThreadLink {
+            session_id: SessionId::from("sesn_parent_owned"),
+            thread_id: awaken_agent_contract::agent::thread::Id("sthr_sub_1".into()),
+            target: awaken_session_execution_contract::CoordinatedThreadTarget::Agent {
+                agent_id: "researcher".into(),
+            },
+            latest_run_id: Some(awaken_agent_contract::agent::run::Id("run_sub_1".into())),
+            created_by_operation_id: "op_sub_1".into(),
+        },
+    );
+
+    let sessions = Arc::new(application_with_runtime(
+        runtime.clone(),
+        repository,
+        Arc::new(RecordingEnvironmentSource::default()),
+    ));
+    let protocol = SessionRunApplication::new(
+        Arc::new(ProtocolProjectionRuntime),
+        sessions.run_admissions(),
+        sessions.coordination(),
+        |_| Ok("workspace".into()),
+        |_| Ok(Some("agent".into())),
+    );
+
+    // Ownership truth table
+    assert!(
+        protocol
+            .owns_child_thread("workspace", "sesn_parent_owned", "sthr_sub_1")
+            .await
+            .unwrap()
+    );
+    assert!(
+        !protocol
+            .owns_child_thread("workspace", "sesn_parent_owned", "sesn_parent_owned")
+            .await
+            .unwrap(),
+        "primary thread id is not a child thread"
+    );
+    assert!(
+        !protocol
+            .owns_child_thread("workspace", "sesn_parent_owned", "sthr_foreign")
+            .await
+            .unwrap()
+    );
+    assert!(
+        !protocol
+            .owns_child_thread("ws-other", "sesn_parent_owned", "sthr_sub_1")
+            .await
+            .unwrap(),
+        "foreign workspace never sees child thread"
+    );
+
+    // List children
+    let listed = protocol
+        .list_child_threads_for_owner("workspace", "sesn_parent_owned")
+        .await
+        .unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, "sthr_sub_1");
+    assert_eq!(listed[0].agent_id.as_deref(), Some("researcher"));
+    assert!(
+        protocol
+            .list_child_threads_for_owner("ws-other", "sesn_parent_owned")
+            .await
+            .is_err()
+    );
+
+    // History read fenced to owned child
+    assert!(
+        protocol
+            .history_child_thread_for_owner("workspace", "sesn_parent_owned", "sthr_sub_1")
+            .await
+            .is_ok()
+    );
+    assert!(
+        protocol
+            .history_child_thread_for_owner("workspace", "sesn_parent_owned", "sthr_foreign")
+            .await
+            .is_err()
+    );
+    assert!(
+        protocol
+            .history_child_thread_for_owner("ws-other", "sesn_parent_owned", "sthr_sub_1")
+            .await
+            .is_err()
+    );
+
+    // Isolated stop interrupts only the owned child thread
+    let receipt = protocol
+        .stop_child_thread_for_owner("workspace", "sesn_parent_owned", "sthr_sub_1")
+        .await
+        .unwrap();
+    assert_eq!(receipt.thread_id, "sthr_sub_1");
+    assert_eq!(
+        *runtime.interrupted_children.lock().unwrap(),
+        vec![("sesn_parent_owned".to_owned(), "sthr_sub_1".to_owned())]
+    );
+    assert!(
+        protocol
+            .stop_child_thread_for_owner("workspace", "sesn_parent_owned", "sthr_foreign")
+            .await
+            .is_err()
+    );
+    assert!(
+        protocol
+            .stop_child_thread_for_owner("ws-other", "sesn_parent_owned", "sthr_sub_1")
+            .await
+            .is_err()
+    );
 }

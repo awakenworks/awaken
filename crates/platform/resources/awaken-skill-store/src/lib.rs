@@ -358,6 +358,23 @@ impl SkillStore for InMemorySkillStore {
             .unwrap_or_default())
     }
 
+    async fn list_active_skill_ids(
+        &self,
+        workspace_id: &str,
+    ) -> Result<Vec<String>, SkillStoreError> {
+        Ok(self
+            .inner
+            .lock()
+            .get(workspace_id)
+            .map(|ws| {
+                ws.values()
+                    .filter(|aggregate| !aggregate.deleted)
+                    .map(|aggregate| aggregate.definition.id.to_string())
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+
     async fn snapshot_latest_versions(
         &self,
         workspace_id: &str,
@@ -721,6 +738,18 @@ impl SkillStore for FsSkillStore {
             .visible_aggregates(workspace_id)?
             .into_iter()
             .map(|aggregate| aggregate.definition)
+            .collect())
+    }
+
+    async fn list_active_skill_ids(
+        &self,
+        workspace_id: &str,
+    ) -> Result<Vec<String>, SkillStoreError> {
+        let _guard = self.shared_lock()?;
+        Ok(self
+            .visible_aggregates(workspace_id)?
+            .into_iter()
+            .map(|aggregate| aggregate.definition.id.to_string())
             .collect())
     }
 

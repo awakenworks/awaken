@@ -303,57 +303,77 @@ impl HttpExecutableEnvironmentRegistrar {
                     break;
                 }
             };
-            if response.is_unauthorized() {
-                let rotated = awaken_service_auth_contract::service_bearer_token_rotated(
-                    self.token_source.as_ref(),
-                    bearer_token.as_ref(),
-                )
-                .map_err(ExecutableEnvironmentRegistrationError::Unavailable)?;
-                if attempt < IDEMPOTENT_ATTEMPTS && rotated {
-                    continue;
-                }
-                return Err(ExecutableEnvironmentRegistrationError::Invalid(
-                    "Coordinator rejected registration credentials".into(),
-                ));
-            }
             let status = response.status();
             let decoded = serde_json::from_str::<
                 Option<Result<O, ExecutableEnvironmentRegistrationError>>,
             >(response.body());
-            if response.is_success() {
-                return decoded
-                    .map_err(|error| {
-                        ExecutableEnvironmentRegistrationError::Unavailable(format!(
-                            "Coordinator registration response decode failed: {error}"
-                        ))
-                    })?
-                    .ok_or_else(|| {
-                        ExecutableEnvironmentRegistrationError::Unavailable(
-                            "Coordinator returned an empty registration response".into(),
-                        )
-                    })?;
-            }
-            if let Ok(Some(Err(error))) = decoded {
-                if matches!(
-                    error,
-                    ExecutableEnvironmentRegistrationError::Unavailable(_)
-                        | ExecutableEnvironmentRegistrationError::Storage(_)
-                ) && attempt < IDEMPOTENT_ATTEMPTS
-                {
-                    last_unavailable = Some(error.to_string());
-                    tokio::time::sleep(RETRY_DELAY).await;
-                    continue;
+            match awaken_service_auth_contract::classify_internal_http_status(status, false) {
+                awaken_service_auth_contract::InternalHttpStatusDecision::Success => {
+                    match decoded {
+                        Ok(Some(Ok(value))) => return Ok(value),
+                        Ok(Some(Err(error))) => return Err(error),
+                        Ok(None) => {
+                            last_unavailable =
+                                Some("Coordinator returned an empty registration response".into());
+                        }
+                        Err(error) => {
+                            last_unavailable = Some(format!(
+                                "Coordinator registration response decode failed: {error}"
+                            ));
+                        }
+                    }
+                    if attempt < IDEMPOTENT_ATTEMPTS {
+                        tokio::time::sleep(RETRY_DELAY).await;
+                        continue;
+                    }
+                    break;
                 }
-                return Err(error);
+                awaken_service_auth_contract::InternalHttpStatusDecision::Unauthorized => {
+                    let rotated = awaken_service_auth_contract::service_bearer_token_rotated(
+                        self.token_source.as_ref(),
+                        bearer_token.as_ref(),
+                    )
+                    .map_err(ExecutableEnvironmentRegistrationError::Unavailable)?;
+                    if attempt < IDEMPOTENT_ATTEMPTS && rotated {
+                        continue;
+                    }
+                    return Err(ExecutableEnvironmentRegistrationError::Invalid(
+                        "Coordinator rejected registration credentials".into(),
+                    ));
+                }
+                awaken_service_auth_contract::InternalHttpStatusDecision::TerminalClientError
+                | awaken_service_auth_contract::InternalHttpStatusDecision::AbsentConflict => {
+                    if let Ok(Some(Err(error))) = decoded {
+                        return Err(error);
+                    }
+                    return Err(ExecutableEnvironmentRegistrationError::Unavailable(
+                        format!("Coordinator registration returned {status}"),
+                    ));
+                }
+                awaken_service_auth_contract::InternalHttpStatusDecision::RetryServerError => {
+                    if let Ok(Some(Err(error))) = decoded {
+                        if matches!(
+                            error,
+                            ExecutableEnvironmentRegistrationError::Unavailable(_)
+                                | ExecutableEnvironmentRegistrationError::Storage(_)
+                        ) && attempt < IDEMPOTENT_ATTEMPTS
+                        {
+                            last_unavailable = Some(error.to_string());
+                            tokio::time::sleep(RETRY_DELAY).await;
+                            continue;
+                        }
+                        return Err(error);
+                    }
+                    if attempt < IDEMPOTENT_ATTEMPTS {
+                        last_unavailable = Some(format!("Coordinator returned {status}"));
+                        tokio::time::sleep(RETRY_DELAY).await;
+                        continue;
+                    }
+                    return Err(ExecutableEnvironmentRegistrationError::Unavailable(
+                        format!("Coordinator registration returned {status}"),
+                    ));
+                }
             }
-            if response.is_server_error() && attempt < IDEMPOTENT_ATTEMPTS {
-                last_unavailable = Some(format!("Coordinator returned {status}"));
-                tokio::time::sleep(RETRY_DELAY).await;
-                continue;
-            }
-            return Err(ExecutableEnvironmentRegistrationError::Unavailable(
-                format!("Coordinator registration returned {status}"),
-            ));
         }
         Err(ExecutableEnvironmentRegistrationError::Unavailable(
             last_unavailable.unwrap_or_else(|| "Coordinator registration unavailable".into()),
@@ -599,5 +619,124 @@ mod tests {
 
         stop.send(()).unwrap();
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn environment_registrar_recovers_from_real_tcp_drop_truncated_200_401_and_503() {
+        use awaken_environment_contract::{DefaultEnvironmentSelection, EnvironmentRevision};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        #[derive(Clone, Copy)]
+        enum Fault {
+            TcpDrop,
+            Truncated200,
+            UnauthorizedRotate,
+            ServiceUnavailable,
+            BadRequest,
+        }
+        struct RotatingTokens {
+            reads: AtomicUsize,
+            rotate: bool,
+        }
+        impl ServiceBearerTokenSource for RotatingTokens {
+            fn current_token(&self) -> Result<Arc<str>, String> {
+                let n = self.reads.fetch_add(1, Ordering::SeqCst);
+                if self.rotate && n >= 2 {
+                    Ok(Arc::from("rotated-secret"))
+                } else {
+                    Ok(Arc::from("initial-secret"))
+                }
+            }
+        }
+        let ok_body =
+            serde_json::to_string(&Some(Ok::<(), ExecutableEnvironmentRegistrationError>(())))
+                .unwrap();
+
+        for (fault, expect_ok, expect_hits) in [
+            (Fault::TcpDrop, true, 2),
+            (Fault::Truncated200, true, 2),
+            (Fault::UnauthorizedRotate, true, 2),
+            (Fault::ServiceUnavailable, true, 2),
+            (Fault::BadRequest, false, 1),
+        ] {
+            let hits = Arc::new(AtomicUsize::new(0));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let ok_body = ok_body.clone();
+            let server = tokio::spawn({
+                let hits = hits.clone();
+                async move {
+                    loop {
+                        let Ok((mut socket, _)) = listener.accept().await else {
+                            break;
+                        };
+                        let hits = hits.clone();
+                        let ok_body = ok_body.clone();
+                        tokio::spawn(async move {
+                            let mut buf = vec![0_u8; 8192];
+                            let n = socket.read(&mut buf).await.unwrap_or(0);
+                            let req = String::from_utf8_lossy(&buf[..n]);
+                            let attempt = hits.fetch_add(1, Ordering::SeqCst);
+                            match (fault, attempt) {
+                                (Fault::TcpDrop, 0) => drop(socket),
+                                (Fault::Truncated200, 0) => {
+                                    let _ = socket
+                                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\n{\"Ok\"")
+                                        .await;
+                                }
+                                (Fault::UnauthorizedRotate, 0) => {
+                                    let _ = socket
+                                        .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                                        .await;
+                                }
+                                (Fault::UnauthorizedRotate, _) => {
+                                    assert!(req.contains("Bearer rotated-secret"));
+                                    let resp = format!(
+                                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                        ok_body.len(),
+                                        ok_body
+                                    );
+                                    let _ = socket.write_all(resp.as_bytes()).await;
+                                }
+                                (Fault::ServiceUnavailable, 0) => {
+                                    let _ = socket
+                                        .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                                        .await;
+                                }
+                                (Fault::BadRequest, _) => {
+                                    let _ = socket
+                                        .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                                        .await;
+                                }
+                                _ => {
+                                    let resp = format!(
+                                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                        ok_body.len(),
+                                        ok_body
+                                    );
+                                    let _ = socket.write_all(resp.as_bytes()).await;
+                                }
+                            }
+                        });
+                    }
+                }
+            });
+            let tokens = Arc::new(RotatingTokens {
+                reads: AtomicUsize::new(0),
+                rotate: matches!(fault, Fault::UnauthorizedRotate),
+            });
+            let client =
+                HttpExecutableEnvironmentRegistrar::with_token_source(url, tokens).unwrap();
+            let result = client
+                .set_default_environment(DefaultEnvironmentSelection {
+                    environment_id: "env_team".into(),
+                    revision: EnvironmentRevision(2),
+                })
+                .await;
+            assert_eq!(result.is_ok(), expect_ok);
+            assert_eq!(hits.load(Ordering::SeqCst), expect_hits);
+            server.abort();
+        }
     }
 }

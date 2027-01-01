@@ -5,7 +5,7 @@
 import { text as uiText, useTranslationUpdates, RichText as UiText } from "../../i18n";
 import ApiProblemNotice from "../app/ApiProblemNotice";
 import { useState } from "react";
-import { Button } from "@awaken/ui";
+import { Button } from "@awaken/ui/core";
 import { Modal, TextField, TextAreaField, useConfirm } from "../ui";
 import { useUnsavedGuard } from "../../lib/useUnsavedGuard";
 import type { McpDefinition } from "../../lib/api/mcp-types";

@@ -4,6 +4,7 @@
 #[cfg_attr(not(test), expect(clippy::wildcard_imports))]
 use super::*;
 use awaken_dispatch_execution::{DispatchWorker, Error};
+use awaken_runtime::events::CommittedThreadView;
 pub(super) async fn construct_claimed_child(
     host: &crate::RunAssembly,
     claimed: &awaken_dispatch_contract::Claimed,
@@ -22,11 +23,45 @@ pub(super) async fn construct_claimed_child(
         .await
         .map_err(awaken_dispatch_execution::session_worker_resolver::map_admission_error)?;
     let environment = substrate.environment;
+    let commit = substrate.commit;
     let snapshot = &claimed.request.activation.snapshot;
-    let authorization = crate::config::effective_tool_authorization(
+    let async_evaluator = if let Some(resolver) = &host.capabilities.agent.auto_permission_resolver
+    {
+        let workspace = host
+            .capabilities
+            .thread_workspace(&session_thread_id.0)
+            .map_err(|err| {
+                awaken_dispatch_execution::session_execution::execution_error(err.to_string())
+            })?;
+        resolver
+            .resolve_for_session(
+                &workspace,
+                &session_thread_id.0,
+                crate::config::observing_tool_id_list(),
+            )
+            .await
+            .map_err(awaken_dispatch_execution::session_execution::execution_error)?
+    } else {
+        None
+    };
+    let context_provider = async_evaluator.as_ref().map(|_| {
+        let commit_reader = commit.clone();
+        let provider: Arc<dyn awaken_ext_permission::AutoContextProvider> = Arc::new(
+            crate::auto_permission::CommittedThreadAutoContextProvider::new(
+                Arc::new(move |tid| commit_reader.committed_messages(tid)),
+                session_thread_id.clone(),
+                true,
+                &snapshot.resolved_spec.tool_descriptors,
+            ),
+        );
+        provider
+    });
+    let authorization = crate::config::effective_tool_authorization_with_auto(
         &snapshot.resolved_spec.plugin_config,
         &[],
         &snapshot.resolved_spec.plugin_config.agent.toolsets,
+        async_evaluator,
+        context_provider,
     );
     let runtime = crate::config::build_runtime_with_authorization(
         host.capabilities.agent.llm.clone(),
@@ -36,7 +71,6 @@ pub(super) async fn construct_claimed_child(
         Some(host.capabilities.background_supervisor.clone()),
         &host.capabilities.tools.admin_tools,
     );
-    let commit = substrate.commit;
     let mut adapters = host
         .capabilities
         .child_execution_adapters(

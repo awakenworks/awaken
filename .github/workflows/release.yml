@@ -25,6 +25,11 @@ env:
   # proof gate; a candidate with abstract-only obligations cannot be published
   # with the Verified identity.
   AWAKEN_RELEASE_PROFILE: ${{ vars.AWAKEN_RELEASE_PROFILE || 'standard' }}
+  NODE_OPTIONS: "--no-warnings=ExperimentalWarning --network-family-autoselection-attempt-timeout=5000 --dns-result-order=ipv4first"
+  NPM_CONFIG_AUDIT: "false"
+  NPM_CONFIG_FUND: "false"
+  NPM_CONFIG_UPDATE_NOTIFIER: "false"
+  NPM_CONFIG_LOGLEVEL: "warn"
 
 jobs:
   quality:
@@ -83,7 +88,17 @@ jobs:
           else
             python3 scripts/ci/check_runner_disk.py --path . --min-free-gb 40 --warn-free-gb 60
           fi
+      - name: Check local pnpm
+        id: pnpm_check
+        shell: bash
+        run: |
+          if [ "$(pnpm --version 2>/dev/null || true)" = "11.6.0" ]; then
+            echo "installed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "installed=false" >> "$GITHUB_OUTPUT"
+          fi
       - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        if: steps.pnpm_check.outputs.installed != 'true'
         with:
           version: 11.6.0
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -130,7 +145,13 @@ jobs:
         with:
           key: release-${{ matrix.target }}
       - name: Install Console dependencies
-        run: pnpm install --frozen-lockfile
+        shell: bash
+        run: |
+          if [ "${GITHUB_ACTIONS:-}" = "true" ]; then
+            echo "::group::pnpm install --frozen-lockfile"
+            trap 'echo "::endgroup::"' EXIT
+          fi
+          pnpm install --frozen-lockfile --reporter=append-only
       - name: Download the exact quality invocation evidence
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
@@ -141,13 +162,16 @@ jobs:
           path: target/quality-evidence
       # Native execution, before packaging, shares the PR/formal suite owner.
       - name: Test native non-Windows Session observations and MCP recovery
+        id: session_observations
         if: runner.os != 'Windows'
         shell: bash
         run: |
-          npm ci --prefix e2e
+          if [ "${GITHUB_ACTIONS:-}" = "true" ]; then echo "::group::Install E2E dependencies"; fi
+          npm ci --prefix e2e --prefer-offline
+          if [ "${GITHUB_ACTIONS:-}" = "true" ]; then echo "::endgroup::"; fi
           scripts/ci/check-reliability.sh --session-observations
       - name: Retain native Session validation evidence
-        if: always() && runner.os != 'Windows'
+        if: always() && runner.os != 'Windows' && steps.session_observations.outcome != 'skipped'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: session-${{ github.sha }}-${{ github.run_attempt }}-${{ matrix.target }}
@@ -818,6 +842,7 @@ jobs:
           set -euo pipefail
           test "$GITHUB_REF_TYPE" = "tag"
           test "$GITHUB_REF_PROTECTED" = "true"
+          python3 scripts/ci/check_release_versions.py --tag "$GITHUB_REF_NAME"
           expected_version="${GITHUB_REF_NAME#v}"
           chart_version="$(sed -n 's/^version:[[:space:]]*//p' deploy/charts/awaken/Chart.yaml | tr -d '"' | head -n 1)"
           chart_app_version="$(sed -n 's/^appVersion:[[:space:]]*//p' deploy/charts/awaken/Chart.yaml | tr -d '"' | head -n 1)"

@@ -211,6 +211,7 @@ fn selected_run_state(kind: u8) -> Option<awaken_agent_contract::agent::run::Run
         6 => RunState::Ended(EndCause::Error(Failure::Inference {
             code: String::new(),
             message: String::new(),
+            retry_after_secs: None,
         })),
         7 => RunState::Ended(EndCause::Error(Failure::CapabilityBound)),
         8 => RunState::Ended(EndCause::Error(Failure::StateConflict)),

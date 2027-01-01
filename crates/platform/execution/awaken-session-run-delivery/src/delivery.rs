@@ -92,6 +92,9 @@ pub struct WorkerPlacement {
         Option<Arc<dyn awaken_session_configuration_contract::SkillCatalogApplication>>,
     /// The cross-node dispatch wake, a latency hint only.
     pub wake: Option<Arc<dyn awaken_dispatch_contract::WakeSignal>>,
+    /// Optional Worker directory used by explicit operator quarantine
+    /// retirement to verify the owning Worker incarnation is already closed.
+    pub worker_directory: Option<Arc<dyn awaken_worker_contract::WorkerDirectory>>,
     pub clock: Arc<dyn awaken_time::WallClock>,
     /// The model a Thread selecting none runs on.
     pub default_model: String,
@@ -213,6 +216,7 @@ impl WorkerPlacedSessions {
             coordination: self.clone(),
             coordination_reads: self.threads.clone(),
             dispatch_retirement: Some(self.threads.clone()),
+            dispatch_reads: Some(self.threads.clone()),
             budget: self.budgets.clone(),
             streaming_runs: self.clone(),
             thread_reads: self.ports.reads.clone(),
@@ -627,6 +631,7 @@ mod tests {
             memory_extractions,
             skill_catalog: None,
             wake: None,
+            worker_directory: None,
             clock,
             default_model: "provider/default".into(),
         });
@@ -2618,7 +2623,7 @@ mod tests {
         let path = directory.path().join("task-source-receipts.sqlite");
         let clock = awaken_time::system_clock();
         let store =
-            awaken_dispatch::SqliteDispatchStore::open(path.to_str().unwrap(), clock.clone())
+            awaken_dispatch_store::SqliteDispatchStore::open(path.to_str().unwrap(), clock.clone())
                 .await
                 .unwrap();
         let owner = Arc::new(AnyCoordinatorDispatch::from_durable_store(store, None));

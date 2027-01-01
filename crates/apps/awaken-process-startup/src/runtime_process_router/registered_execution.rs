@@ -121,6 +121,7 @@ impl RegisteredExecution {
             memory_extractions: extractions.clone(),
             skill_catalog: Some(resources.resource_application.skill_catalog_application()),
             wake,
+            worker_directory: Some(base.worker_directory.clone()),
             clock: clock.clone(),
             default_model,
         }));

@@ -538,3 +538,130 @@ async fn postgres_telemetry_configuration_cas_restart_and_scope() {
         "P5"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn postgres_permission_configuration_cas_isolation_restart_and_corrupt_readback() {
+    use awaken_config_resolver::{
+        PermissionStoreError, WorkspacePermissionConfiguration, WorkspacePermissionRepository,
+    };
+    use awaken_runtime_contract::permission_evaluation::{
+        AutoErrorFallback, AutoEvaluationConfig, AutoEvaluationMode, EvaluatorBackendConfig,
+        EvaluatorBackendKind, PermissionCheckEffect, PermissionCheckRule, PermissionCheckScope,
+        PermissionConfiguration, SystemOneThresholds,
+    };
+    use std::sync::Arc;
+
+    let Some(url) = schema_url("t_admin_permission_config").await else {
+        return;
+    };
+    let store = Arc::new(PostgresAdminStore::connect(&url).await.unwrap());
+    let first = WorkspacePermissionConfiguration::new("ws_pg".into())
+        .updated(
+            0,
+            PermissionConfiguration {
+                auto_evaluation: AutoEvaluationConfig {
+                    mode: AutoEvaluationMode::SystemOne,
+                    primary: Some(EvaluatorBackendConfig {
+                        kind: EvaluatorBackendKind::SystemOne,
+                        model_ref: "typesafe:jev-latest".into(),
+                        timeout_ms: 2_000,
+                        thresholds: SystemOneThresholds::default(),
+                    }),
+                    on_error: AutoErrorFallback::Indeterminate,
+                    checks: vec![PermissionCheckRule {
+                        id: "pg_guard".into(),
+                        match_tools: vec!["bash".into()],
+                        match_args: Vec::new(),
+                        prompt: "Mutates prod?".into(),
+                        effect: PermissionCheckEffect::Deny,
+                        threshold: Some(0.8),
+                        scope: PermissionCheckScope::AllAllowed,
+                    }],
+                    ..Default::default()
+                },
+            },
+        )
+        .unwrap();
+
+    // P4: Initial write succeeds; duplicate write at expected=0 returns Conflict.
+    store.put_permission_configuration(0, &first).await.unwrap();
+    assert_eq!(
+        store.put_permission_configuration(0, &first).await,
+        Err(PermissionStoreError::Conflict),
+        "P4"
+    );
+
+    // P1: Concurrent barrier CAS at revision=1 admits exactly one writer.
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let writers = [AutoErrorFallback::Deny, AutoErrorFallback::Indeterminate]
+        .into_iter()
+        .map(|fallback| {
+            let store = store.clone();
+            let barrier = barrier.clone();
+            let mut cfg = first.config.clone();
+            cfg.auto_evaluation.on_error = fallback;
+            let next = first.updated(1, cfg).unwrap();
+            tokio::spawn(async move {
+                barrier.wait().await;
+                store.put_permission_configuration(1, &next).await
+            })
+        })
+        .collect::<Vec<_>>();
+    let mut results = Vec::new();
+    for writer in writers {
+        results.push(writer.await.unwrap());
+    }
+    assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1, "P1");
+    assert_eq!(
+        results
+            .iter()
+            .filter(|r| matches!(r, Err(PermissionStoreError::Conflict)))
+            .count(),
+        1,
+        "P1 conflict"
+    );
+
+    let current = store
+        .get_permission_configuration("ws_pg")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(current.revision, 2);
+
+    // P2: Reopening via connect_existing preserves exact durable state.
+    let reopened = PostgresAdminStore::connect_existing(&url).await.unwrap();
+    assert_eq!(
+        reopened
+            .get_permission_configuration("ws_pg")
+            .await
+            .unwrap(),
+        Some(current),
+        "P2"
+    );
+    // P3: Cross-workspace isolation.
+    assert!(
+        reopened
+            .get_permission_configuration("ws_other")
+            .await
+            .unwrap()
+            .is_none(),
+        "P3"
+    );
+
+    // P5: Corrupt workspace_id in JSON payload fails closed on readback.
+    let raw = PgPool::connect(&url).await.unwrap();
+    sqlx::query(
+        "UPDATE admin_permission_configuration \
+         SET data = jsonb_set(data::jsonb, '{workspace_id}', '\"wrong\"')",
+    )
+    .execute(&raw)
+    .await
+    .unwrap();
+    assert!(
+        reopened
+            .get_permission_configuration("ws_pg")
+            .await
+            .is_err(),
+        "P5"
+    );
+}

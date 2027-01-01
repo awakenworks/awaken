@@ -3,7 +3,7 @@
 // @formal reason: hints; only the Runtime gate can grant execution authority.
 import { text as uiText, useTranslationUpdates } from "../../i18n";
 import { Plus, X } from "@awaken/ui/icons";
-import { Button, Card, Switch } from "@awaken/ui";
+import { Button, Card, Switch } from "@awaken/ui/core";
 // Complete Agent tool authoring beyond the ordinary catalog checklist: dynamic
 // catalog patterns, client-executed tools, typed toolset policy, and bounded
 // recovery behavior. All values remain part of the same reviewed draft.
@@ -170,8 +170,9 @@ export default function AgentAdvancedToolsEditor({
               <div className="row" style={{ alignItems: "flex-end" }}>
                 <label className="ui-field">
                   <span>{uiText("Default permission")}</span>
-                  <select className="ui-input" value={defaults.permission_policy?.type ?? "always_allow"} onChange={(event) => setToolset(index, { default_config: { ...defaults, permission_policy: { type: event.target.value as "always_allow" | "always_ask" } } })}>
+                  <select className="ui-input" value={defaults.permission_policy?.type ?? "always_allow"} onChange={(event) => setToolset(index, { default_config: { ...defaults, permission_policy: { type: event.target.value as "always_allow" | "always_ask" | "auto" } } })}>
                     <option value="always_allow">{uiText("Always allow")}</option>
+                    <option value="auto">{uiText("Auto evaluate")}</option>
                     <option value="always_ask">{uiText("Ask before use")}</option>
                   </select>
                 </label>
@@ -184,7 +185,7 @@ export default function AgentAdvancedToolsEditor({
               {configs.map((entry, configIndex) => (
                 <div className="row" style={{ alignItems: "flex-end" }} key={configIndex}>
                   <TextField label={uiText("Tool override")} mono value={entry.name} onChange={(event) => setConfig(configIndex, { name: event.target.value })} />
-                  <label className="ui-field"><span>{uiText("Permission")}</span><select className="ui-input" value={entry.permission_policy?.type ?? "always_allow"} onChange={(event) => setConfig(configIndex, { permission_policy: { type: event.target.value as "always_allow" | "always_ask" } })}><option value="always_allow">{uiText("Always allow")}</option><option value="always_ask">{uiText("Ask before use")}</option></select></label>
+                  <label className="ui-field"><span>{uiText("Permission")}</span><select className="ui-input" value={entry.permission_policy?.type ?? "always_allow"} onChange={(event) => setConfig(configIndex, { permission_policy: { type: event.target.value as "always_allow" | "always_ask" | "auto" } })}><option value="always_allow">{uiText("Always allow")}</option><option value="auto">{uiText("Auto evaluate")}</option><option value="always_ask">{uiText("Ask before use")}</option></select></label>
                   <label className="ui-field"><span>{uiText("Enabled")}</span><Switch checked={entry.enabled !== false} onChange={(event) => setConfig(configIndex, { enabled: event.target.checked })} /></label>
                   <Button variant="ghost" aria-label={uiText("Remove tool override {value0}", { values: { value0: configIndex + 1 } })} onClick={() => setToolset(index, { configs: configs.filter((_, current) => current !== configIndex) })}><X /></Button>
                 </div>

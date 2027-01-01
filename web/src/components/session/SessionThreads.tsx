@@ -2,7 +2,7 @@
 // @formal reason: Thread selection and event reads project existing identities; commands retain their owner.
 import { text as uiText, useTranslationUpdates } from "../../i18n";
 import ApiProblemNotice from "../app/ApiProblemNotice";
-import { Button, InlineNotice } from "@awaken/ui";
+import { Button, InlineNotice } from "@awaken/ui/core";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { isManagedSessionActiveStatus } from "@awaken/managed-session-projection";
 import { Link, useSearchParams } from "react-router";
@@ -27,8 +27,24 @@ function agentLabel(thread: SessionThread): string {
 
 /** Parent and child activity share the same Trace/inspection renderer. A child
  * is read only after its exact identity appears in this Session's roster. */
-export default function SessionThreads({ base, workspaceId, log, loadError, selectedEventId }: {
-  base: string; workspaceId: string; log: SessionEvent[]; loadError: Error | null; selectedEventId?: string;
+export default function SessionThreads({
+  base,
+  workspaceId,
+  sessionId,
+  agentId,
+  assistantAvailable = false,
+  log,
+  loadError,
+  selectedEventId,
+}: {
+  base: string;
+  workspaceId: string;
+  sessionId?: string;
+  agentId?: string;
+  assistantAvailable?: boolean;
+  log: SessionEvent[];
+  loadError: Error | null;
+  selectedEventId?: string;
 }) {
   useTranslationUpdates();
   const app = useApp();
@@ -98,8 +114,28 @@ export default function SessionThreads({ base, workspaceId, log, loadError, sele
         {selected.agent.type === "agent" ? <Link to={agentEditorPath(workspaceId, selected.agent.id, "instructions")}>{uiText("Open current Agent configuration")}</Link> : null}
         <JsonInspector value={selected.agent} collapsed />
       </details>
-      {events.isLoading ? <p className="mut">{uiText("Loading events…")}</p> : <TraceView log={events.data ?? []} loadError={events.error instanceof Error ? events.error : null} selectedEventId={selectedEventId} />}
+      {events.isLoading ? <p className="mut">{uiText("Loading events…")}</p> : (
+        <TraceView
+          log={events.data ?? []}
+          loadError={events.error instanceof Error ? events.error : null}
+          selectedEventId={selectedEventId}
+          sessionId={sessionId}
+          agentId={selected.agent.type === "agent" ? selected.agent.id : agentId}
+          workspaceId={workspaceId}
+          assistantAvailable={assistantAvailable}
+        />
+      )}
       {events.error ? <Button onClick={() => void events.refetch()}>{uiText("Retry")}</Button> : null}
-    </section> : !selectedId || selectedId === primary?.id ? <TraceView log={log} loadError={loadError} selectedEventId={selectedEventId} /> : null}
+    </section> : !selectedId || selectedId === primary?.id ? (
+      <TraceView
+        log={log}
+        loadError={loadError}
+        selectedEventId={selectedEventId}
+        sessionId={sessionId}
+        agentId={agentId}
+        workspaceId={workspaceId}
+        assistantAvailable={assistantAvailable}
+      />
+    ) : null}
   </div>;
 }

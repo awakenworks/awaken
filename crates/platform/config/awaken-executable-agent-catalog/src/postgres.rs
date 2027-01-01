@@ -512,6 +512,7 @@ fn install_catalog(
         .state
         .write()
         .map_err(|_| storage("executable Agent catalog lock poisoned"))? = state;
+    target.clear_hot_decoded()?;
     Ok(())
 }
 
@@ -938,6 +939,51 @@ mod tests {
             Some(1_700_000_000_001)
         );
         assert_eq!(log.backing_load_calls.load(Ordering::SeqCst), 1);
+
+        // Verify hot-decoded cache stays bounded when reading many distinct active Agents.
+        let mut active_log = MemoryCommandLog::default();
+        for idx in 1..=24u64 {
+            let item = crate::test_support::registration_for_agent(
+                &format!("agent-{idx}"),
+                1,
+                &format!("fp-active-{idx}"),
+            );
+            active_log.commands.get_mut().unwrap().push(Sequenced {
+                sequence: idx,
+                command: CatalogCommand::Registration(Box::new(item)),
+            });
+        }
+        let active_catalog = Arc::new(ExecutableAgentCatalog::new());
+        let _active_reg = DurableRegistrar::hydrate(active_catalog.clone(), Arc::new(active_log))
+            .await
+            .unwrap();
+        {
+            let state = active_catalog.read_state().unwrap();
+            assert_eq!(state.current.len(), 24);
+            assert!(
+                state.revisions.len() <= DEFAULT_HISTORY_CACHE_CAPACITY,
+                "default hydrate history cache must stay bounded at {} (got {})",
+                DEFAULT_HISTORY_CACHE_CAPACITY,
+                state.revisions.len()
+            );
+        }
+        for idx in 1..=24u64 {
+            let loaded = active_catalog
+                .current("workspace-a", &format!("agent-{idx}"))
+                .expect("compact current agent must decode");
+            assert_eq!(loaded.agent_id, format!("agent-{idx}"));
+        }
+        assert!(
+            active_catalog
+                .hot_decoded
+                .read()
+                .map_err(|_| storage("hot_decoded poisoned"))
+                .unwrap()
+                .entries
+                .len()
+                <= crate::MAX_HOT_DECODED_CURRENT,
+            "hot-decoded cache must remain bounded"
+        );
     }
 
     #[tokio::test]

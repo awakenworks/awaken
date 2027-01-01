@@ -70,12 +70,16 @@ fn decode_zip(bytes: &[u8]) -> Result<Vec<UploadedSkillBundleFile>, String> {
         return Err(format!("skill bundle exceeds {MAX_SKILL_FILES} files"));
     }
     let mut files = Vec::new();
+    let mut total_bytes = 0usize;
     for index in 0..archive.len() {
         let entry = archive
             .by_index(index)
             .map_err(|error| format!("invalid skill ZIP entry: {error}"))?;
         if entry.is_dir() {
             continue;
+        }
+        if files.len() >= MAX_SKILL_FILES {
+            return Err(format!("skill bundle exceeds {MAX_SKILL_FILES} files"));
         }
         let path = entry
             .name()
@@ -91,14 +95,23 @@ fn decode_zip(bytes: &[u8]) -> Result<Vec<UploadedSkillBundleFile>, String> {
                 "skill bundle file exceeds {MAX_SKILL_FILE_BYTES} bytes"
             ));
         }
-        let mut content = Vec::with_capacity(entry.size() as usize);
+        let remaining_bundle = MAX_SKILL_BUNDLE_BYTES.saturating_sub(total_bytes);
+        let read_cap = MAX_SKILL_FILE_BYTES.min(remaining_bundle);
+        // Cap pre-allocation to avoid trusting an attacker-controlled central-directory size.
+        let mut content = Vec::with_capacity(entry.size().min(64 * 1024) as usize);
         entry
-            .take(MAX_SKILL_FILE_BYTES as u64 + 1)
+            .take(read_cap as u64 + 1)
             .read_to_end(&mut content)
             .map_err(|error| format!("cannot read skill ZIP entry `{path}`: {error}"))?;
         if content.len() > MAX_SKILL_FILE_BYTES {
             return Err(format!(
                 "skill bundle file exceeds {MAX_SKILL_FILE_BYTES} bytes"
+            ));
+        }
+        total_bytes = total_bytes.saturating_add(content.len());
+        if total_bytes > MAX_SKILL_BUNDLE_BYTES {
+            return Err(format!(
+                "skill bundle exceeds {MAX_SKILL_BUNDLE_BYTES} bytes"
             ));
         }
         files.push(UploadedSkillBundleFile {
@@ -398,5 +411,31 @@ mod tests {
         ] {
             assert!(canonicalize_skill_bundle(files).is_err(), "I6/E2/F4");
         }
+    }
+
+    #[test]
+    fn zip_decode_enforces_bundle_byte_and_file_caps_incrementally() {
+        // A ZIP carrying 4 × 1.5 MiB compressible entries exceeds MAX_SKILL_BUNDLE_BYTES (4 MiB)
+        // and must fail inside decode_zip without decompressing the entire archive.
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let chunk = vec![b'a'; 1_500_000];
+        for index in 0..4 {
+            writer
+                .start_file(
+                    format!("pkg/part-{index}.txt"),
+                    zip::write::SimpleFileOptions::default(),
+                )
+                .unwrap();
+            writer.write_all(&chunk).unwrap();
+        }
+        let zip_bytes = writer.finish().unwrap().into_inner();
+        let err = canonicalize_skill_bundle(vec![UploadedSkillBundleFile {
+            path: "bomb.zip".into(),
+            content: zip_bytes,
+            executable: false,
+        }])
+        .err()
+        .expect("oversized zip bundle must be rejected");
+        assert!(err.contains("exceeds"), "unexpected error: {err}");
     }
 }

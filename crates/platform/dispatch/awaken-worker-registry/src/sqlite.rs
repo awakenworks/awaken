@@ -11,34 +11,123 @@ use async_trait::async_trait;
 use awaken_scoped_migration::sqlite::SqliteMigrationRunner;
 use awaken_sqlite_pool::EmbeddedPool;
 use awaken_sqlite_pool::EmbeddedSqlite;
+use awaken_sync::{LeafLock, LeafRwLock};
+use awaken_time::mono::{Instant, now as mono_now};
 use awaken_worker_contract::{
     RegisteredWorker, RegistryError, RegistryMutation, WorkerDirectory, WorkerHeartbeat,
     WorkerIdentity, WorkerObservationSource, WorkerProcessExit, WorkerRegistration,
 };
 use sqlx::Row;
 use sqlx::sqlite::{SqliteConnection, SqliteRow};
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock, Weak};
 
 use crate::codec::{EncodedWorkerRow, WORKER_COLUMNS, current_workers_query, decode, encode_json};
 use crate::durable_i64;
 use crate::schema::{BUNDLE_ID, NS, converged_registry_bundle, selected_registry_bundle};
 use crate::transition;
 
+/// Safety TTL for process-local `current(worker_id)` read caching. Every write
+/// through any `SqliteWorkerDirectory` instance sharing the same database file
+/// in this process immediately bumps the shared invalidation epoch; the TTL
+/// bounds staleness even if an external OS process mutates the file.
+const WORKER_CURRENT_CACHE_TTL_MS: u64 = 250;
+
+/// Upper bound on cached `worker_id` entries per `SqliteWorkerDirectory`
+/// instance so high-churn ephemeral worker IDs can never cause unbounded heap
+/// growth even when no writes occur.
+const MAX_WORKER_CACHE_ENTRIES: usize = 1024;
+
+#[derive(Clone)]
+struct CachedWorkerCurrent {
+    revision: u64,
+    cached_at: Instant,
+    record: Option<RegisteredWorker>,
+}
+
+/// Pure freshness predicate for a cached `WorkerCurrentSource::current` entry.
+/// Admits a cached record ONLY when its revision matches the live database revision
+/// AND its age is strictly below the configured positive TTL.
+#[must_use]
+const fn worker_current_cache_entry_is_fresh(
+    cached_revision: u64,
+    live_revision: u64,
+    age_ms: u64,
+    ttl_ms: u64,
+) -> bool {
+    cached_revision == live_revision && ttl_ms > 0 && age_ms < ttl_ms
+}
+
+/// Pure admission predicate preventing a slow read that raced a concurrent
+/// mutation from populating the cache with a superseded snapshot.
+#[must_use]
+const fn worker_current_cache_may_populate(started_revision: u64, finished_revision: u64) -> bool {
+    started_revision == finished_revision
+}
+
+fn file_epoch_registry() -> &'static LeafLock<HashMap<PathBuf, Weak<AtomicU64>>> {
+    static FILE_EPOCHS: OnceLock<LeafLock<HashMap<PathBuf, Weak<AtomicU64>>>> = OnceLock::new();
+    FILE_EPOCHS.get_or_init(|| LeafLock::new(HashMap::new()))
+}
+
+fn shared_file_cache_epoch(path: &Path) -> (Option<PathBuf>, Arc<AtomicU64>) {
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut guard = file_epoch_registry().lock();
+    guard.retain(|_, weak| weak.strong_count() > 0);
+    let epoch = if let Some(existing) = guard.get(&canonical).and_then(Weak::upgrade) {
+        existing
+    } else {
+        let fresh = Arc::new(AtomicU64::new(0));
+        guard.insert(canonical.clone(), Arc::downgrade(&fresh));
+        fresh
+    };
+    (Some(canonical), epoch)
+}
+
 pub struct SqliteWorkerDirectory {
     pool: EmbeddedPool,
+    cache_path: Option<PathBuf>,
+    cache_epoch: Arc<AtomicU64>,
+    current_cache: LeafRwLock<HashMap<String, CachedWorkerCurrent>>,
+}
+
+impl Drop for SqliteWorkerDirectory {
+    fn drop(&mut self) {
+        if let Some(path) = self.cache_path.take()
+            && Arc::strong_count(&self.cache_epoch) == 1
+        {
+            let mut guard = file_epoch_registry().lock();
+            guard.remove(&path);
+            guard.retain(|_, weak| weak.strong_count() > 0);
+        }
+    }
 }
 
 impl SqliteWorkerDirectory {
     pub async fn open(path: impl AsRef<Path>) -> Result<Self, RegistryError> {
-        Self::from_pool(EmbeddedSqlite::file(path).open().await.map_err(persist)?).await
+        let path = path.as_ref();
+        let pool = EmbeddedSqlite::file(path).open().await.map_err(persist)?;
+        let (cache_path, cache_epoch) = shared_file_cache_epoch(path);
+        Self::from_pool(pool, cache_path, cache_epoch).await
     }
 
     #[cfg(any(test, feature = "test-support"))]
     pub async fn open_in_memory() -> Result<Self, RegistryError> {
-        Self::from_pool(EmbeddedSqlite::memory().open().await.map_err(persist)?).await
+        Self::from_pool(
+            EmbeddedSqlite::memory().open().await.map_err(persist)?,
+            None,
+            Arc::new(AtomicU64::new(0)),
+        )
+        .await
     }
 
-    async fn from_pool(pool: EmbeddedPool) -> Result<Self, RegistryError> {
+    async fn from_pool(
+        pool: EmbeddedPool,
+        cache_path: Option<PathBuf>,
+        cache_epoch: Arc<AtomicU64>,
+    ) -> Result<Self, RegistryError> {
         let ledger_exists: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
         )
@@ -65,7 +154,17 @@ impl SqliteWorkerDirectory {
         awaken_sqlite_pool::held(runner.run_bundle(&converged))
             .await
             .map_err(persist)?;
-        Ok(Self { pool })
+        Ok(Self {
+            pool,
+            cache_path,
+            cache_epoch,
+            current_cache: LeafRwLock::new(HashMap::new()),
+        })
+    }
+
+    fn invalidate_cache(&self) {
+        self.cache_epoch.fetch_add(1, Ordering::Release);
+        self.current_cache.write().clear();
     }
 
     async fn read(
@@ -220,6 +319,7 @@ impl SqliteWorkerDirectory {
             Self::write(&mut tx, &next).await?;
         }
         tx.commit().await.map_err(persist)?;
+        self.invalidate_cache();
         Ok(outcome)
     }
 }
@@ -244,8 +344,68 @@ impl WorkerObservationSource for SqliteWorkerDirectory {
 #[async_trait::async_trait]
 impl awaken_worker_contract::WorkerCurrentSource for SqliteWorkerDirectory {
     async fn current(&self, worker_id: &str) -> Result<Option<RegisteredWorker>, RegistryError> {
-        let mut tx = self.pool.begin().await.map_err(persist)?;
-        Self::read(&mut tx, worker_id).await
+        let started_revision = self.cache_epoch.load(Ordering::Acquire);
+        {
+            let cache = self.current_cache.read();
+            if let Some(entry) = cache.get(worker_id) {
+                let age_ms =
+                    u64::try_from(entry.cached_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+                if worker_current_cache_entry_is_fresh(
+                    entry.revision,
+                    started_revision,
+                    age_ms,
+                    WORKER_CURRENT_CACHE_TTL_MS,
+                ) {
+                    return Ok(entry.record.clone());
+                }
+            }
+        }
+        // Pure SELECT executes directly on the WAL reader pool without
+        // acquiring the writer connection.
+        let encoded = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {WORKER_COLUMNS} FROM worker_registry_worker WHERE worker_id = ?1 ORDER BY generation DESC LIMIT 1"
+        )))
+        .bind(worker_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(persist)?
+        .map(|row| encoded_row(&row))
+        .transpose()
+        .map_err(persist)?;
+        let record = encoded.map(decode).transpose()?;
+        let finished_revision = self.cache_epoch.load(Ordering::Acquire);
+        if worker_current_cache_may_populate(started_revision, finished_revision) {
+            let mut cache = self.current_cache.write();
+            if cache.len() >= MAX_WORKER_CACHE_ENTRIES && !cache.contains_key(worker_id) {
+                cache.retain(|_, entry| {
+                    let age_ms =
+                        u64::try_from(entry.cached_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    worker_current_cache_entry_is_fresh(
+                        entry.revision,
+                        finished_revision,
+                        age_ms,
+                        WORKER_CURRENT_CACHE_TTL_MS,
+                    )
+                });
+                if cache.len() >= MAX_WORKER_CACHE_ENTRIES
+                    && let Some(oldest_key) = cache
+                        .iter()
+                        .min_by_key(|(_, entry)| entry.cached_at)
+                        .map(|(k, _)| k.clone())
+                {
+                    cache.remove(&oldest_key);
+                }
+            }
+            cache.insert(
+                worker_id.to_owned(),
+                CachedWorkerCurrent {
+                    revision: started_revision,
+                    cached_at: mono_now(),
+                    record: record.clone(),
+                },
+            );
+        }
+        Ok(record)
     }
 }
 
@@ -255,8 +415,20 @@ impl awaken_worker_contract::WorkerIncarnationSource for SqliteWorkerDirectory {
         &self,
         identity: &WorkerIdentity,
     ) -> Result<Option<RegisteredWorker>, RegistryError> {
-        let mut tx = self.pool.begin().await.map_err(persist)?;
-        Self::read_incarnation(&mut tx, identity).await
+        let generation = durable_i64("generation", identity.generation)?;
+        let encoded = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {WORKER_COLUMNS} FROM worker_registry_worker WHERE worker_id = ?1 AND generation = ?2 AND incarnation_id = ?3"
+        )))
+        .bind(&identity.worker_id)
+        .bind(generation)
+        .bind(&identity.incarnation_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(persist)?
+        .map(|row| encoded_row(&row))
+        .transpose()
+        .map_err(persist)?;
+        encoded.map(decode).transpose()
     }
 }
 
@@ -327,6 +499,7 @@ impl WorkerDirectory for SqliteWorkerDirectory {
             Self::write(&mut tx, row).await?;
         }
         tx.commit().await.map_err(persist)?;
+        self.invalidate_cache();
         Ok(outcome.current)
     }
 
@@ -382,6 +555,7 @@ impl WorkerDirectory for SqliteWorkerDirectory {
             Self::write(&mut tx, &next).await?;
         }
         tx.commit().await.map_err(persist)?;
+        self.invalidate_cache();
         Ok(outcome)
     }
 
@@ -423,7 +597,36 @@ impl WorkerDirectory for SqliteWorkerDirectory {
             Self::write(&mut tx, &next).await?;
         }
         tx.commit().await.map_err(persist)?;
+        self.invalidate_cache();
         Ok(outcome)
+    }
+}
+
+#[cfg(kani)]
+mod cache_proofs {
+    use super::{worker_current_cache_entry_is_fresh, worker_current_cache_may_populate};
+
+    /// @obligation worker.incarnation_generation_fences_stale_processes
+    #[kani::proof]
+    fn worker_current_cache_rejects_stale_revision_raced_write_and_expired_ttl() {
+        let cached_revision: u64 = kani::any();
+        let live_revision: u64 = kani::any();
+        let age_ms: u64 = kani::any();
+        let ttl_ms: u64 = kani::any();
+        let fresh =
+            worker_current_cache_entry_is_fresh(cached_revision, live_revision, age_ms, ttl_ms);
+        if cached_revision != live_revision || ttl_ms == 0 || age_ms >= ttl_ms {
+            assert!(!fresh);
+        } else {
+            assert!(fresh);
+        }
+
+        let started_revision: u64 = kani::any();
+        let finished_revision: u64 = kani::any();
+        assert_eq!(
+            worker_current_cache_may_populate(started_revision, finished_revision),
+            started_revision == finished_revision
+        );
     }
 }
 
@@ -515,6 +718,99 @@ mod scheduler_isolation_tests {
                 .expect("right observation")
                 .expect("W1/E3")
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn worker_current_cache_predicates_follow_decision_table() {
+        assert!(worker_current_cache_entry_is_fresh(5, 5, 0, 250));
+        assert!(worker_current_cache_entry_is_fresh(5, 5, 249, 250));
+        assert!(!worker_current_cache_entry_is_fresh(5, 5, 250, 250));
+        assert!(!worker_current_cache_entry_is_fresh(4, 5, 0, 250));
+        assert!(!worker_current_cache_entry_is_fresh(5, 5, 0, 0));
+        assert!(worker_current_cache_may_populate(7, 7));
+        assert!(!worker_current_cache_may_populate(7, 8));
+    }
+
+    #[tokio::test]
+    async fn worker_current_cache_immediately_invalidates_across_same_file_peers() {
+        use awaken_worker_contract::{WorkerCurrentSource, WorkerManifest, WorkerState};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("workers.sqlite");
+        let peer_a = SqliteWorkerDirectory::open(&db_path).await.expect("peer a");
+        let peer_b = SqliteWorkerDirectory::open(&db_path).await.expect("peer b");
+
+        // Prime peer_b's cache with None.
+        assert!(
+            peer_b
+                .current("worker-1")
+                .await
+                .expect("read none")
+                .is_none()
+        );
+
+        // Register through peer_a -> must immediately invalidate peer_b's cache.
+        let reg = WorkerRegistration {
+            worker_id: "worker-1".to_string(),
+            incarnation_id: "inc-1".to_string(),
+            manifest: WorkerManifest {
+                runtime_protocol: awaken_worker_contract::VersionRange::exact(
+                    awaken_worker_contract::CURRENT_RUNTIME_PROTOCOL_VERSION,
+                ),
+                ..WorkerManifest::default()
+            },
+            create_ledger: None,
+        };
+        let registered = peer_a.register(reg, 1_000, 30_000).await.expect("register");
+        let observed = peer_b
+            .current("worker-1")
+            .await
+            .expect("peer b sees registration")
+            .expect("registered row");
+        assert_eq!(observed.snapshot.identity, registered.snapshot.identity);
+        assert_eq!(observed.snapshot.state, WorkerState::Starting);
+
+        // Drain through peer_a -> must immediately invalidate peer_b's cache.
+        let _ = peer_a
+            .begin_drain(&registered.snapshot.identity, 5_000)
+            .await
+            .expect("drain");
+        let drained = peer_b
+            .current("worker-1")
+            .await
+            .expect("peer b sees drain")
+            .expect("drained row");
+        assert_eq!(drained.snapshot.state, WorkerState::Draining);
+    }
+
+    #[tokio::test]
+    async fn worker_current_cache_and_file_epoch_registry_have_zero_unbounded_leaks() {
+        use awaken_worker_contract::WorkerCurrentSource;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("ephemeral-leak-check.sqlite");
+        let canonical;
+        {
+            let store = SqliteWorkerDirectory::open(&db_path).await.expect("open");
+            canonical = store.cache_path.clone().expect("canonical path");
+            for i in 0..(MAX_WORKER_CACHE_ENTRIES + 256) {
+                let _ = store
+                    .current(&format!("ephemeral-worker-{i}"))
+                    .await
+                    .expect("read");
+            }
+            let cached_len = store.current_cache.read().len();
+            assert!(
+                cached_len <= MAX_WORKER_CACHE_ENTRIES,
+                "current_cache exceeded cap: {cached_len} > {MAX_WORKER_CACHE_ENTRIES}"
+            );
+        }
+        // After the last SqliteWorkerDirectory for `db_path` drops, its
+        // FILE_EPOCHS entry must be reclaimed with zero leaked paths.
+        let still_present = file_epoch_registry().lock().contains_key(&canonical);
+        assert!(
+            !still_present,
+            "FILE_EPOCHS leaked dropped database path entry"
         );
     }
 }

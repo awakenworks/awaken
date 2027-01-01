@@ -198,9 +198,10 @@ fn estimate_delta_bytes(messages: &[Message], state: &[StateCommand]) -> usize {
 /// `runtime_state_command_thread_id` indexes.
 pub(crate) async fn load_thread_history(
     pool: &EmbeddedPool,
+    is_in_memory: bool,
     thread_id: &ThreadId,
 ) -> Result<(Vec<Message>, Vec<StateCommand>), String> {
-    let mut tx = pool.begin().await.map_err(|e| e.to_string())?;
+    let mut tx = pool.begin_read().await.map_err(|e| e.to_string())?;
     let msg_rows = sqlx::query_scalar::<_, String>(
         "SELECT data FROM runtime_message WHERE thread_id = ?1 ORDER BY id",
     )
@@ -229,10 +230,12 @@ pub(crate) async fn load_thread_history(
         }
     }
     let _ = tx.rollback().await;
-    // Allow sqlx's spawned `after_release` hook (on single-connection `:memory:`
-    // pools) to return the connection on the helper `current_thread` runtime
-    // before that runtime is dropped.
-    crate::settle_pool_release(pool).await;
+    // Allow sqlx's spawned `after_release` hook (only present on single-connection
+    // `:memory:` pools, which have no separate WAL reader pool) to return the
+    // connection on the helper `current_thread` runtime before it is dropped.
+    if is_in_memory {
+        crate::settle_pool_release(pool).await;
+    }
     Ok((messages, state))
 }
 
@@ -243,6 +246,10 @@ pub(crate) async fn load_thread_history(
 /// communicates over runtime-agnostic channels, so running the future on a
 /// scoped helper thread when called from a `CurrentThread` runtime is safe for
 /// both file-backed and private `:memory:` pools.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "synchronous CommittedThreadView cold-read bridge backed by multi-connection WAL reader or settled :memory: pool"
+)]
 pub(crate) fn block_on_sqlite_read<F, T>(future: F) -> Result<T, String>
 where
     F: Future<Output = Result<T, String>> + Send,

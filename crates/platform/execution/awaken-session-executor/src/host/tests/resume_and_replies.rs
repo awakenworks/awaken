@@ -375,7 +375,7 @@ async fn durable_foreground_run_relays_live_progress_before_committed_completion
     // | R2 | yes | no | yes | E2 (existing durable tests) |
     // | R3 | yes | yes | remote | E2 fallback; no false replay guarantee |
     let dispatch = Arc::new(
-        awaken_dispatch::open_sqlite_dispatch_store_in_memory(system_clock())
+        awaken_dispatch_store::open_sqlite_dispatch_store_in_memory(system_clock())
             .await
             .expect("in-memory dispatch"),
     );
@@ -426,7 +426,7 @@ async fn terminal_child_report_atomically_admits_one_deterministic_primary_run()
     // | R4 | Ended | exact | any | zero | reject before mutation |
     let clock = std::sync::Arc::new(awaken_lease_testkit::ManualClock::new(0));
     let dispatch = Arc::new(
-        awaken_dispatch::open_sqlite_dispatch_store_in_memory(clock.clone())
+        awaken_dispatch_store::open_sqlite_dispatch_store_in_memory(clock.clone())
             .await
             .expect("in-memory dispatch"),
     );
@@ -579,7 +579,7 @@ async fn coordinated_child_reply_rotates_activity_at_the_parent_affined_outbox_b
     let child_run = RunId("coordinated-reply-run".into());
     let clock = std::sync::Arc::new(awaken_lease_testkit::ManualClock::new(0));
     let dispatch = Arc::new(
-        awaken_dispatch::open_sqlite_dispatch_store_in_memory(clock.clone())
+        awaken_dispatch_store::open_sqlite_dispatch_store_in_memory(clock.clone())
             .await
             .expect("coordinated reply dispatch"),
     );
@@ -1507,7 +1507,7 @@ async fn primary_generic_tool_result_uses_the_same_fenced_durable_reply_path() {
         let run_id = RunId("primary-reply-run".into());
         let clock = std::sync::Arc::new(awaken_lease_testkit::ManualClock::new(0));
         let dispatch = Arc::new(
-            awaken_dispatch::open_sqlite_dispatch_store_in_memory(clock.clone())
+            awaken_dispatch_store::open_sqlite_dispatch_store_in_memory(clock.clone())
                 .await
                 .expect("primary reply dispatch"),
         );
@@ -1975,7 +1975,7 @@ async fn budget_resume_reuses_the_exact_run_and_durable_dispatch_generation() {
 
     let clock = std::sync::Arc::new(awaken_lease_testkit::ManualClock::new(0));
     let dispatch = Arc::new(
-        awaken_dispatch::open_sqlite_dispatch_store_in_memory(clock.clone())
+        awaken_dispatch_store::open_sqlite_dispatch_store_in_memory(clock.clone())
             .await
             .expect("budget resume dispatch"),
     );
@@ -2414,7 +2414,7 @@ async fn durable_client_result_settles_the_authoritative_dispatch() {
     // R3 is owned by run-ingress worker settle tests; R4 by the resume-identity
     // test plus each Inbox backend's idempotency-conflict conformance suite.
     let dispatch = Arc::new(
-        awaken_dispatch::open_sqlite_dispatch_store_in_memory(system_clock())
+        awaken_dispatch_store::open_sqlite_dispatch_store_in_memory(system_clock())
             .await
             .expect("in-memory dispatch"),
     );
@@ -2500,7 +2500,7 @@ async fn coordinator_only_foreground_admission_survives_request_drop_without_a_p
     // | Q5 | yes | no | yes | refusal; existing row/snapshot unchanged |
     // | Q6 | yes | any | no | typed refusal before queue/context access |
     let dispatch = Arc::new(
-        awaken_dispatch::open_sqlite_dispatch_store_in_memory(system_clock())
+        awaken_dispatch_store::open_sqlite_dispatch_store_in_memory(system_clock())
             .await
             .expect("in-memory dispatch"),
     );
@@ -2744,7 +2744,7 @@ async fn managed_session_root_rejects_legacy_host_run_ingress() {
     // without claiming two runtime refusals. Canonical Session replacement is
     // allowed for a valid Managed root and is a separate positive behavior.
     let dispatch = Arc::new(
-        awaken_dispatch::open_sqlite_dispatch_store_in_memory(system_clock())
+        awaken_dispatch_store::open_sqlite_dispatch_store_in_memory(system_clock())
             .await
             .expect("managed ingress fence dispatch"),
     );

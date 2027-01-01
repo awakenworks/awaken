@@ -6,7 +6,7 @@ import { textForLocale } from "../i18n";
 import ApiProblemNotice from "../components/app/ApiProblemNotice";
 import { text as uiText, useTranslationUpdates } from "../i18n";
 import { Plus } from "@awaken/ui/icons";
-import { Skeleton, Button, Card } from "@awaken/ui";
+import { Button, Card, Skeleton } from "@awaken/ui/core";
 
 // Workspace credential sources: one secret-in / secret-free-out materialization
 // surface shared by model providers, MCP servers, and A2A remotes. Consumers bind
@@ -108,7 +108,7 @@ function SourceRow({ source, probeModel, onRotate }: { source: CredentialSource;
         )}
         {validate.error instanceof Error && <ApiProblemNotice error={validate.error} />}
       </td>
-      <td className="responsive-table-actions" style={{ textAlign: "right", whiteSpace: "nowrap" }}>
+      <td className="responsive-table-actions" style={{ textAlign: "end" }}>
         <Button
           variant="ghost"
           style={{ height: 26 }}

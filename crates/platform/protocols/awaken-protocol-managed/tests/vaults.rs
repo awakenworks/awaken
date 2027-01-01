@@ -803,6 +803,7 @@ async fn delete_vault_fences_children_and_converges_after_rollout_ack() {
         .expect(StatusCode::OK);
     assert_eq!(deleted["type"], "vault_deleted");
     assert_eq!(deleted["id"], vault_id);
+    assert_eq!(deleted["vault_id"], vault_id);
 
     // The durable root fence hides both aggregate surfaces immediately, before
     // rollout delivery permits the root tombstone to complete.
@@ -861,6 +862,7 @@ async fn delete_vault_fences_children_and_converges_after_rollout_ack() {
         .expect(StatusCode::OK);
     assert_eq!(retried["type"], "vault_deleted");
     assert_eq!(retried["id"], vault_id);
+    assert_eq!(retried["vault_id"], vault_id);
 
     let requested = h
         .credentials
@@ -1185,6 +1187,7 @@ async fn delete_credential_removes_one_and_scopes_by_vault() {
     .expect(StatusCode::OK);
     assert_eq!(deleted["type"], "vault_credential_deleted");
     assert_eq!(deleted["id"], c1);
+    assert_eq!(deleted["vault_credential_id"], c1);
     assert!(
         h.state
             .application()

@@ -239,30 +239,20 @@ impl crate::RunAssembly {
         owner: Option<(&str, &str)>,
         timing: AuthorityLeaseTiming,
     ) -> Result<usize, SessionExecutionError> {
-        let sweep =
-            || -> Result<Vec<(String, SessionRealizationLease, std::time::Duration)>, SessionExecutionError> {
-                let now = awaken_authority_clock::authority_proof_started()
-                    .map_err(|error| SessionExecutionError::internal(error.to_string()))?;
-                let interval = timing.renew_interval();
-                Ok(self
-                    .installed_sessions
-                    .realization_leases()?
-                    .into_iter()
-                    .filter(|(_, proof)| {
-                        owner.is_none_or(|(owner, incarnation)| {
-                            proof.lease.owner == owner
-                                && proof.lease.runtime_incarnation == incarnation
-                        })
-                    })
-                    .map(|(session, proof)| {
-                        let remaining = proof.remaining_at(now).unwrap_or_default();
-                        (session, proof.lease, remaining)
-                    })
-                    .filter(|(_, _, remaining)| *remaining <= interval)
-                    .collect())
-            };
-        let due = sweep()?;
-        if due.is_empty() {
+        let sweep = || -> Result<_, SessionExecutionError> {
+            let now = awaken_authority_clock::authority_proof_started()
+                .map_err(|e| SessionExecutionError::internal(e.to_string()))?;
+            let interval = timing.renew_interval();
+            Ok(self
+                .installed_sessions
+                .collect_renewal_sweep(now, owner, interval)?)
+        };
+        let batch = sweep()?;
+        for (id, lease, phase) in batch.to_revoke {
+            self.revoke_session_realization(&id, Some((&lease, &phase)))
+                .await?;
+        }
+        if batch.due.is_empty() {
             return Ok(0);
         }
         let control = control.ok_or_else(|| {
@@ -286,7 +276,7 @@ impl crate::RunAssembly {
                 );
             }
         };
-        enqueue(due, &mut attempted, &mut pending);
+        enqueue(batch.due, &mut attempted, &mut pending);
         let mut resweep = tokio::time::interval(timing.retry_delay());
         resweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         resweep.reset();
@@ -300,7 +290,13 @@ impl crate::RunAssembly {
                     Err(error) => { first_error.get_or_insert(error); }
                 },
                 _ = resweep.tick() => {
-                    enqueue(sweep()?, &mut attempted, &mut pending);
+                    let batch = sweep()?;
+                    for (session_id, lease, phase) in batch.to_revoke {
+                        if attempted.insert(session_id.clone()) {
+                            self.revoke_session_realization(&session_id, Some((&lease, &phase))).await?;
+                        }
+                    }
+                    enqueue(batch.due, &mut attempted, &mut pending);
                 }
             }
         }

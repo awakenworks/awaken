@@ -48,6 +48,7 @@ default = ["real-acp"]
 real-acp = ["awaken-protocol-acp/real-acp"]
 
 [dev-dependencies]
+awaken-ext-permission.workspace = true
 awaken-store-inmem.workspace = true
 awaken-lease-testkit.workspace = true
 awaken-session-configuration-contract.workspace = true

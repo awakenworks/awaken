@@ -90,8 +90,25 @@ pub struct DurableDispatchStatus {
 ///     let _ = operations.submit_background(None, "thread", Vec::new()).await;
 /// }
 /// ```
+/// Narrow operator-quarantine role trait for explicitly retiring permanently
+/// unprovable occupied physical attempts (kept separate from
+/// [`DurableRunOperations`] per ADR-0091 D4).
 #[async_trait::async_trait]
-pub trait DurableRunOperations: Send + Sync {
+pub trait OperatorQuarantineOperations: Send + Sync {
+    /// Explicit, operator-audited retirement of a permanently unprovable
+    /// occupied physical attempt after confirming no live process remains.
+    /// Runtimes without Worker-directory quarantine retirement fail closed.
+    async fn retire_quarantined_attempt(
+        &self,
+        thread: &str,
+        expected_claim: &awaken_worker_contract::RunClaim,
+        operator_evidence_ref: &str,
+        now_ms: u64,
+    ) -> Result<bool, ApplicationError>;
+}
+
+#[async_trait::async_trait]
+pub trait DurableRunOperations: OperatorQuarantineOperations + Send + Sync {
     async fn cancel(&self, thread: &str, run_id: &str) -> Result<(), ApplicationError>;
     async fn pause(&self, thread: &str, run_id: Option<&str>) -> Result<String, ApplicationError>;
     async fn resume(&self, thread: &str, text: String) -> Result<String, ApplicationError>;

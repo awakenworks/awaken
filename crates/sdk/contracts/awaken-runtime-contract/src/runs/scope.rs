@@ -38,3 +38,8 @@ pub struct PresentedThreadId(pub String);
 /// An Agent id selected and allow-listed by a trusted ingress policy layer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedAgentId(pub String);
+
+/// The owning Managed Session id when a trusted ingress resolved a flat child
+/// Thread id (`sthr_...`) authorized under that Session's capability grant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedParentSessionId(pub String);

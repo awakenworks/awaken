@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
   protocolForHash,
+  isTrackBHash,
+  resolveDefaultProtocolEnvironment,
   PROTOCOL_HELP,
   protocolDocsUrl,
   managedCredentialLabel,
@@ -9,6 +11,7 @@ import {
   connectionSteps,
   serviceKeyOwner,
 } from "./protocols";
+import type { Environment } from "../lib/api/types";
 import { PROTOCOLS, PROTOCOL_EXTENSIONS } from "../lib/protocol-guide";
 import { textForLocale } from "../i18n";
 
@@ -44,7 +47,7 @@ describe("built-in protocol guide", () => {
 
   it("covers every production adapter with a unique callable endpoint", () => {
     expect(PROTOCOLS.map((protocol) => protocol.id)).toEqual([
-      "managed", "ai-sdk", "ag-ui", "a2a", "mcp",
+      "managed", "ai-sdk", "ag-ui", "a2a", "mcp", "llm-gateway",
     ]);
     expect(new Set(PROTOCOLS.map((protocol) => protocol.endpoint)).size).toBe(PROTOCOLS.length);
     expect(new Set(PROTOCOLS.map((protocol) => protocol.docs)).size).toBe(PROTOCOLS.length);
@@ -57,7 +60,7 @@ describe("built-in protocol guide", () => {
       .toBe("https://awakenworks.com/docs/agents/protocols/managed-agents/");
     expect(protocolDocsUrl("zh", "managed-agents"))
       .toBe("https://awakenworks.com/zh/docs/agents/protocols/managed-agents/");
-    expect(PROTOCOL_EXTENSIONS.map((extension) => extension.docs)).toEqual(["acp", "live-inbox"]);
+    expect(PROTOCOL_EXTENSIONS.map((extension) => extension.docs)).toEqual(["acp", "live-inbox", "rust-embedded-agent"]);
     for (const extension of PROTOCOL_EXTENSIONS) {
       expect(protocolDocsUrl("en", extension.docs))
         .toBe(`https://awakenworks.com/docs/agents/protocols/${extension.docs}/`);
@@ -125,7 +128,7 @@ describe("built-in protocol guide", () => {
     expect(PROTOCOLS.filter((protocol) => protocol.token === "application").map((protocol) => protocol.id))
       .toEqual(["ai-sdk", "ag-ui"]);
     expect(PROTOCOLS.filter((protocol) => protocol.token === "service").map((protocol) => protocol.id))
-      .toEqual(["managed", "a2a"]);
+      .toEqual(["managed", "a2a", "llm-gateway"]);
   });
 
   it("keeps connection guidance with every protocol", () => {
@@ -146,5 +149,54 @@ describe("built-in protocol guide", () => {
     for (const protocol of PROTOCOLS) expect(protocolForHash(`#protocol-${protocol.id}`)).toBe(protocol);
     expect(protocolForHash("#a2a-federation").id).toBe("a2a");
     expect(protocolForHash("#unknown").id).toBe("managed");
+    expect(isTrackBHash("#protocol-rust-embedded")).toBe(true);
+    expect(isTrackBHash("#protocol-managed")).toBe(false);
+    expect(isTrackBHash("#protocol-acp")).toBe(false);
+    expect(isTrackBHash("")).toBe(false);
+  });
+
+  it("auto-resolves the default or sole active Environment without overwriting explicit URL coordinates", () => {
+    const mkEnv = (id: string, archived = false): Environment => ({
+      id,
+      type: "environment",
+      name: id,
+      config: { type: "self_hosted" },
+      metadata: {},
+      created_at: "2026-11-03T00:00:00Z",
+      updated_at: "2026-11-03T00:00:00Z",
+      ...(archived ? { archived_at: "2026-11-04T00:00:00Z" } : {}),
+    });
+    const activeDefault = mkEnv("env_default");
+    const activeCustom = mkEnv("env_prod");
+    const archivedDefault = mkEnv("env_default", true);
+
+    // Explicit URL coordinate is never overwritten, even if unknown.
+    expect(resolveDefaultProtocolEnvironment("env_explicit", [activeDefault], "env_default")).toBeUndefined();
+    expect(resolveDefaultProtocolEnvironment("missing_env", [activeDefault], "env_default")).toBeUndefined();
+    // Workspace default wins when multiple active environments exist.
+    expect(resolveDefaultProtocolEnvironment("", [activeCustom, activeDefault], "env_default")).toBe("env_default");
+    // Archived default is skipped; sole remaining active environment is picked.
+    expect(resolveDefaultProtocolEnvironment("", [archivedDefault, activeCustom], "env_default")).toBe("env_prod");
+    // Sole active environment is picked even when its ID differs from defaultEnvironmentId.
+    expect(resolveDefaultProtocolEnvironment("", [activeCustom], "env_default")).toBe("env_prod");
+    // Multiple active environments with no matching default leave selection explicit to the user.
+    expect(resolveDefaultProtocolEnvironment("", [activeCustom, mkEnv("env_stage")], "env_default")).toBeUndefined();
+    // Empty or all-archived environments yield undefined.
+    expect(resolveDefaultProtocolEnvironment("", [], "env_default")).toBeUndefined();
+    expect(resolveDefaultProtocolEnvironment("", [archivedDefault], "env_default")).toBeUndefined();
+  });
+
+  it.each(["zh", "ja", "ar"] as const)("localizes dual-track and Track B controls in %s", (locale) => {
+    for (const key of [
+      "Track A · Connect to Awaken Server",
+      "Track B · In-Process (No Server)",
+      "In-process Rust crate",
+      "Zero server",
+      "View raw Markdown",
+      "Copy Rust embedded guide",
+      "Preview Rust embedded guide",
+    ]) {
+      expect(textForLocale(locale, key)).not.toBe(key);
+    }
   });
 });

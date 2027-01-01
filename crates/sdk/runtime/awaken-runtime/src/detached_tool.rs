@@ -28,8 +28,9 @@ use awaken_tool_contract::tool::{
 use crate::Runtime;
 use crate::engine::convert::executable_tool_descriptors;
 use crate::engine::tool_execution::{
-    DetachedToolAction, ToolExecutionOrigin, ToolExecutorOutcome, execute_detached_tool_action,
-    execute_tool, gate_decision, spill_tool_output, tool_concurrency, tool_recovery_capability,
+    CallableToolResolution, DetachedToolAction, ToolExecutionOrigin, ToolExecutorOutcome,
+    execute_detached_tool_action, execute_tool, gate_decision, resolve_callable_tool,
+    spill_tool_output, tool_concurrency, tool_recovery_capability,
 };
 
 /// Trusted execution facts frozen before a detached effect starts.
@@ -141,10 +142,32 @@ impl PreparedToolExecutor {
         call: &ToolCall,
         state: &Store,
     ) -> Result<ToolOutput, DetachedToolError> {
-        match gate_decision(self.runtime.as_ref(), call, &self.env, state, &self.context)
-            .await
-            .map_err(map_runtime_error)?
-            .outcome
+        let dynamic = self.env.dynamic_descriptors();
+        let executable = executable_tool_descriptors(&self.resolved.spec, &dynamic);
+        let resolved_call = match resolve_callable_tool(
+            self.runtime.as_ref(),
+            &self.resolved,
+            None,
+            &self.env,
+            &dynamic,
+            &executable,
+            call,
+        ) {
+            CallableToolResolution::Callable(resolved_call) => resolved_call,
+            CallableToolResolution::Unknown(_) => {
+                return Err(DetachedToolError::NotExecutable(call.tool_id.clone()));
+            }
+        };
+        match gate_decision(
+            self.runtime.as_ref(),
+            resolved_call,
+            &self.env,
+            state,
+            &self.context,
+        )
+        .await
+        .map_err(map_runtime_error)?
+        .outcome
         {
             GateOutcome::Allow => {}
             outcome => {
@@ -185,10 +208,32 @@ impl PreparedToolExecutor {
         call: &ToolCall,
         state: &Store,
     ) -> Result<ToolTaskStart, DetachedToolError> {
-        match gate_decision(self.runtime.as_ref(), call, &self.env, state, &self.context)
-            .await
-            .map_err(map_runtime_error)?
-            .outcome
+        let dynamic = self.env.dynamic_descriptors();
+        let executable = executable_tool_descriptors(&self.resolved.spec, &dynamic);
+        let resolved_call = match resolve_callable_tool(
+            self.runtime.as_ref(),
+            &self.resolved,
+            None,
+            &self.env,
+            &dynamic,
+            &executable,
+            call,
+        ) {
+            CallableToolResolution::Callable(resolved_call) => resolved_call,
+            CallableToolResolution::Unknown(_) => {
+                return Err(DetachedToolError::NotExecutable(call.tool_id.clone()));
+            }
+        };
+        match gate_decision(
+            self.runtime.as_ref(),
+            resolved_call,
+            &self.env,
+            state,
+            &self.context,
+        )
+        .await
+        .map_err(map_runtime_error)?
+        .outcome
         {
             GateOutcome::Allow => {}
             outcome => {

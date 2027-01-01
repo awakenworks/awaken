@@ -67,6 +67,8 @@ pub fn session_storage_patch(
     field!(realization_progress);
     field!(execution, "status");
     field!(disposition);
+    optional!(retention_policy);
+    optional!(permission_configuration);
     field!(terminal_cleanup);
 
     // These cumulative vectors normally extend a prefix. Serialize just
@@ -114,4 +116,93 @@ fn put<T: Serialize + ?Sized>(
 ) -> Result<(), serde_json::Error> {
     fields.insert(name.to_owned(), serde_json::to_value(value)?);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::{
+        SessionAggregate, SessionRetentionPolicyPatch, SessionRevision,
+        session_repo::mutation_tests,
+    };
+
+    #[test]
+    fn session_storage_patch_tracks_retention_policy_set_update_and_clear_to_none() {
+        // P1-4 decision table for Postgres compact sparse-patch equivalence:
+        // S1 None -> Some(A): `"retention_policy"` in replaced AND present in aggregate JSON;
+        // S2 Some(A) -> Some(B): `"retention_policy"` in replaced AND updated in aggregate JSON;
+        // S3 Some(B) -> Some(B): `"retention_policy"` NOT in replaced;
+        // S4 Some(B) -> None: `"retention_policy"` in replaced AND absent from aggregate JSON
+        //    (so `managed_session_pack` removes the key instead of keeping stale policy).
+        let base = mutation_tests::session("sesn_patch_ret", SessionRevision(1));
+
+        let mut agg_a = SessionAggregate::try_from(base.clone()).unwrap();
+        agg_a
+            .apply_retention_policy_patch(&SessionRetentionPolicyPatch::new(
+                Some(Some(120)),
+                Some(Some(3_600)),
+                None,
+            ))
+            .unwrap();
+        let with_a = agg_a.into_snapshot();
+
+        // S1: None -> Some(A)
+        let (doc1, replaced1, _) = session_storage_patch(&base, &with_a).unwrap();
+        assert!(replaced1.contains(&"retention_policy"), "S1 replaced");
+        let parsed1: Value = serde_json::from_str(&doc1).unwrap();
+        assert_eq!(
+            parsed1["aggregate"]["retention_policy"]["idle_suspend_after_secs"],
+            120
+        );
+        assert_eq!(
+            parsed1["aggregate"]["retention_policy"]["idle_archive_after_secs"],
+            3_600
+        );
+
+        // S2: Some(A) -> Some(B)
+        let mut agg_b = SessionAggregate::try_from(with_a.clone()).unwrap();
+        agg_b
+            .apply_retention_policy_patch(&SessionRetentionPolicyPatch::new(
+                Some(None),
+                None,
+                Some(Some(86_400)),
+            ))
+            .unwrap();
+        let with_b = agg_b.into_snapshot();
+        let (doc2, replaced2, _) = session_storage_patch(&with_a, &with_b).unwrap();
+        assert!(replaced2.contains(&"retention_policy"), "S2 replaced");
+        let parsed2: Value = serde_json::from_str(&doc2).unwrap();
+        assert!(
+            parsed2["aggregate"]["retention_policy"]
+                .get("idle_suspend_after_secs")
+                .is_none()
+        );
+        assert_eq!(
+            parsed2["aggregate"]["retention_policy"]["archived_delete_after_secs"],
+            86_400
+        );
+
+        // S3: Unchanged Some(B) -> Some(B)
+        let (_doc3, replaced3, _) = session_storage_patch(&with_b, &with_b).unwrap();
+        assert!(!replaced3.contains(&"retention_policy"), "S3 unchanged");
+
+        // S4: Cleared Some(B) -> None
+        let mut agg_none = SessionAggregate::try_from(with_b.clone()).unwrap();
+        agg_none
+            .apply_retention_policy_patch(&SessionRetentionPolicyPatch::new(
+                None,
+                Some(None),
+                Some(None),
+            ))
+            .unwrap();
+        let cleared = agg_none.into_snapshot();
+        assert!(crate::state::session_retention_policy(&cleared).is_none());
+        let (doc4, replaced4, _) = session_storage_patch(&with_b, &cleared).unwrap();
+        assert!(replaced4.contains(&"retention_policy"), "S4 replaced");
+        let parsed4: Value = serde_json::from_str(&doc4).unwrap();
+        assert!(
+            parsed4["aggregate"].get("retention_policy").is_none(),
+            "S4 cleared field must be omitted from aggregate JSON so compact removes it"
+        );
+    }
 }

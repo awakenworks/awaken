@@ -7,9 +7,11 @@
 use async_trait::async_trait;
 use awaken_deployment_contract::{
     DeploymentLifecycleFact, DeploymentRecord, DeploymentRepository, DeploymentRepositoryError,
-    DeploymentRunRecord, DeploymentRunView, DeploymentTrigger, DeploymentView,
-    DeploymentWriteOutcome, MAX_DEPLOYMENT_REVISION, ScheduledRunClaimOutcome,
+    DeploymentRunLease, DeploymentRunRecord, DeploymentRunView, DeploymentTrigger, DeploymentView,
+    DeploymentWriteOutcome, MAX_DEPLOYMENT_REVISION, PendingRunLeaseOutcome,
+    ScheduledRunClaimOutcome,
 };
+use awaken_lease_contract::fence::Epoch;
 use sqlx::Row;
 
 use crate::{PostgresManagedSessionRepository, SqliteManagedSessionRepository, lifecycle_str};
@@ -146,6 +148,67 @@ fn is_exact_revision_step(revision: u64, expected_revision: Option<u64>) -> bool
         None => revision == 0,
         Some(expected) => expected.checked_add(1) == Some(revision),
     }
+}
+
+fn try_claim_pending_run_record(
+    record: &mut DeploymentRunRecord,
+    owner: &str,
+    now_ms: u64,
+    lease_until_ms: u64,
+) -> Result<PendingRunLeaseOutcome, DeploymentRepositoryError> {
+    if record.session_id.is_some() || record.error.is_some() {
+        return Ok(PendingRunLeaseOutcome::NotPending);
+    }
+    if let Some(existing) = &record.launch_lease
+        && existing.owner != owner
+        && existing.is_live_at(now_ms)
+    {
+        return Ok(PendingRunLeaseOutcome::ActiveElsewhere);
+    }
+    let predecessor = record
+        .launch_lease
+        .as_ref()
+        .map(|existing| existing.fencing_token);
+    let fencing_token = Epoch::successor(predecessor)
+        .map_err(|_| storage("DeploymentRun launch lease epoch exhausted"))?;
+    record.launch_lease = Some(DeploymentRunLease {
+        owner: owner.to_owned(),
+        expires_at_ms: lease_until_ms,
+        fencing_token,
+    });
+    Ok(PendingRunLeaseOutcome::Claimed { fencing_token })
+}
+
+fn try_release_pending_run_record(
+    record: &mut DeploymentRunRecord,
+    owner: &str,
+    fencing_token: Epoch,
+) -> bool {
+    if record.session_id.is_some() || record.error.is_some() {
+        return false;
+    }
+    if record
+        .launch_lease
+        .as_ref()
+        .is_some_and(|lease| lease.owner == owner && lease.fencing_token == fencing_token)
+    {
+        record.launch_lease = None;
+        return true;
+    }
+    false
+}
+
+fn can_finish_leased_run_record(
+    pending: &DeploymentRunRecord,
+    owner: &str,
+    fencing_token: Epoch,
+) -> bool {
+    pending.session_id.is_none()
+        && pending.error.is_none()
+        && pending
+            .launch_lease
+            .as_ref()
+            .is_some_and(|lease| lease.owner == owner && lease.fencing_token == fencing_token)
 }
 
 #[async_trait]
@@ -437,6 +500,129 @@ impl DeploymentRepository for SqliteManagedSessionRepository {
         sqlite_lifecycle(&mut tx, &lifecycle).await?;
         tx.commit().await.map_err(storage)?;
         Ok(ScheduledRunClaimOutcome::Claimed)
+    }
+
+    async fn claim_pending_run_lease(
+        &self,
+        run_id: &str,
+        owner: &str,
+        now_ms: u64,
+        lease_until_ms: u64,
+    ) -> Result<PendingRunLeaseOutcome, DeploymentRepositoryError> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(storage)?;
+        let Some(raw) = sqlx::query_scalar::<_, String>(
+            "SELECT data FROM managed_deployment_run WHERE run_id=?1",
+        )
+        .bind(run_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(storage)?
+        else {
+            tx.rollback().await.map_err(storage)?;
+            return Ok(PendingRunLeaseOutcome::NotPending);
+        };
+        let mut record: DeploymentRunRecord = serde_json::from_str(&raw).map_err(storage)?;
+        let outcome = try_claim_pending_run_record(&mut record, owner, now_ms, lease_until_ms)?;
+        if matches!(outcome, PendingRunLeaseOutcome::Claimed { .. }) {
+            let encoded = serde_json::to_string(&record).map_err(storage)?;
+            sqlx::query("UPDATE managed_deployment_run SET data=?2 WHERE run_id=?1")
+                .bind(run_id)
+                .bind(encoded)
+                .execute(&mut *tx)
+                .await
+                .map_err(storage)?;
+            tx.commit().await.map_err(storage)?;
+        } else {
+            tx.rollback().await.map_err(storage)?;
+        }
+        Ok(outcome)
+    }
+
+    async fn release_pending_run_lease(
+        &self,
+        run_id: &str,
+        owner: &str,
+        fencing_token: Epoch,
+    ) -> Result<(), DeploymentRepositoryError> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(storage)?;
+        let Some(raw) = sqlx::query_scalar::<_, String>(
+            "SELECT data FROM managed_deployment_run WHERE run_id=?1",
+        )
+        .bind(run_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(storage)?
+        else {
+            tx.rollback().await.map_err(storage)?;
+            return Ok(());
+        };
+        let mut record: DeploymentRunRecord = serde_json::from_str(&raw).map_err(storage)?;
+        if try_release_pending_run_record(&mut record, owner, fencing_token) {
+            let encoded = serde_json::to_string(&record).map_err(storage)?;
+            sqlx::query("UPDATE managed_deployment_run SET data=?2 WHERE run_id=?1")
+                .bind(run_id)
+                .bind(encoded)
+                .execute(&mut *tx)
+                .await
+                .map_err(storage)?;
+            tx.commit().await.map_err(storage)?;
+        } else {
+            tx.rollback().await.map_err(storage)?;
+        }
+        Ok(())
+    }
+
+    async fn finish_leased_deployment_run(
+        &self,
+        mut run: DeploymentRunView,
+        owner: &str,
+        fencing_token: Epoch,
+        lifecycle: Option<DeploymentLifecycleFact>,
+    ) -> Result<DeploymentWriteOutcome, DeploymentRepositoryError> {
+        run.record.launch_lease = None;
+        let encoded = StoredDeploymentRunRow::encode(run)?;
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(storage)?;
+        let Some(raw) = sqlx::query_scalar::<_, String>(
+            "SELECT data FROM managed_deployment_run WHERE run_id=?1 AND deployment_id=?2 AND workspace_id=?3",
+        )
+        .bind(&encoded.run_id)
+        .bind(&encoded.deployment_id)
+        .bind(&encoded.workspace_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(storage)?
+        else {
+            tx.rollback().await.map_err(storage)?;
+            return Ok(DeploymentWriteOutcome::Conflict);
+        };
+        let pending: DeploymentRunRecord = serde_json::from_str(&raw).map_err(storage)?;
+        if !can_finish_leased_run_record(&pending, owner, fencing_token) {
+            tx.rollback().await.map_err(storage)?;
+            return Ok(DeploymentWriteOutcome::Conflict);
+        }
+        sqlx::query("UPDATE managed_deployment_run SET data=?2 WHERE run_id=?1")
+            .bind(&encoded.run_id)
+            .bind(&encoded.data)
+            .execute(&mut *tx)
+            .await
+            .map_err(storage)?;
+        if let Some(fact) = lifecycle {
+            sqlite_lifecycle(&mut tx, &fact).await?;
+        }
+        tx.commit().await.map_err(storage)?;
+        Ok(DeploymentWriteOutcome::Applied)
     }
 }
 
@@ -769,5 +955,116 @@ impl DeploymentRepository for PostgresManagedSessionRepository {
         }
         tx.commit().await.map_err(storage)?;
         Ok(ScheduledRunClaimOutcome::Claimed)
+    }
+
+    async fn claim_pending_run_lease(
+        &self,
+        run_id: &str,
+        owner: &str,
+        now_ms: u64,
+        lease_until_ms: u64,
+    ) -> Result<PendingRunLeaseOutcome, DeploymentRepositoryError> {
+        let mut tx = self.pool.begin().await.map_err(storage)?;
+        let Some(raw) = sqlx::query_scalar::<_, String>(
+            "SELECT data FROM managed_deployment_run WHERE run_id=$1 FOR UPDATE",
+        )
+        .bind(run_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(storage)?
+        else {
+            tx.rollback().await.map_err(storage)?;
+            return Ok(PendingRunLeaseOutcome::NotPending);
+        };
+        let mut record: DeploymentRunRecord = serde_json::from_str(&raw).map_err(storage)?;
+        let outcome = try_claim_pending_run_record(&mut record, owner, now_ms, lease_until_ms)?;
+        if matches!(outcome, PendingRunLeaseOutcome::Claimed { .. }) {
+            let encoded = serde_json::to_string(&record).map_err(storage)?;
+            sqlx::query("UPDATE managed_deployment_run SET data=$2 WHERE run_id=$1")
+                .bind(run_id)
+                .bind(encoded)
+                .execute(&mut *tx)
+                .await
+                .map_err(storage)?;
+            tx.commit().await.map_err(storage)?;
+        } else {
+            tx.rollback().await.map_err(storage)?;
+        }
+        Ok(outcome)
+    }
+
+    async fn release_pending_run_lease(
+        &self,
+        run_id: &str,
+        owner: &str,
+        fencing_token: Epoch,
+    ) -> Result<(), DeploymentRepositoryError> {
+        let mut tx = self.pool.begin().await.map_err(storage)?;
+        let Some(raw) = sqlx::query_scalar::<_, String>(
+            "SELECT data FROM managed_deployment_run WHERE run_id=$1 FOR UPDATE",
+        )
+        .bind(run_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(storage)?
+        else {
+            tx.rollback().await.map_err(storage)?;
+            return Ok(());
+        };
+        let mut record: DeploymentRunRecord = serde_json::from_str(&raw).map_err(storage)?;
+        if try_release_pending_run_record(&mut record, owner, fencing_token) {
+            let encoded = serde_json::to_string(&record).map_err(storage)?;
+            sqlx::query("UPDATE managed_deployment_run SET data=$2 WHERE run_id=$1")
+                .bind(run_id)
+                .bind(encoded)
+                .execute(&mut *tx)
+                .await
+                .map_err(storage)?;
+            tx.commit().await.map_err(storage)?;
+        } else {
+            tx.rollback().await.map_err(storage)?;
+        }
+        Ok(())
+    }
+
+    async fn finish_leased_deployment_run(
+        &self,
+        mut run: DeploymentRunView,
+        owner: &str,
+        fencing_token: Epoch,
+        lifecycle: Option<DeploymentLifecycleFact>,
+    ) -> Result<DeploymentWriteOutcome, DeploymentRepositoryError> {
+        run.record.launch_lease = None;
+        let encoded = StoredDeploymentRunRow::encode(run)?;
+        let mut tx = self.pool.begin().await.map_err(storage)?;
+        let Some(raw) = sqlx::query_scalar::<_, String>(
+            "SELECT data FROM managed_deployment_run WHERE run_id=$1 AND deployment_id=$2 AND workspace_id=$3 FOR UPDATE",
+        )
+        .bind(&encoded.run_id)
+        .bind(&encoded.deployment_id)
+        .bind(&encoded.workspace_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(storage)?
+        else {
+            tx.rollback().await.map_err(storage)?;
+            return Ok(DeploymentWriteOutcome::Conflict);
+        };
+        let pending: DeploymentRunRecord = serde_json::from_str(&raw).map_err(storage)?;
+        if !can_finish_leased_run_record(&pending, owner, fencing_token) {
+            tx.rollback().await.map_err(storage)?;
+            return Ok(DeploymentWriteOutcome::Conflict);
+        }
+        sqlx::query("UPDATE managed_deployment_run SET data=$2 WHERE run_id=$1")
+            .bind(&encoded.run_id)
+            .bind(&encoded.data)
+            .execute(&mut *tx)
+            .await
+            .map_err(storage)?;
+        if let Some(fact) = lifecycle {
+            postgres_lifecycle(&mut tx, &fact).await?;
+        }
+        tx.commit().await.map_err(storage)?;
+        Ok(DeploymentWriteOutcome::Applied)
     }
 }

@@ -13,26 +13,26 @@ use awaken_dispatch_contract::ClaimedCheckpointTransport;
 use awaken_runtime_contract::runs::RunError;
 
 fn map_claim_lock_error(
-    error: awaken_dispatch::PostgresClaimLockError,
+    error: awaken_dispatch_store::PostgresClaimLockError,
 ) -> TxAttemptError<RunError> {
     match error {
-        awaken_dispatch::PostgresClaimLockError::SerializationConflict(detail) => {
-            TxAttemptError::SerializationConflict(detail)
+        awaken_dispatch_store::PostgresClaimLockError::SerializationConflict(detail) => {
+            TxAttemptError::RetryableConflict(detail)
         }
-        awaken_dispatch::PostgresClaimLockError::Dispatch(error) => {
+        awaken_dispatch_store::PostgresClaimLockError::Dispatch(error) => {
             TxAttemptError::Terminal(internal(error))
         }
     }
 }
 
 fn map_checkpoint_write_error(
-    error: awaken_dispatch::PostgresCheckpointWriteError,
+    error: awaken_dispatch_store::PostgresCheckpointWriteError,
 ) -> TxAttemptError<RunError> {
     match error {
-        awaken_dispatch::PostgresCheckpointWriteError::SerializationConflict(detail) => {
-            TxAttemptError::SerializationConflict(detail)
+        awaken_dispatch_store::PostgresCheckpointWriteError::SerializationConflict(detail) => {
+            TxAttemptError::RetryableConflict(detail)
         }
-        awaken_dispatch::PostgresCheckpointWriteError::Checkpoint(error) => {
+        awaken_dispatch_store::PostgresCheckpointWriteError::Checkpoint(error) => {
             TxAttemptError::Terminal(internal(error))
         }
     }
@@ -49,7 +49,7 @@ impl ClaimedCheckpointTransport<RunError> for PostgresWorkerClaims {
                 .transaction(ClaimPurpose::Recovery)
                 .await
                 .map_err(TxAttemptError::Terminal)?;
-            if awaken_dispatch::lock_live_running_claim_checked(&mut transaction, claim)
+            if awaken_dispatch_store::lock_live_running_claim_checked(&mut transaction, claim)
                 .await
                 .map_err(map_claim_lock_error)?
                 .is_none()
@@ -63,7 +63,7 @@ impl ClaimedCheckpointTransport<RunError> for PostgresWorkerClaims {
                     "checkpoint claim is no longer current",
                 )));
             }
-            let observed = awaken_dispatch::PostgresStreamCheckpointStore::get_on(
+            let observed = awaken_dispatch_store::PostgresStreamCheckpointStore::get_on(
                 &mut transaction,
                 &claim.run_id.0,
             )
@@ -98,7 +98,7 @@ impl ClaimedCheckpointTransport<RunError> for PostgresWorkerClaims {
                     .transaction(ClaimPurpose::Recovery)
                     .await
                     .map_err(TxAttemptError::Terminal)?;
-                if awaken_dispatch::lock_live_running_claim_checked(&mut transaction, claim)
+                if awaken_dispatch_store::lock_live_running_claim_checked(&mut transaction, claim)
                     .await
                     .map_err(map_claim_lock_error)?
                     .is_none()
@@ -109,7 +109,7 @@ impl ClaimedCheckpointTransport<RunError> for PostgresWorkerClaims {
                         .map_err(|error| TxAttemptError::Terminal(internal(error)))?;
                     return Ok(SettleOutcome::Fenced);
                 }
-                awaken_dispatch::PostgresStreamCheckpointStore::put_checked_on(
+                awaken_dispatch_store::PostgresStreamCheckpointStore::put_checked_on(
                     &mut transaction,
                     checkpoint,
                 )
@@ -131,7 +131,7 @@ impl ClaimedCheckpointTransport<RunError> for PostgresWorkerClaims {
                 .transaction(ClaimPurpose::Recovery)
                 .await
                 .map_err(TxAttemptError::Terminal)?;
-            if awaken_dispatch::lock_live_running_claim_checked(&mut transaction, claim)
+            if awaken_dispatch_store::lock_live_running_claim_checked(&mut transaction, claim)
                 .await
                 .map_err(map_claim_lock_error)?
                 .is_none()
@@ -142,7 +142,7 @@ impl ClaimedCheckpointTransport<RunError> for PostgresWorkerClaims {
                     .map_err(|error| TxAttemptError::Terminal(internal(error)))?;
                 return Ok(SettleOutcome::Fenced);
             }
-            awaken_dispatch::PostgresStreamCheckpointStore::delete_checked_on(
+            awaken_dispatch_store::PostgresStreamCheckpointStore::delete_checked_on(
                 &mut transaction,
                 &claim.run_id.0,
             )
@@ -253,7 +253,7 @@ impl ClaimedCheckpointTransport<RunError> for PostgresWorkerClaims {
                 )));
             }
             let physical =
-                awaken_dispatch::postgres_physical_attempt_on(&mut transaction, &claim.run_id)
+                awaken_dispatch_store::postgres_physical_attempt_on(&mut transaction, &claim.run_id)
                     .await
                     .map_err(|error| TxAttemptError::Terminal(RunError::from(error)))?;
             let physical = awaken_dispatch_contract::require_operator_input_attempt(
@@ -333,7 +333,7 @@ impl ClaimedCheckpointTransport<RunError> for PostgresWorkerClaims {
             let mut observations = Vec::new();
             for input in &accepted {
                 observations.push(
-                    awaken_dispatch::postgres_operator_input_on(
+                    awaken_dispatch_store::postgres_operator_input_on(
                         &mut transaction,
                         &claim.run_id,
                         &input.operation_id,

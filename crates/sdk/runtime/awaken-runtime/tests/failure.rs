@@ -303,7 +303,7 @@ async fn permanent_inference_error_commits_a_terminal_failed_reason() {
     // The fault carries the provider error's stable classification code, so a
     // host can categorize the unrecoverable failure without parsing messages.
     match &outcome {
-        RunState::Ended(EndCause::Error(Failure::Inference { code, message })) => {
+        RunState::Ended(EndCause::Error(Failure::Inference { code, message, .. })) => {
             assert_eq!(code, "unauthorized");
             assert!(message.contains("bad api key"));
         }
@@ -426,9 +426,9 @@ async fn max_tokens_truncation_continues_in_place_and_recovers() {
         "partial text is committed: {texts:?}"
     );
     assert!(
-        texts
-            .iter()
-            .any(|t| t.starts_with("User:Your response hit the output token limit.")),
+        texts.iter().any(|t| t
+            .starts_with("User:Your previous response hit the output token limit.")
+            && t.contains("Output ONLY the remaining text")),
         "continuation prompt is committed: {texts:?}"
     );
     assert!(
@@ -528,7 +528,7 @@ async fn reasoning_only_max_tokens_uses_the_same_bounded_continuation_owner() {
                 && message
                     .content
                     .iter()
-                    .any(|block| matches!(block, ContentBlock::Text { text } if text.contains("keep the rest concise")))
+                    .any(|block| matches!(block, ContentBlock::Text { text } if text.starts_with("Your previous response hit the output token limit.") && text.contains("Output ONLY the remaining text")))
         }),
         "Q1/E2 one bounded continuation prompt"
     );
@@ -609,7 +609,7 @@ async fn max_tokens_budget_exhaustion_commits_partial_and_fails_explicitly() {
     assert_eq!(
         texts
             .iter()
-            .filter(|text| text.starts_with("Your response hit the output token limit."))
+            .filter(|text| text.starts_with("Your previous response hit the output token limit."))
             .count(),
         2,
         "X1/E4: only requests within the budget receive continuation prompts"
@@ -745,7 +745,7 @@ async fn circuit_breaker_opens_after_counted_failures_and_fails_fast() {
         .await
         .expect("runs");
     match &outcome {
-        RunState::Ended(EndCause::Error(Failure::Inference { code, message })) => {
+        RunState::Ended(EndCause::Error(Failure::Inference { code, message, .. })) => {
             assert_eq!(code, "provider_error");
             assert!(message.contains("circuit breaker"), "{message}");
         }
@@ -811,4 +811,87 @@ async fn max_tokens_with_tool_calls_skips_continuation() {
         "no continuation prompt expected"
     );
     assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+struct ResetHintLlm {
+    usage_limit: bool,
+    wait: Option<std::time::Duration>,
+}
+
+#[async_trait::async_trait]
+impl LlmExecutor for ResetHintLlm {
+    async fn infer(
+        &self,
+        _request: ChatRequest,
+    ) -> awaken_runtime_contract::llm::Result<ChatResponse> {
+        let err = if self.usage_limit {
+            LlmError::UsageLimit {
+                message: "weekly quota reached".to_string(),
+                reset_after: self.wait,
+            }
+        } else {
+            LlmError::RateLimited {
+                message: "429 too many requests".to_string(),
+                retry_after: self.wait,
+            }
+        };
+        Err(
+            err.with_execution_evidence(ModelExecutionEvidence::NotDispatched(
+                awaken_runtime_contract::model_operation::NoDispatchProof::request_projection(),
+            )),
+        )
+    }
+}
+
+#[tokio::test]
+async fn native_inference_failure_propagates_structured_retry_after_secs() {
+    let usage_runtime = Runtime::new().with_llm(Arc::new(ResetHintLlm {
+        usage_limit: true,
+        wait: Some(std::time::Duration::from_secs(7200)),
+    }));
+    let usage_outcome = usage_runtime
+        .execute(activation(), RuntimeRunContext::new())
+        .await
+        .expect("runs");
+    match usage_outcome {
+        RunState::Ended(EndCause::Error(failure)) => {
+            assert_eq!(failure.code(), "usage_limit");
+            assert_eq!(failure.retry_after_secs(), Some(7200));
+        }
+        other => panic!("expected usage_limit failure, got {other:?}"),
+    }
+
+    let rate_runtime = Runtime::new()
+        .with_llm(Arc::new(ResetHintLlm {
+            usage_limit: false,
+            wait: Some(std::time::Duration::from_secs(45)),
+        }))
+        .with_retry_policy(fast_retries(0));
+    let rate_outcome = rate_runtime
+        .execute(activation(), RuntimeRunContext::new())
+        .await
+        .expect("runs");
+    match rate_outcome {
+        RunState::Ended(EndCause::Error(failure)) => {
+            assert_eq!(failure.code(), "rate_limited");
+            assert_eq!(failure.retry_after_secs(), Some(45));
+        }
+        other => panic!("expected rate_limited failure, got {other:?}"),
+    }
+
+    let no_hint_runtime = Runtime::new().with_llm(Arc::new(ResetHintLlm {
+        usage_limit: true,
+        wait: None,
+    }));
+    let no_hint_outcome = no_hint_runtime
+        .execute(activation(), RuntimeRunContext::new())
+        .await
+        .expect("runs");
+    match no_hint_outcome {
+        RunState::Ended(EndCause::Error(failure)) => {
+            assert_eq!(failure.code(), "usage_limit");
+            assert_eq!(failure.retry_after_secs(), None);
+        }
+        other => panic!("expected usage_limit failure without hint, got {other:?}"),
+    }
 }

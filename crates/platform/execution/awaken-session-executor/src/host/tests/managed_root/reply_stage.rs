@@ -30,7 +30,7 @@ async fn staged_reply_recovery_retains_then_settles_only_its_original_root_activ
 
     let roots = ManagedSessionRootFixture::new().await;
     let dispatch = Arc::new(
-        awaken_dispatch::open_sqlite_dispatch_store_in_memory(system_clock())
+        awaken_dispatch_store::open_sqlite_dispatch_store_in_memory(system_clock())
             .await
             .unwrap(),
     );

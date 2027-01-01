@@ -343,103 +343,123 @@ pub(crate) async fn acquire_pod_cleanup_gate_with_authorization(
     authorization: &PodCleanupAuthorization,
     admit: &(dyn Fn() -> Result<(), RuntimeError> + Sync),
 ) -> Result<PendingPodCleanup, RuntimeError> {
-    admit()?;
-    let name = observed
-        .metadata
-        .name
-        .clone()
-        .ok_or_else(|| backend("Kubernetes Sandbox Pod has no name"))?;
-    let uid = observed.metadata.uid.clone();
-    let observed_authorization = observed_pod_cleanup_authorization(observed)?;
-    let has_gate = observed_authorization.is_some();
-    let admission = pod_cleanup_gate_admission(
-        uid.is_some(),
-        uid.as_deref() == Some(expected_uid),
-        observed.metadata.resource_version.is_some(),
-        observed.metadata.deletion_timestamp.is_some(),
-        has_gate,
-        authorization.aggregate().is_some()
-            && original_guard_retained(
-                observed,
-                awaken_provisioning_contract::SandboxObservationPurpose::TerminalCleanup,
-            ),
-    );
-    match admission {
-        PodCleanupGateAdmission::Acquire
-        | PodCleanupGateAdmission::Resume
-        | PodCleanupGateAdmission::AdoptOriginal => {}
-        PodCleanupGateAdmission::MissingUid => {
-            return Err(backend("Kubernetes Sandbox Pod has no UID"));
-        }
-        PodCleanupGateAdmission::StaleUid => {
-            return Err(backend(
-                "Kubernetes Sandbox Pod incarnation changed before cleanup gate",
-            ));
-        }
-        PodCleanupGateAdmission::MissingResourceVersion => {
-            return Err(backend("Kubernetes Sandbox Pod has no resourceVersion"));
-        }
-        PodCleanupGateAdmission::DeletingBeforeGate => {
-            return Err(backend(
-                "Kubernetes Sandbox Pod deletion won before continuation cleanup gate",
-            ));
-        }
-    }
-    let uid = uid.expect("cleanup admission proved Pod UID is present");
-    let original = admission == PodCleanupGateAdmission::AdoptOriginal
-        || observed_authorization
-            .as_ref()
-            .is_some_and(|value| matches!(value, PodCleanupAuthorization::OriginalCreate(_)));
-    let selected = if original {
-        authorization.for_original_guard()?
-    } else {
-        authorization.clone()
-    };
-    match pod_cleanup_authorization_admission(observed_authorization.as_ref(), &selected)? {
-        PodCleanupAuthorizationAdmission::Resume => {
-            return Ok(PendingPodCleanup {
-                pod: observed.clone(),
-                name,
-                uid,
-                authorization: selected,
-            });
-        }
-        PodCleanupAuthorizationAdmission::Acquire
-        | PodCleanupAuthorizationAdmission::AdvanceSuccessor => {}
-    }
-    let mut replacement = observed.clone();
-    if !has_gate && !original {
-        replacement
+    let mut current = observed.clone();
+    for attempt in 0..POD_CLEANUP_GATE_CAS_ATTEMPTS {
+        admit()?;
+        let name = current
             .metadata
-            .finalizers
-            .get_or_insert_with(Vec::new)
-            .push(CONTINUATION_CLEANUP_FINALIZER.to_owned());
+            .name
+            .clone()
+            .ok_or_else(|| backend("Kubernetes Sandbox Pod has no name"))?;
+        let uid = current.metadata.uid.clone();
+        let observed_authorization = observed_pod_cleanup_authorization(&current)?;
+        let has_gate = observed_authorization.is_some();
+        let admission = pod_cleanup_gate_admission(
+            uid.is_some(),
+            uid.as_deref() == Some(expected_uid),
+            current.metadata.resource_version.is_some(),
+            current.metadata.deletion_timestamp.is_some(),
+            has_gate,
+            authorization.aggregate().is_some()
+                && original_guard_retained(
+                    &current,
+                    awaken_provisioning_contract::SandboxObservationPurpose::TerminalCleanup,
+                ),
+        );
+        match admission {
+            PodCleanupGateAdmission::Acquire
+            | PodCleanupGateAdmission::Resume
+            | PodCleanupGateAdmission::AdoptOriginal => {}
+            PodCleanupGateAdmission::MissingUid => {
+                return Err(backend("Kubernetes Sandbox Pod has no UID"));
+            }
+            PodCleanupGateAdmission::StaleUid => {
+                return Err(backend(
+                    "Kubernetes Sandbox Pod incarnation changed before cleanup gate",
+                ));
+            }
+            PodCleanupGateAdmission::MissingResourceVersion => {
+                return Err(backend("Kubernetes Sandbox Pod has no resourceVersion"));
+            }
+            PodCleanupGateAdmission::DeletingBeforeGate => {
+                return Err(backend(
+                    "Kubernetes Sandbox Pod deletion won before continuation cleanup gate",
+                ));
+            }
+        }
+        let uid = uid.expect("cleanup admission proved Pod UID is present");
+        let original = admission == PodCleanupGateAdmission::AdoptOriginal
+            || observed_authorization
+                .as_ref()
+                .is_some_and(|value| matches!(value, PodCleanupAuthorization::OriginalCreate(_)));
+        let selected = if original {
+            authorization.for_original_guard()?
+        } else {
+            authorization.clone()
+        };
+        match pod_cleanup_authorization_admission(observed_authorization.as_ref(), &selected)? {
+            PodCleanupAuthorizationAdmission::Resume => {
+                return Ok(PendingPodCleanup {
+                    pod: current,
+                    name,
+                    uid,
+                    authorization: selected,
+                });
+            }
+            PodCleanupAuthorizationAdmission::Acquire
+            | PodCleanupAuthorizationAdmission::AdvanceSuccessor => {}
+        }
+        let mut replacement = current.clone();
+        if !has_gate && !original {
+            replacement
+                .metadata
+                .finalizers
+                .get_or_insert_with(Vec::new)
+                .push(CONTINUATION_CLEANUP_FINALIZER.to_owned());
+        }
+        // A deleting original keeps its existing finalizer. Only the exact
+        // preparation/successor annotation changes in this UID/resourceVersion CAS.
+        stamp_pod_cleanup_authorization(&mut replacement, &selected)?;
+        match pods
+            .replace(&name, &PostParams::default(), &replacement)
+            .await
+        {
+            Ok(patched) => {
+                admit()?;
+                let patched_authorization = observed_pod_cleanup_authorization(&patched)?
+                    .ok_or_else(|| {
+                        backend("Kubernetes Sandbox Pod cleanup gate lost its provenance")
+                    })?;
+                if patched.metadata.uid.as_deref() != Some(uid.as_str())
+                    || patched_authorization.retainer() != selected.retainer()
+                    || pod_cleanup_authorization_admission(Some(&patched_authorization), &selected)?
+                        != PodCleanupAuthorizationAdmission::Resume
+                {
+                    return Err(backend(
+                        "Kubernetes Sandbox Pod cleanup gate changed incarnation",
+                    ));
+                }
+                return Ok(PendingPodCleanup {
+                    pod: patched,
+                    name,
+                    uid,
+                    authorization: selected,
+                });
+            }
+            Err(error)
+                if awaken_worker_fleet_kubernetes::api_conflict(&error)
+                    && attempt + 1 < POD_CLEANUP_GATE_CAS_ATTEMPTS =>
+            {
+                // Kubelet Pod status updates can bump resourceVersion between GET and PUT.
+                // Re-read the Pod and re-evaluate every UID, deletion, and authority check.
+                current = pods.get(&name).await.map_err(backend)?;
+            }
+            Err(error) => return Err(backend(error)),
+        }
     }
-    // A deleting original keeps its existing finalizer. Only the exact
-    // preparation/successor annotation changes in this UID/resourceVersion CAS.
-    stamp_pod_cleanup_authorization(&mut replacement, &selected)?;
-    let patched = pods
-        .replace(&name, &PostParams::default(), &replacement)
-        .await
-        .map_err(backend)?;
-    admit()?;
-    let patched_authorization = observed_pod_cleanup_authorization(&patched)?
-        .ok_or_else(|| backend("Kubernetes Sandbox Pod cleanup gate lost its provenance"))?;
-    if patched.metadata.uid.as_deref() != Some(uid.as_str())
-        || patched_authorization.retainer() != selected.retainer()
-        || pod_cleanup_authorization_admission(Some(&patched_authorization), &selected)?
-            != PodCleanupAuthorizationAdmission::Resume
-    {
-        return Err(backend(
-            "Kubernetes Sandbox Pod cleanup gate changed incarnation",
-        ));
-    }
-    Ok(PendingPodCleanup {
-        pod: patched,
-        name,
-        uid,
-        authorization: selected,
-    })
+    Err(backend(
+        "Kubernetes Sandbox Pod cleanup gate CAS retries exhausted",
+    ))
 }
 
 /// Release only this cleanup owner's finalizer from the exact source Pod. A

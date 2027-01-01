@@ -306,4 +306,40 @@ mod tests {
         );
         assert!(registry.acquire().is_err(), "P4 disposal is irreversible");
     }
+
+    #[tokio::test(start_paused = true)]
+    async fn wait_before_reopen_backoff_saturates_at_cap_and_cancels_promptly() {
+        // Deterministic backoff progression and cancellation Liveness proof:
+        // repeated channel failures double from 50ms up to the 1000ms cap
+        // without overflowing or stalling, and cancellation returns false
+        // immediately without waiting for the backoff timer.
+        let cancel = CancellationToken::new();
+        let mut delay = CONTROL_RETRY_INITIAL;
+        let expected_after_step = [
+            std::time::Duration::from_millis(100),
+            std::time::Duration::from_millis(200),
+            std::time::Duration::from_millis(400),
+            std::time::Duration::from_millis(800),
+            CONTROL_RETRY_MAX,
+            CONTROL_RETRY_MAX,
+        ];
+        for expected_next in expected_after_step {
+            let started = tokio::time::Instant::now();
+            let prior = delay;
+            assert!(
+                wait_before_reopen(&cancel, &mut delay).await,
+                "active token must wait and continue"
+            );
+            assert_eq!(started.elapsed(), prior);
+            assert_eq!(delay, expected_next);
+        }
+
+        cancel.cancel();
+        let started = tokio::time::Instant::now();
+        assert!(
+            !wait_before_reopen(&cancel, &mut delay).await,
+            "cancelled token must abort reopen immediately"
+        );
+        assert_eq!(started.elapsed(), std::time::Duration::ZERO);
+    }
 }

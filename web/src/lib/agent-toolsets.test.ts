@@ -369,6 +369,15 @@ describe("Agent tool permission projection", () => {
     const updated = withAgentToolPermission(tools, "web_search", { type: "always_allow" });
     expect(effectiveAgentToolPermission(updated, "web_search").type).toBe("always_allow");
     expect(effectiveAgentToolPermission(tools, "web_search").type).toBe("always_ask");
+
+    // `auto` permission policy round-trips cleanly without collapsing to always_ask/always_allow
+    const autoUpdated = withAgentToolPermission(updated, "web_search", { type: "auto" });
+    expect(effectiveAgentToolPermission(autoUpdated, "web_search").type).toBe("auto");
+    expect(mcpToolsetPolicySummary([{
+      type: "mcp_toolset",
+      mcp_server_name: "docs",
+      default_config: { enabled: true, permission_policy: { type: "auto" } },
+    }], "docs")).toEqual({ enabled: true, permission: "auto", namedOverrides: 0 });
   });
 
   it("moves and drops the ids of a punctuated server, not a hand-spelled prefix", () => {

@@ -214,3 +214,51 @@ impl awaken_session_execution_contract::SessionTerminalRepositoryPublicationCont
         .await
     }
 }
+
+impl crate::SessionRealizations {
+    pub(crate) fn admit_terminal_cleanup_renewal(
+        &self,
+        session: &awaken_session_contract::PersistedSession,
+    ) -> Result<(SessionRealizationLease, bool), SessionRealizationControlFailure> {
+        let lease = session
+            .realization
+            .clone()
+            .ok_or(SessionRealizationControlFailure::StaleOwnership)?;
+        let is_terminal = session.is_terminal();
+        let epoch = awaken_lease_contract::fence::Epoch::try_from(lease.epoch)
+            .map_err(|_| SessionRealizationControlFailure::StaleOwnership)?;
+        match self.terminal_renewals.lock().admit(
+            &session.session_id,
+            epoch,
+            is_terminal,
+            session.terminal_cleanup.needs_reconciliation(),
+        ) {
+            awaken_session_contract::TerminalRenewalAdmission::RejectTerminalCompleted => {
+                Err(SessionRealizationControlFailure::Terminal)
+            }
+            awaken_session_contract::TerminalRenewalAdmission::RejectTerminalBudgetExhausted => {
+                Err(SessionRealizationControlFailure::Retired)
+            }
+            awaken_session_contract::TerminalRenewalAdmission::AdmitActive
+            | awaken_session_contract::TerminalRenewalAdmission::AdmitTerminalPending => {
+                Ok((lease, is_terminal))
+            }
+        }
+    }
+
+    pub(crate) fn finish_committed_renewal(
+        &self,
+        session_id: &awaken_session_types::SessionId,
+        realization: Option<SessionRealizationLease>,
+        is_terminal: bool,
+    ) -> Result<SessionRealizationLease, SessionRealizationControlFailure> {
+        let lease = realization.ok_or(SessionRealizationControlFailure::NotReady)?;
+        if is_terminal && let Ok(epoch) = awaken_lease_contract::fence::Epoch::try_from(lease.epoch)
+        {
+            self.terminal_renewals
+                .lock()
+                .record_committed(session_id.clone(), epoch);
+        }
+        Ok(lease)
+    }
+}

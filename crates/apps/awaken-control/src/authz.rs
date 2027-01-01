@@ -1045,6 +1045,11 @@ pub async fn management_guard(
             Err(response) => *response,
         };
     }
+    match work_session::check_delegated_inference_access(&req) {
+        work_session::DelegatedInferenceAuthz::Admitted => return next.run(req).await,
+        work_session::DelegatedInferenceAuthz::Denied(reason) => return forbidden(reason),
+        work_session::DelegatedInferenceAuthz::Absent => {}
+    }
     // Fail closed on an unmapped route: the guard only wraps the management
     // routers, so reaching this arm means a route was added without extending
     // the action table.
@@ -1265,6 +1270,11 @@ pub async fn cloud_management_guard(
             Ok(Some(_)) => forbidden("Work lease does not authorize current tool review"),
             Err(response) => *response,
         };
+    }
+    match work_session::check_delegated_inference_access(&req) {
+        work_session::DelegatedInferenceAuthz::Admitted => return next.run(req).await,
+        work_session::DelegatedInferenceAuthz::Denied(reason) => return forbidden(reason),
+        work_session::DelegatedInferenceAuthz::Absent => {}
     }
     let Some(route) = action_for(req.method(), req.uri().path()) else {
         return unscoped_forbidden("no management action is mapped for this route");
@@ -1493,6 +1503,7 @@ fn action_for(method: &Method, path: &str) -> Option<RouteAuthz> {
     // maintaining a second hard-coded authorization vocabulary.
     if *method == Method::POST
         && (path == "/v1/config/inference/resolve"
+            || path == "/v1/config/assist/suggest"
             || path.ends_with("/resolve")
             || path.ends_with("/resolve-candidates"))
         && in_family(path, "/v1/config")

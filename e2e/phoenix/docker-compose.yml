@@ -1,16 +1,16 @@
-# Trace-collection stack for viewing Awaken's OTLP export (the live counterpart to
-# the collector-free AWAKEN_TRACE_FILE path that trace_capture_e2e.mjs asserts on).
+# Observability stack for live verification of Awaken's OpenTelemetry export
+# (the live counterpart to the collector-free AWAKEN_TRACE_FILE path that
+# trace_capture_e2e.mjs asserts on).
 #
-# One OTLP stream from the server fans out to BOTH backends so the same trace tree
-# can be inspected in each:
-#   * Collector OTLP/HTTP  http://localhost:4318/v1/traces   (point the server here)
+# One OTLP stream from Awaken fans out through the OTel Collector to BOTH:
+#   * Collector OTLP/HTTP  http://localhost:4318            (point OTEL_EXPORTER_OTLP_ENDPOINT here)
 #   * Collector OTLP/gRPC  localhost:4317
-#   * Phoenix UI + REST    http://localhost:6006             (GenAI-native view)
-#   * Jaeger UI            http://localhost:16686
+#   * Arize Phoenix UI     http://localhost:6006            (GenAI-native trace/eval view)
+#   * GreptimeDB HTTP/SQL  http://localhost:4000            (unified OTLP traces + metrics + logs SQL backend)
 #
 # Bring it up:  docker compose -f e2e/phoenix/docker-compose.yml up -d --wait
-# Then run the server pointed at the collector (see README.md), drive any e2e, and
-# open Phoenix/Jaeger. Tear down: docker compose -f e2e/phoenix/docker-compose.yml down
+# Verify live:  cd e2e && npm run test:trace
+# Tear down:    docker compose -f e2e/phoenix/docker-compose.yml down
 
 services:
   phoenix:
@@ -25,13 +25,25 @@ services:
       timeout: 5s
       retries: 20
 
-  jaeger:
-    image: jaegertracing/all-in-one:1.54
-    environment:
-      COLLECTOR_OTLP_ENABLED: "true"
+  greptimedb:
+    image: greptime/greptimedb:v1.3.2
+    command:
+      - standalone
+      - start
+      - --http-addr=0.0.0.0:4000
+      - --grpc-bind-addr=0.0.0.0:4001
+      - --mysql-addr=0.0.0.0:4002
+      - --postgres-addr=0.0.0.0:4003
     ports:
-      - "16686:16686"   # Jaeger UI
-      - "14318:4318"    # Jaeger's own OTLP/HTTP, remapped off 4318 (the collector owns 4318)
+      - "4000:4000"   # HTTP / OTLP (/v1/otlp) / SQL API (/v1/sql) / Dashboard
+      - "4001:4001"   # gRPC
+      - "4002:4002"   # MySQL protocol
+      - "4003:4003"   # PostgreSQL protocol
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:4000/health >/dev/null || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
 
   otel-collector:
     image: otel/opentelemetry-collector-contrib:0.104.0
@@ -42,5 +54,5 @@ services:
     depends_on:
       phoenix:
         condition: service_healthy
-      jaeger:
-        condition: service_started
+      greptimedb:
+        condition: service_healthy

@@ -36,9 +36,9 @@ for (const variant of [{ locale: "en", width: 1440 }, { locale: "en", width: 390
   await page.addInitScript(locale => localStorage.setItem("awaken.console.locale", locale), variant.locale);
   const messages = JSON.parse(readFileSync(new URL(`../src/locales/${variant.locale}/authoring.json`, import.meta.url), "utf8"));
   await page.goto("/w/default/agents/new");
-  const row = page.locator('.context-panel__row[data-status="attention"]').first();
-  const value = await row.locator(".context-panel__value").boundingBox();
-  const status = await row.locator(".context-panel__status").boundingBox();
+  const row = page.locator('.ui-context-panel__row[data-status="attention"]').first();
+  const value = await row.locator(".ui-context-panel__value").boundingBox();
+  const status = await row.locator(".ui-context-panel__status").boundingBox();
   expect(value).not.toBeNull(); expect(status).not.toBeNull();
   expect(status!.y).toBeGreaterThanOrEqual(value!.y + value!.height - 1);
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1)).toBe(true);

@@ -1315,7 +1315,7 @@ async fn p1_exhaustive_schema_classification_contract_covers_all_canonical_table
         .unwrap();
         drop(stores);
     }
-    let dispatch = awaken_dispatch::SqliteDispatchStore::open(
+    let dispatch = awaken_dispatch_store::SqliteDispatchStore::open(
         layout.dispatch_db().to_str().unwrap(),
         clock.clone(),
     )
@@ -1831,7 +1831,7 @@ async fn export_and_import_config_routing_is_symmetric_and_rejects_conflicting_p
 }
 
 #[test]
-fn rejects_agent_object_storage_and_fs_store_backends_for_portable_transfer() {
+fn rejects_fs_store_backend_for_portable_transfer() {
     let dir = tempfile::tempdir().expect("tempdir");
     let mut deployment = ResolvedDeployment::load(
         ConfigOverrides {
@@ -1851,17 +1851,4 @@ fn rejects_agent_object_storage_and_fs_store_backends_for_portable_transfer() {
     let fs_err = reject_unsupported_portable_transfer_backends(&deployment, "export")
         .expect_err("store = fs must fail closed for portable export");
     assert!(fs_err.contains("store = \"fs\""), "{fs_err}");
-
-    deployment.runtime.store = awaken_deployment_config::StoreKind::Sqlite;
-    deployment.agent_object_storage = Some(awaken_coordinator::AgentObjectStorageConfig {
-        bucket: "awaken-test-bucket".to_owned(),
-        prefix: String::new(),
-        region: Some("us-east-1".to_owned()),
-        endpoint: None,
-        allow_http: false,
-        default_scope: "default".to_owned(),
-    });
-    let obj_err = reject_unsupported_portable_transfer_backends(&deployment, "import")
-        .expect_err("agent_object_storage must fail closed for portable import");
-    assert!(obj_err.contains("agent_object_storage"), "{obj_err}");
 }

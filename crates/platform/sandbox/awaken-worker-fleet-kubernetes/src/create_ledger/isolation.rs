@@ -223,6 +223,16 @@ fn exact_reservation(ticket: &CreateTicket, observed: &Pod, uid: Option<&str>) -
                     .is_none_or(Vec::is_empty)
         });
     api_defaults::normalize_pod_pair(&mut desired, &mut actual);
+    // Kubernetes ServiceAccount admission copies namespace-default
+    // `imagePullSecrets` (e.g. cloud registry helpers such as ACK's
+    // `acr-credential-secret-aggregation`) onto newly created Pods. Because
+    // this inert reservation enforces `imagePullPolicy: Never`, a blocking
+    // scheduling gate, `automountServiceAccountToken: false`, and is verified
+    // unbound with zero container status, SA-injected `imagePullSecrets`
+    // cannot schedule or pull any image.
+    if desired.image_pull_secrets.is_none() {
+        actual.image_pull_secrets = None;
+    }
     exact_reservation_metadata(ticket, &observed.metadata, uid) && unbound && desired == actual
 }
 
@@ -769,6 +779,60 @@ mod tests {
                 .unwrap(),
             "I3 policy generation not observed"
         );
+        state.lock().policy_lagged = false;
+        // I4: ServiceAccount admission on managed clusters (e.g. ACK
+        // `acr-credential-secret-aggregation`) injects default imagePullSecrets
+        // onto newly created Pods. The inert `imagePullPolicy: Never` +
+        // scheduling-gated reservation must still verify while rejecting any
+        // mutation of executable, scheduling, or security fields.
+        state
+            .lock()
+            .pod
+            .as_mut()
+            .unwrap()
+            .spec
+            .as_mut()
+            .unwrap()
+            .image_pull_secrets = Some(vec![k8s_openapi::api::core::v1::LocalObjectReference {
+            name: "acr-credential-secret-aggregation".into(),
+        }]);
+        assert!(
+            verify_reservation(&api, &ticket, "sentinel-uid")
+                .await
+                .unwrap(),
+            "I4 SA-injected imagePullSecrets on inert reservation"
+        );
+        assert_eq!(
+            isolate_pod(&api, &ticket).await.unwrap(),
+            isolated,
+            "I4 replay with SA-injected imagePullSecrets"
+        );
+        state
+            .lock()
+            .pod
+            .as_mut()
+            .unwrap()
+            .spec
+            .as_mut()
+            .unwrap()
+            .containers[0]
+            .image_pull_policy = Some("IfNotPresent".into());
+        assert!(
+            !verify_reservation(&api, &ticket, "sentinel-uid")
+                .await
+                .unwrap(),
+            "I4 mutated imagePullPolicy still rejected"
+        );
+        state
+            .lock()
+            .pod
+            .as_mut()
+            .unwrap()
+            .spec
+            .as_mut()
+            .unwrap()
+            .containers[0]
+            .image_pull_policy = Some("Never".into());
 
         let original_state = Arc::new(LeafLock::new(Fixture {
             policy: true,
@@ -825,6 +889,194 @@ mod tests {
             None,
             "I3 foreign same name"
         );
+    }
+
+    #[tokio::test]
+    async fn cloud_provider_mutating_admission_matrix_for_inert_pod_reservation() {
+        // Decision table for managed Kubernetes Mutating Webhooks (ACK / GKE / EKS):
+        // C1: provider injects benign SA `imagePullSecrets`, topology labels,
+        //     provider annotations, and K8s 1.31-1.37 PodSpec defaults onto the
+        //     inert scheduling-gated reservation Pod.
+        // C2: any executable, scheduling, security, isolation, or status field
+        //     is tampered alongside C1.
+        // E1: C1 alone -> exact_reservation + verify_reservation + isolate_pod
+        //     all accept (Isolated); E2: C1 + C2 -> fail closed (false / None).
+        let ticket = ticket();
+        let profiles = [
+            (
+                "ack",
+                "acr-credential-secret-aggregation",
+                ("topology.kubernetes.io/region", "cn-hangzhou"),
+                ("k8s.aliyun.com/pod-uid", "ack-injected-uid"),
+            ),
+            (
+                "gke",
+                "gke-default-pull-secret",
+                ("cloud.google.com/gke-os-distribution", "cos"),
+                ("autopilot.gke.io/resource-adjustment", "{}"),
+            ),
+            (
+                "eks",
+                "aws-ecr-pull-secret",
+                ("eks.amazonaws.com/compute-type", "ec2"),
+                ("vpc.amazonaws.com/pod-eni", "eni-01234567"),
+            ),
+        ];
+
+        for (provider, pull_secret, (extra_label_k, extra_label_v), (extra_ann_k, extra_ann_v)) in
+            profiles
+        {
+            let mut mutated = reservation(&ticket).unwrap();
+            mutated.metadata.uid = Some("sentinel-uid".into());
+            mutated
+                .metadata
+                .labels
+                .get_or_insert_with(Default::default)
+                .insert(extra_label_k.into(), extra_label_v.into());
+            mutated
+                .metadata
+                .annotations
+                .get_or_insert_with(Default::default)
+                .insert(extra_ann_k.into(), extra_ann_v.into());
+            let spec = mutated.spec.as_mut().unwrap();
+            spec.image_pull_secrets =
+                Some(vec![k8s_openapi::api::core::v1::LocalObjectReference {
+                    name: pull_secret.into(),
+                }]);
+            spec.dns_policy = Some("ClusterFirst".into());
+            spec.enable_service_links = Some(true);
+            spec.preemption_policy = Some("PreemptLowerPriority".into());
+            spec.priority = Some(0);
+            spec.scheduler_name = Some("default-scheduler".into());
+            spec.service_account = Some("default".into());
+            spec.service_account_name = Some("default".into());
+            spec.termination_grace_period_seconds = Some(30);
+            spec.security_context = Some(Default::default());
+            spec.tolerations = Some(
+                [
+                    "node.kubernetes.io/not-ready",
+                    "node.kubernetes.io/unreachable",
+                ]
+                .into_iter()
+                .map(|key| k8s_openapi::api::core::v1::Toleration {
+                    key: Some(key.into()),
+                    operator: Some("Exists".into()),
+                    effect: Some("NoExecute".into()),
+                    toleration_seconds: Some(300),
+                    ..Default::default()
+                })
+                .collect(),
+            );
+            spec.containers[0].resources = Some(Default::default());
+            spec.containers[0].termination_message_path = Some("/dev/termination-log".into());
+            spec.containers[0].termination_message_policy = Some("File".into());
+
+            let state = Arc::new(LeafLock::new(Fixture {
+                policy: true,
+                delete_denied: true,
+                pod: Some(mutated.clone()),
+                ..Default::default()
+            }));
+            let api = client(state.clone());
+            let expected_uid = "sentinel-uid".to_owned();
+            assert!(
+                verify_reservation(&api, &ticket, &expected_uid)
+                    .await
+                    .unwrap(),
+                "E1 {provider}: benign cloud admission mutations must verify"
+            );
+            assert_eq!(
+                isolate_pod(&api, &ticket).await.unwrap(),
+                Some(TicketResult::Isolated {
+                    uid: expected_uid.clone()
+                }),
+                "E1 {provider}: isolate_pod must accept cloud-mutated reservation"
+            );
+
+            // E2: every security/scheduling/executable tamper must still be rejected.
+            for tamper in [
+                "image",
+                "image_pull_policy",
+                "command",
+                "scheduling_gates",
+                "node_selector",
+                "automount_sa",
+                "service_account_name",
+                "node_name",
+                "host_network",
+                "host_pid",
+                "finalizer_removed",
+                "owner_reference",
+                "run_as_root",
+                "privilege_escalation",
+                "phase_running",
+                "isolation_id_mismatch",
+            ] {
+                let mut bad = mutated.clone();
+                match tamper {
+                    "image" => {
+                        bad.spec.as_mut().unwrap().containers[0].image = Some("busybox".into())
+                    }
+                    "image_pull_policy" => {
+                        bad.spec.as_mut().unwrap().containers[0].image_pull_policy =
+                            Some("Always".into())
+                    }
+                    "command" => {
+                        bad.spec.as_mut().unwrap().containers[0].command =
+                            Some(vec!["/bin/sh".into()])
+                    }
+                    "scheduling_gates" => bad.spec.as_mut().unwrap().scheduling_gates = None,
+                    "node_selector" => bad.spec.as_mut().unwrap().node_selector = None,
+                    "automount_sa" => {
+                        bad.spec.as_mut().unwrap().automount_service_account_token = Some(true)
+                    }
+                    "service_account_name" => {
+                        bad.spec.as_mut().unwrap().service_account_name =
+                            Some("privileged-sa".into())
+                    }
+                    "node_name" => bad.spec.as_mut().unwrap().node_name = Some("worker-1".into()),
+                    "host_network" => bad.spec.as_mut().unwrap().host_network = Some(true),
+                    "host_pid" => bad.spec.as_mut().unwrap().host_pid = Some(true),
+                    "finalizer_removed" => bad.metadata.finalizers = None,
+                    "owner_reference" => bad.metadata.owner_references = Some(Vec::new()),
+                    "run_as_root" => {
+                        bad.spec.as_mut().unwrap().containers[0]
+                            .security_context
+                            .as_mut()
+                            .unwrap()
+                            .run_as_non_root = Some(false)
+                    }
+                    "privilege_escalation" => {
+                        bad.spec.as_mut().unwrap().containers[0]
+                            .security_context
+                            .as_mut()
+                            .unwrap()
+                            .allow_privilege_escalation = Some(true)
+                    }
+                    "phase_running" => {
+                        bad.status = Some(k8s_openapi::api::core::v1::PodStatus {
+                            phase: Some("Running".into()),
+                            ..Default::default()
+                        })
+                    }
+                    "isolation_id_mismatch" => {
+                        bad.metadata
+                            .annotations
+                            .as_mut()
+                            .unwrap()
+                            .insert(ISOLATION_ID_ANNOTATION.into(), "f".repeat(32));
+                    }
+                    _ => unreachable!(),
+                }
+                state.lock().pod = Some(bad);
+                assert!(
+                    !verify_reservation(&api, &ticket, &expected_uid)
+                        .await
+                        .unwrap(),
+                    "E2 {provider}/{tamper}: tampered reservation must be rejected"
+                );
+            }
+        }
     }
 
     #[tokio::test]

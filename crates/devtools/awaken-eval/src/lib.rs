@@ -17,6 +17,7 @@ pub mod memory_eval;
 mod observation_index;
 pub mod outcome_acp;
 pub mod outcome_judge;
+pub mod permission_eval;
 pub mod public_benchmark;
 pub mod record;
 pub mod replay;

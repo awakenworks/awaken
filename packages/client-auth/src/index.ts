@@ -8,7 +8,9 @@
 
 export interface ClientTokenEndpoints {
   readonly ai_sdk?: string;
+  readonly ai_sdk_chat?: string;
   readonly ag_ui?: string;
+  readonly attachments?: string;
 }
 
 export interface ClientTokenGrant {
@@ -31,6 +33,8 @@ export interface ClientTokenProviderOptions {
   readonly idempotencyKey?: string;
   /** Refresh token proactively this many ms before expires_at (default: 60_000). */
   readonly refreshBufferMs?: number;
+  /** Internal timeout in ms for the shared tokenEndpoint fetch so a hung BFF never wedges inFlight (default: 15_000). */
+  readonly tokenTimeoutMs?: number;
   /** Optional custom fetch implementation (defaults to globalThis.fetch). */
   readonly fetch?: typeof globalThis.fetch;
   /** Optional clock seam for deterministic expiry tests (defaults to Date.now). */
@@ -82,6 +86,8 @@ export interface ClientTokenProvider {
   aiSdkUrl(): Promise<string>;
   /** Resolve full URL for the granted AG-UI endpoint (if granted). */
   agUiUrl(): Promise<string>;
+  /** Resolve full URL for the granted protocol-neutral attachments endpoint (if granted). */
+  attachmentsUrl(): Promise<string>;
   /** Read committed message history for the bound thread via the selected protocol. */
   readMessages<Message = unknown>(protocol?: FrontendProtocol): Promise<Message[]>;
   /** Request durable cancellation of the active Run (`DELETE .../runs`) and verify receipt. */
@@ -139,10 +145,42 @@ function percentEncodeSegment(input: string): string {
   return encoded;
 }
 
+function normalizeGrantedEndpoint(
+  raw: unknown,
+  target: { readonly origin: string; readonly basePath: string },
+): string | undefined {
+  if (typeof raw !== "string" || raw.length === 0) return undefined;
+  if (raw.startsWith("/")) {
+    return raw;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    throw new Error("Client token endpoint URL is malformed");
+  }
+  if (parsed.origin !== target.origin || parsed.search || parsed.hash) {
+    throw new Error(
+      `Client token endpoint origin mismatch: refused ${parsed.origin}`,
+    );
+  }
+  if (target.basePath.length > 0) {
+    if (
+      parsed.pathname !== target.basePath &&
+      !parsed.pathname.startsWith(`${target.basePath}/`)
+    ) {
+      throw new Error("Client token endpoint path outside awakenBaseUrl");
+    }
+    return parsed.pathname.slice(target.basePath.length) || "/";
+  }
+  return parsed.pathname;
+}
+
 function validateGrant(
   value: unknown,
   expectedThreadId: string,
   nowMs: number,
+  target: { readonly origin: string; readonly basePath: string },
 ): ClientTokenGrant {
   if (typeof value !== "object" || value === null) {
     throw new Error("Invalid client token payload");
@@ -174,9 +212,24 @@ function validateGrant(
     throw new Error("Client token payload is missing endpoints");
   }
   const ep = endpoints as Record<string, unknown>;
-  const aiSdk = typeof ep["ai_sdk"] === "string" && ep["ai_sdk"].startsWith("/") ? ep["ai_sdk"] : undefined;
-  const agUi = typeof ep["ag_ui"] === "string" && ep["ag_ui"].startsWith("/") ? ep["ag_ui"] : undefined;
-  if (!aiSdk && !agUi) {
+  const aiSdk = normalizeGrantedEndpoint(ep["ai_sdk"], target);
+  const aiSdkChat = normalizeGrantedEndpoint(ep["ai_sdk_chat"], target);
+  const agUi = normalizeGrantedEndpoint(ep["ag_ui"], target);
+  let attachments: string | undefined;
+  const rawAttachments = normalizeGrantedEndpoint(ep["attachments"], target);
+  if (rawAttachments !== undefined) {
+    const normalized = rawAttachments.replace(/\/+$/, "");
+    if (
+      normalized.startsWith("/") &&
+      normalized.length > 1 &&
+      !normalized.includes("?") &&
+      !normalized.includes("#") &&
+      !normalized.split("/").some((segment) => segment === "." || segment === "..")
+    ) {
+      attachments = normalized;
+    }
+  }
+  if (!aiSdk && !aiSdkChat && !agUi) {
     throw new Error("Client token payload granted no frontend protocol endpoint");
   }
   return {
@@ -187,7 +240,9 @@ function validateGrant(
     operations: operations.filter((o): o is string => typeof o === "string"),
     endpoints: {
       ...(aiSdk === undefined ? {} : { ai_sdk: aiSdk }),
+      ...(aiSdkChat === undefined ? {} : { ai_sdk_chat: aiSdkChat }),
       ...(agUi === undefined ? {} : { ag_ui: agUi }),
+      ...(attachments === undefined ? {} : { attachments }),
     },
   };
 }
@@ -201,19 +256,98 @@ function validateGrant(
 function allowedPathnames(basePath: string, grant: ClientTokenGrant): ReadonlySet<string> {
   const allowed = new Set<string>();
   const encodedTid = percentEncodeSegment(grant.external_thread_id);
-  if (grant.endpoints.ai_sdk) {
-    allowed.add(`${basePath}${grant.endpoints.ai_sdk}`);
+  if (grant.endpoints.ai_sdk || grant.endpoints.ai_sdk_chat) {
+    if (grant.endpoints.ai_sdk) allowed.add(`${basePath}${grant.endpoints.ai_sdk}`);
+    if (grant.endpoints.ai_sdk_chat) allowed.add(`${basePath}${grant.endpoints.ai_sdk_chat}`);
+    allowed.add(`${basePath}/v1/ai-sdk/chat`);
+    allowed.add(`${basePath}/v1/ai-sdk/chat/${encodedTid}/stream`);
     allowed.add(`${basePath}/v1/ai-sdk/threads/${encodedTid}/runs`);
     allowed.add(`${basePath}/v1/ai-sdk/threads/${encodedTid}/messages`);
+    allowed.add(`${basePath}/v1/ai-sdk/threads/${encodedTid}/children`);
     allowed.add(`${basePath}/v1/ai-sdk/threads/${encodedTid}/stream`);
   }
   if (grant.endpoints.ag_ui) {
     allowed.add(`${basePath}${grant.endpoints.ag_ui}`);
     allowed.add(`${basePath}/v1/ag-ui`);
     allowed.add(`${basePath}/v1/ag-ui/threads/${encodedTid}/messages`);
+    allowed.add(`${basePath}/v1/ag-ui/threads/${encodedTid}/children`);
     allowed.add(`${basePath}/v1/ag-ui/threads/${encodedTid}/runs`);
   }
+  if (grant.endpoints.attachments) {
+    allowed.add(`${basePath}${grant.endpoints.attachments}`);
+  }
   return allowed;
+}
+
+/**
+ * Permit flat subagent child thread paths (`sthr_*`) for read/stream/stop
+ * under the granted protocol(s). Server-side `application_guard` verifies that
+ * the addressed `sthr_*` strictly belongs to this token's Managed Session.
+ */
+function isAllowedChildThreadDestination(
+  basePath: string,
+  pathname: string,
+  method: string,
+  grant: ClientTokenGrant,
+): boolean {
+  if (!pathname.startsWith(basePath)) return false;
+  const rel = pathname.slice(basePath.length);
+  const m = method.toUpperCase();
+  const hasAiSdk = Boolean(grant.endpoints.ai_sdk || grant.endpoints.ai_sdk_chat);
+  const hasAgUi = Boolean(grant.endpoints.ag_ui);
+  if (hasAiSdk) {
+    if ((m === "GET" || m === "HEAD") && /^\/v1\/ai-sdk\/(?:threads|chat)\/sthr_[A-Za-z0-9._-]+\/stream$/.test(rel)) {
+      return true;
+    }
+    if ((m === "GET" || m === "HEAD") && /^\/v1\/ai-sdk\/threads\/sthr_[A-Za-z0-9._-]+\/messages$/.test(rel)) {
+      return true;
+    }
+    if (m === "DELETE" && /^\/v1\/ai-sdk\/threads\/sthr_[A-Za-z0-9._-]+\/runs$/.test(rel)) {
+      return true;
+    }
+  }
+  if (hasAgUi) {
+    if ((m === "GET" || m === "HEAD") && /^\/v1\/ag-ui\/threads\/sthr_[A-Za-z0-9._-]+\/messages$/.test(rel)) {
+      return true;
+    }
+    if (m === "DELETE" && /^\/v1\/ag-ui\/threads\/sthr_[A-Za-z0-9._-]+\/runs$/.test(rel)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isAllowedDestination(
+  target: { readonly origin: string; readonly basePath: string },
+  grant: ClientTokenGrant,
+  resolved: URL,
+  method: string,
+): boolean {
+  if (resolved.origin !== target.origin) {
+    return false;
+  }
+  const allowed = allowedPathnames(target.basePath, grant);
+  if (allowed.has(resolved.pathname)) {
+    return true;
+  }
+  if (isAllowedChildThreadDestination(target.basePath, resolved.pathname, method, grant)) {
+    return true;
+  }
+  if (grant.endpoints.attachments && method === "DELETE") {
+    const attachmentsPrefix = `${target.basePath}${grant.endpoints.attachments}/`;
+    if (resolved.pathname.startsWith(attachmentsPrefix)) {
+      const resourceSegment = resolved.pathname.slice(attachmentsPrefix.length);
+      if (
+        resourceSegment.length > 0 &&
+        !resourceSegment.includes("/") &&
+        resourceSegment !== "." &&
+        resourceSegment !== ".."
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 function raceWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
@@ -260,6 +394,10 @@ export function createClientTokenProvider(
   if (!Number.isFinite(refreshBufferMs) || refreshBufferMs < 0) {
     throw new Error("refreshBufferMs must be a non-negative number");
   }
+  const tokenTimeoutMs = options.tokenTimeoutMs ?? 15_000;
+  if (!Number.isFinite(tokenTimeoutMs) || tokenTimeoutMs <= 0) {
+    throw new Error("tokenTimeoutMs must be a positive number");
+  }
   const tokenCredentials = options.tokenCredentials ?? "same-origin";
 
   let cached: ClientTokenGrant | undefined;
@@ -269,13 +407,19 @@ export function createClientTokenProvider(
     signal?.throwIfAborted();
     // Never bind one caller's personal AbortSignal into the shared inFlight
     // token fetch; otherwise aborting caller A would poison sibling caller B.
-    // Instead each caller races the shared promise against its own signal.
+    // Instead bind an independent internal timeout to the shared flight so a
+    // stalled BFF cannot wedge inFlight forever, and let each caller race
+    // against its own signal.
     if (!inFlight) {
       const flight = (async () => {
         const headers = new Headers({ "Content-Type": "application/json" });
         if (options.idempotencyKey && !cached) {
           headers.set("Idempotency-Key", options.idempotencyKey);
         }
+        const timeoutSignal =
+          typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
+            ? AbortSignal.timeout(tokenTimeoutMs)
+            : undefined;
         const response = await fetchImpl(options.tokenEndpoint, {
           method: "POST",
           headers,
@@ -283,12 +427,13 @@ export function createClientTokenProvider(
           credentials: tokenCredentials,
           cache: "no-store",
           redirect: "error",
+          ...(timeoutSignal === undefined ? {} : { signal: timeoutSignal }),
         });
         if (!response.ok) {
           throw new Error(`Client token issuance failed (HTTP ${response.status})`);
         }
         const parsed: unknown = await response.json();
-        const next = validateGrant(parsed, options.externalThreadId, now());
+        const next = validateGrant(parsed, options.externalThreadId, now(), target);
         cached = next;
         return next;
       })();
@@ -334,9 +479,11 @@ export function createClientTokenProvider(
       throw new Error("Invalid destination URL");
     }
 
+    const method = (
+      init.method ?? (input instanceof Request ? input.method : "GET")
+    ).toUpperCase();
     const assertAllowed = (activeGrant: ClientTokenGrant): void => {
-      const allowed = allowedPathnames(target.basePath, activeGrant);
-      if (resolved.origin !== target.origin || !allowed.has(resolved.pathname)) {
+      if (!isAllowedDestination(target, activeGrant, resolved, method)) {
         throw new Error(
           `Refused to send client token to unauthorized destination: ${resolved.origin}${resolved.pathname}`,
         );
@@ -448,6 +595,13 @@ export function createClientTokenProvider(
       }
       return `${target.baseHref}${grant.endpoints.ag_ui}`;
     },
+    async attachmentsUrl() {
+      const grant = await getGrant();
+      if (!grant.endpoints.attachments) {
+        throw new Error("Client token does not grant attachments access");
+      }
+      return `${target.baseHref}${grant.endpoints.attachments}`;
+    },
     async readMessages<Message = unknown>(protocol?: FrontendProtocol): Promise<Message[]> {
       const grant = await getGrant();
       const selected = await selectProtocol(grant, protocol);
@@ -492,3 +646,13 @@ export function createClientTokenProvider(
     },
   };
 }
+
+export {
+  deleteThreadAttachment,
+  uploadThreadAttachment,
+  type AttachmentProviderLike,
+  type DeleteThreadAttachmentOptions,
+  type ThreadAttachmentDelivery,
+  type ThreadAttachmentReceipt,
+  type UploadThreadAttachmentOptions,
+} from "./attachments.js";

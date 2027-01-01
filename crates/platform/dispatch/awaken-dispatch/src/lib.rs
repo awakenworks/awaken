@@ -35,14 +35,11 @@ pub use awaken_dispatch_execution::{
     NativeAttemptFootprint, NativeAttemptTermination, NativeAttemptTerminationError,
     classify_native_attempt_termination,
 };
-#[cfg(feature = "durable")]
-mod any_factory;
 mod application;
-#[cfg(feature = "durable")]
 mod claim_request;
 mod clock;
 mod dispatch;
-mod dispatch_schema;
+mod session_dispatch_state;
 mod session_work_release;
 mod worker_registration;
 // Synchronous composition convenience for conformance and embedded fixtures.
@@ -50,54 +47,13 @@ mod worker_registration;
 // cannot depend on the former parallel ingress façade.
 #[cfg(feature = "test-support")]
 mod durable;
-#[cfg(any(feature = "durable", test, kani))]
 mod inbox_mutation;
 #[cfg(any(test, feature = "test-support"))]
 pub mod memory;
-#[cfg(all(feature = "durable", not(any(test, feature = "test-support"))))]
+#[cfg(not(any(test, feature = "test-support")))]
 mod memory;
-#[cfg(feature = "durable")]
-mod object;
-#[cfg(feature = "durable")]
-pub use object::ObjectDispatchPartition;
-#[cfg(feature = "durable")]
-mod object_router;
-#[cfg(feature = "durable")]
-pub use object_router::ObjectDispatchStore;
-#[cfg(any(feature = "durable", test, feature = "test-support"))]
 mod operator_input;
-#[cfg(feature = "durable")]
-mod postgres;
-#[cfg(feature = "durable")]
-mod postgres_checkpoint;
-#[cfg(feature = "durable")]
-mod postgres_helpers;
-#[cfg(feature = "durable")]
-mod postgres_identity;
-#[cfg(feature = "durable")]
-mod sqlite;
-mod wake;
 
-#[cfg(all(feature = "durable", any(test, feature = "test-support")))]
-pub use any_factory::open_sqlite_in_memory as open_sqlite_dispatch_store_in_memory;
-#[cfg(feature = "durable")]
-pub use any_factory::{
-    connect_postgres as connect_postgres_dispatch_store,
-    connect_postgres_existing as connect_postgres_existing_dispatch_store,
-    connect_postgres_existing_with_wake as connect_postgres_existing_dispatch_store_with_wake,
-    connect_postgres_with_wake as connect_postgres_dispatch_store_with_wake,
-    from_postgres_store as erase_postgres_dispatch_store,
-    open_sqlite as open_sqlite_dispatch_store,
-    with_existing_postgres_pool as with_existing_postgres_dispatch_pool,
-    with_existing_postgres_pool_and_wake as with_existing_postgres_dispatch_pool_and_wake,
-    with_postgres_pool as with_postgres_dispatch_pool,
-    with_postgres_pool_and_wake as with_postgres_dispatch_pool_and_wake,
-};
-#[cfg(feature = "nats")]
-pub use any_factory::{
-    connect_postgres_existing_with_nats_wake as connect_postgres_existing_dispatch_store_with_nats_wake,
-    connect_postgres_with_nats_wake as connect_postgres_dispatch_store_with_nats_wake,
-};
 pub use application::{
     AttemptClosureKind, AttemptStopStatus, ClaimedCommitService,
     ClaimedOperationCoordinatorResolver, ClosedAttemptExecution, ClosedWorkerExecution,
@@ -141,6 +97,9 @@ pub use awaken_dispatch_execution::{
     RecoveryProjection, RecoveryProjectionError, TerminalReconciliationScan, WorkerResolver,
     claim_bound_ownership_verifier, publish_dispatch_hint,
 };
+pub use awaken_dispatch_execution::{
+    OperatorQuarantineAuthority, retire_quarantined_physical_attempt,
+};
 pub use awaken_worker_contract::RunClaim;
 pub use awaken_worker_contract::{
     AssignmentRejection, CURRENT_RUNTIME_PROTOCOL_VERSION, ExecutionLocation,
@@ -164,36 +123,53 @@ pub use dispatch::{
     SessionChildAdmission, SessionRunReservationActivation, SessionRunReservationOutcome,
     SessionRunReservationResolution, SettleOutcome, SubmitOptions,
 };
-#[cfg(feature = "durable")]
-pub use dispatch_schema::converged_dispatch_bundle;
-pub use dispatch_schema::dispatch_bundle;
-#[cfg(feature = "durable")]
-pub use dispatch_schema::selected_converged_dispatch_bundle;
 #[cfg(feature = "test-support")]
 pub use durable::DispatchTestHarness;
 #[cfg(any(test, feature = "test-support"))]
 pub use memory::MemoryDispatchStore;
-#[cfg(feature = "durable")]
-pub use postgres::{
-    PostgresClaimLockError, PostgresDispatchStore, PostgresStreamCheckpointStore,
-    StoreError as PostgresStoreError, lock_live_running_claim, lock_live_running_claim_checked,
-    lock_running_claim_checked, lock_running_claim_for_commit,
-    lock_session_run_reservation_checked, lock_session_run_reservation_for_admission,
-    observe_operator_input_on_connection as postgres_operator_input_on,
-    physical_attempt_on_connection as postgres_physical_attempt_on,
+pub use session_dispatch_state::{
+    CLAIM_RECEIPT_TTL_MS, CLAIM_REQUEST_CLOCK_SKEW_MS, ClaimReceiptRequest, DispatchIdentityRecord,
+    DispatchPublicationMarker, SessionDispatchState,
 };
-#[cfg(feature = "durable")]
-pub use postgres_checkpoint::PostgresCheckpointWriteError;
-#[cfg(feature = "durable")]
-pub use sqlite::{SqliteDispatchStore, StoreError as SqliteStoreError};
-#[cfg(feature = "nats")]
-pub use wake::NatsWakeSignal;
-#[cfg(feature = "durable")]
-pub use wake::PgNotifyWake;
 pub use worker_registration::{RegisterWorker, WorkerRegistryCommands};
 
-#[cfg(any(feature = "durable", test))]
-fn next_supersession_epoch(max_epoch: i64) -> Result<i64, DispatchError> {
+/// Internal zero-IO domain authority helpers shared with `awaken-dispatch-store`.
+#[doc(hidden)]
+pub mod store_kernel {
+    pub mod application {
+        pub use crate::application::{
+            admit_with_incarnation_guard, validate_guarded_incarnation_identity,
+        };
+    }
+    pub mod claim_request {
+        pub use crate::claim_request::*;
+    }
+    pub mod clock {
+        pub use crate::clock::*;
+    }
+    pub mod dispatch {
+        pub use crate::dispatch::*;
+    }
+    pub mod inbox_mutation {
+        pub use crate::inbox_mutation::*;
+    }
+    pub mod operator_input {
+        pub use crate::operator_input::*;
+    }
+    pub use crate::{
+        ClaimGenerationViolation, DispatchPlacement, ReportedClaimGenerations,
+        UntrustworthyClaimGeneration, claim_generation_integrity, dispatch_state_db, durable_i64,
+        durable_u64, minted_claim_epoch_column, next_claim_epoch, next_supersession_epoch,
+        observe_untrustworthy_claim_generation, persisted_dispatch_transition,
+        policy_selects_requester, sql_claim_generation_admits, sql_claim_generation_violation,
+        stored_claim_epoch, transition_error,
+    };
+    pub use awaken_agent_contract::stream::checkpoint as stream_checkpoint;
+    pub use awaken_dispatch_execution::{CheckpointSource, CheckpointSourcePreparation};
+    pub use awaken_runtime_contract::resume::ResumeResult;
+}
+
+pub fn next_supersession_epoch(max_epoch: i64) -> Result<i64, DispatchError> {
     max_epoch.checked_add(1).ok_or_else(|| {
         DispatchError::Rejected(
             "dispatch supersession epoch exhausted; refusing to wrap ordering authority"
@@ -205,8 +181,7 @@ fn next_supersession_epoch(max_epoch: i64) -> Result<i64, DispatchError> {
 /// A claim epoch past the signed column's range is exhausted storage, and is
 /// refused through the same lease-generation class as the kernel's; a negative
 /// one is the same permanent refusal ([`ClaimGenerationViolation`]).
-#[cfg(any(feature = "durable", test))]
-fn next_claim_epoch(previous_epoch: i64) -> Result<u64, DispatchError> {
+pub fn next_claim_epoch(previous_epoch: i64) -> Result<u64, DispatchError> {
     match sql_claim_generation_violation(previous_epoch) {
         Some(violation) => Err(claim_generation_integrity(violation)),
         None => Ok(previous_epoch.unsigned_abs() + 1), // nonnegative, below the last
@@ -217,8 +192,9 @@ fn next_claim_epoch(previous_epoch: i64) -> Result<u64, DispatchError> {
 /// signed column's last value has no successor (the exhausted class), and a
 /// negative one is corrupt. Pure, so a claim scan classifies each candidate
 /// once, at its own decision site.
-#[cfg(any(feature = "durable", test))]
-const fn sql_claim_generation_violation(previous_epoch: i64) -> Option<ClaimGenerationViolation> {
+pub const fn sql_claim_generation_violation(
+    previous_epoch: i64,
+) -> Option<ClaimGenerationViolation> {
     if previous_epoch == i64::MAX {
         Some(ClaimGenerationViolation::Exhausted)
     } else if previous_epoch < 0 {
@@ -233,9 +209,8 @@ const fn sql_claim_generation_violation(previous_epoch: i64) -> Option<ClaimGene
 /// [`EpochIntegrityViolation::CODE`](awaken_lease_contract::fence::EpochIntegrityViolation::CODE).
 /// Consumers: [`claim_generation_integrity`], the claim scans' observation and
 /// their decision-table tests.
-#[cfg(any(feature = "durable", test, feature = "test-support"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ClaimGenerationViolation {
+pub enum ClaimGenerationViolation {
     /// The lease contract's class: the generation has no successor.
     Exhausted,
     /// A signed column below zero. No grant writes one (every generation
@@ -243,7 +218,6 @@ enum ClaimGenerationViolation {
     Negative,
 }
 
-#[cfg(any(feature = "durable", test, feature = "test-support"))]
 impl std::fmt::Display for ClaimGenerationViolation {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         use awaken_lease_contract::fence::EpochIntegrityViolation;
@@ -262,8 +236,7 @@ impl std::fmt::Display for ClaimGenerationViolation {
 /// through the store's `reported` record: an untrustworthy generation is never
 /// selected, and is reported once. An expired lease at the exhausted generation
 /// never reaches a scan: each adapter dead-letters it first.
-#[cfg(feature = "durable")]
-fn sql_claim_generation_admits(
+pub fn sql_claim_generation_admits(
     reported: &ReportedClaimGenerations,
     run_id: &str,
     lease_epoch: i64,
@@ -280,9 +253,8 @@ fn sql_claim_generation_admits(
 /// What a claim scan did with one dispatch whose lease generation is
 /// untrustworthy. Consumers: the claim scans of every adapter (in-memory,
 /// SQLite, PostgreSQL), the PostgreSQL depth read, and their decision tables.
-#[cfg(any(feature = "durable", test, feature = "test-support"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum UntrustworthyClaimGeneration {
+pub enum UntrustworthyClaimGeneration {
     /// An expired lease at the exhausted generation: dead-lettered through the
     /// kernel's one retry exhaustion transition, with `LeaseLost` naming the
     /// integrity code.
@@ -296,8 +268,10 @@ enum UntrustworthyClaimGeneration {
 /// untrustworthy, carrying the stable integrity code. A dead-lettered row is
 /// observed once, by the scan that settled it; a skipped row once per store,
 /// through [`ReportedClaimGenerations`].
-#[cfg(any(feature = "durable", test, feature = "test-support"))]
-fn observe_untrustworthy_claim_generation(run_id: &str, disposition: UntrustworthyClaimGeneration) {
+pub fn observe_untrustworthy_claim_generation(
+    run_id: &str,
+    disposition: UntrustworthyClaimGeneration,
+) {
     match disposition {
         UntrustworthyClaimGeneration::DeadLettered => tracing::error!(
             target: "awaken::lease_generation_integrity",
@@ -330,28 +304,24 @@ fn observe_untrustworthy_claim_generation(run_id: &str, disposition: Untrustwort
 /// log grows with the number of corrupt rows; nothing is evicted, so no row is
 /// reported twice. Consumers: the adapters' claim scans and the PostgreSQL
 /// depth read.
-#[cfg(any(feature = "durable", test, feature = "test-support"))]
 #[derive(Debug)]
-struct ReportedClaimGenerations {
-    capacity: usize,
+pub struct ReportedClaimGenerations {
+    pub capacity: usize,
     rows: awaken_sync::LeafLock<ReportedRows>,
 }
 
-#[cfg(any(feature = "durable", test, feature = "test-support"))]
 #[derive(Debug, Default)]
 struct ReportedRows {
     run_ids: std::collections::BTreeSet<String>,
     saturated: bool,
 }
 
-#[cfg(any(feature = "durable", test, feature = "test-support"))]
 impl Default for ReportedClaimGenerations {
     fn default() -> Self {
         Self::with_capacity(Self::CAPACITY)
     }
 }
 
-#[cfg(any(feature = "durable", test, feature = "test-support"))]
 impl ReportedClaimGenerations {
     /// Distinct rows reported individually by one store.
     const CAPACITY: usize = 1024;
@@ -365,7 +335,7 @@ impl ReportedClaimGenerations {
 
     /// Report one skipped dispatch at error level the first time this store
     /// skips it; later skips of the same row are silent.
-    fn observe_skipped(&self, run_id: &str, violation: ClaimGenerationViolation) {
+    pub fn observe_skipped(&self, run_id: &str, violation: ClaimGenerationViolation) {
         let mut rows = self.rows.lock();
         if rows.run_ids.contains(run_id) {
             return;
@@ -396,8 +366,7 @@ impl ReportedClaimGenerations {
 /// Decode the authority-bearing SQL columns into the one transition kernel.
 /// Every SQL adapter uses this boundary before choosing a next state; unknown
 /// vocabulary and negative epochs fail closed instead of creating local policy.
-#[cfg(feature = "durable")]
-fn persisted_dispatch_transition(
+pub fn persisted_dispatch_transition(
     status: &str,
     lease_epoch: i64,
     cancellation_requested: bool,
@@ -412,8 +381,7 @@ fn persisted_dispatch_transition(
     })
 }
 
-#[cfg(feature = "durable")]
-fn dispatch_state_db(state: DispatchState) -> &'static str {
+pub fn dispatch_state_db(state: DispatchState) -> &'static str {
     match state {
         DispatchState::Reserved => "reserved",
         DispatchState::ReservationLeased => "reservation_running",
@@ -428,8 +396,7 @@ fn dispatch_state_db(state: DispatchState) -> &'static str {
 /// The one projection of a transition-kernel refusal onto the store error,
 /// shared by the in-memory and SQL adapters: [`claim_generation_integrity`] of
 /// the exhausted class.
-#[cfg(any(feature = "durable", test, feature = "test-support"))]
-fn transition_error(error: awaken_dispatch_contract::DispatchTransitionError) -> DispatchError {
+pub fn transition_error(error: awaken_dispatch_contract::DispatchTransitionError) -> DispatchError {
     match error {
         awaken_dispatch_contract::DispatchTransitionError::LeaseEpochExhausted => {
             claim_generation_integrity(ClaimGenerationViolation::Exhausted)
@@ -443,8 +410,7 @@ fn transition_error(error: awaken_dispatch_contract::DispatchTransitionError) ->
 /// lease-generation integrity failure of that one dispatch row: `Rejected`
 /// (this command did not commit, and retrying it cannot), carrying the stable
 /// integrity code, observed once at error level. Nothing resets the epoch.
-#[cfg(any(feature = "durable", test, feature = "test-support"))]
-fn claim_generation_integrity(violation: ClaimGenerationViolation) -> DispatchError {
+pub fn claim_generation_integrity(violation: ClaimGenerationViolation) -> DispatchError {
     tracing::error!(
         target: "awaken::lease_generation_integrity",
         code = awaken_lease_contract::fence::EpochIntegrityViolation::CODE,
@@ -464,16 +430,14 @@ fn claim_generation_integrity(violation: ClaimGenerationViolation) -> DispatchEr
 /// Decode one persisted SQL claim generation (a lease epoch, or the claim
 /// epoch a physical attempt slot recorded). Negative is corruption of fencing
 /// authority, refused through [`claim_generation_integrity`].
-#[cfg(feature = "durable")]
-fn stored_claim_epoch(value: i64) -> Result<u64, DispatchError> {
+pub fn stored_claim_epoch(value: i64) -> Result<u64, DispatchError> {
     u64::try_from(value).map_err(|_| claim_generation_integrity(ClaimGenerationViolation::Negative))
 }
 
 /// Encode a claim generation the kernel minted from a persisted one. The
 /// signed column's last value has no successor there: the exhausted class,
 /// refused through [`claim_generation_integrity`].
-#[cfg(feature = "durable")]
-fn minted_claim_epoch_column(minted: u64) -> Result<i64, DispatchError> {
+pub fn minted_claim_epoch_column(minted: u64) -> Result<i64, DispatchError> {
     i64::try_from(minted)
         .map_err(|_| claim_generation_integrity(ClaimGenerationViolation::Exhausted))
 }
@@ -483,8 +447,7 @@ fn minted_claim_epoch_column(minted: u64) -> Result<i64, DispatchError> {
 /// SQL backends expose signed integers while the domain uses unsigned values.
 /// Treating a corrupt negative value as zero would silently mint fresh authority;
 /// this boundary therefore fails closed instead of normalizing it.
-#[cfg(any(feature = "durable", test))]
-fn durable_u64(field: &str, value: i64) -> Result<u64, DispatchError> {
+pub fn durable_u64(field: &str, value: i64) -> Result<u64, DispatchError> {
     u64::try_from(value).map_err(|_| {
         DispatchError::Rejected(format!(
             "persisted {field} is negative; refusing to normalize durable authority"
@@ -493,8 +456,7 @@ fn durable_u64(field: &str, value: i64) -> Result<u64, DispatchError> {
 }
 
 /// Encode one unsigned domain counter for SQL without wrapping at `i64::MAX`.
-#[cfg(any(feature = "durable", test))]
-fn durable_i64(field: &str, value: u64) -> Result<i64, DispatchError> {
+pub fn durable_i64(field: &str, value: u64) -> Result<i64, DispatchError> {
     i64::try_from(value).map_err(|_| {
         DispatchError::Rejected(format!(
             "{field} exceeds the durable SQL integer range; refusing to wrap authority"
@@ -507,8 +469,7 @@ pub use awaken_dispatch_execution::Error;
 /// Shared policy adapter used by every durable backend. Eligibility and
 /// replacement authority remain in the worker-contract kernel; stores only use
 /// the boolean result while holding their backend-specific claim lock.
-#[cfg(any(feature = "durable", test))]
-pub(crate) struct DispatchPlacement<'a> {
+pub struct DispatchPlacement<'a> {
     pub recovered: bool,
     pub previous: Option<&'a WorkerAssignment>,
     pub sandbox_bound: bool,
@@ -517,8 +478,7 @@ pub(crate) struct DispatchPlacement<'a> {
     pub now_ms: u64,
 }
 
-#[cfg(any(feature = "durable", test))]
-pub(crate) fn policy_selects_requester(
+pub fn policy_selects_requester(
     request: &RunDispatch,
     policy: &dyn PlacementPolicy,
     attempt: DispatchPlacement<'_>,
@@ -685,7 +645,6 @@ mod supersession_epoch_tests {
     /// | E4   | a negative claim base                          | the same refusal as E3                        |
     /// | E5   | 0, 7, and the column's last value as minted    | decoded / encoded unchanged (control)         |
     /// | E6   | a caller-supplied epoch past the column        | the ordinary range refusal, no integrity code |
-    #[cfg(feature = "durable")]
     #[test]
     fn untrustworthy_sql_claim_generations_share_the_one_integrity_projection() {
         use awaken_dispatch_contract::DispatchTransitionError;

@@ -83,6 +83,59 @@ pub use diagnostics::diagnostic_summary;
 pub use host_discovery::{AcpDiscovery, AcpHostDiscovery};
 pub use projected_bindings::ProjectedAcpCredentials;
 
+/// Classify a raw ACP capability-probe failure message into a stable,
+/// operator-actionable reason code.
+///
+/// - `"acp_authentication_required"` when the failure signals missing, expired,
+///   or locked authentication (for example locked GNOME Keyring
+///   `{"code":-32000,"message":"Authentication required"}`, `Please sign in`,
+///   `login required`, `unauthorized`, or any
+///   [`awaken_protocol_acp::AcpFailureClass::CredentialRejected`] class).
+/// - `"acp_binary_unavailable"` when the ACP executable cannot be resolved or
+///   spawned (`ENOENT`, `No such file or directory`, non-executable launcher).
+/// - `"acp_capability_probe_failed"` for generic handshake, protocol, timeout,
+///   or transport failures (such as `ECONNREFUSED`).
+#[must_use]
+pub fn classify_acp_capability_probe_reason(error: &str) -> &'static str {
+    let lower = error.to_ascii_lowercase();
+    let is_auth = matches!(
+        awaken_protocol_acp::classify_error(
+            awaken_protocol_acp::Stage::Initialize,
+            &awaken_protocol_acp::RawAcpError::message(error),
+        )
+        .class,
+        awaken_protocol_acp::AcpFailureClass::CredentialRejected { .. }
+    ) || lower.contains("please sign in")
+        || lower.contains("sign in required")
+        || lower.contains("not signed in")
+        || lower.contains("not logged in")
+        || lower.contains("unauthenticated")
+        || (lower.contains("-32000")
+            && (lower.contains("auth") || lower.contains("sign in") || lower.contains("login")));
+    if is_auth {
+        return "acp_authentication_required";
+    }
+
+    let is_binary_unavailable = lower.contains("no such file or directory")
+        || lower.contains("enoent")
+        || lower.contains("executable not found")
+        || lower.contains("command not found")
+        || lower.contains("binary not found")
+        || lower.contains("program not found")
+        || lower.contains("file not found")
+        || lower.contains("not an executable")
+        || lower.contains("executable unavailable")
+        || lower.contains("executable is unavailable")
+        || lower.contains("resolve acp capability probe")
+        || (lower.contains("spawn") && lower.contains("not found"))
+        || (lower.contains("executable") && lower.contains("not found"));
+    if is_binary_unavailable {
+        return "acp_binary_unavailable";
+    }
+
+    "acp_capability_probe_failed"
+}
+
 /// Apply the configured selection before starting any host process and bind
 /// every reply to the exact requested catalog identity.
 pub async fn discover_selected(
@@ -243,7 +296,7 @@ pub async fn prepare_host_acp_capabilities_with(
                 observation.capability_state = Some(AcpCapabilityObservationState::ProbeFailed);
                 observation.capability_fingerprint = None;
                 observation.capability_reason_code =
-                    Some("acp_capability_probe_failed".to_string());
+                    Some(classify_acp_capability_probe_reason(&error).to_string());
             }
         }
     }
@@ -700,12 +753,12 @@ impl AcpCapabilityObservationSource for AcpLocalCredentialResolver {
                         .map_err(|error| error.to_string())?,
                     );
                 }
-                Err(_) => observations.push(
+                Err(error) => observations.push(
                     AcpCapabilityObservation::probe_failed(
                         format!("acp:{}", cli.id),
                         host.version.unwrap_or_else(|| "unknown".into()),
                         observed_at_ms,
-                        "acp_capability_probe_failed",
+                        classify_acp_capability_probe_reason(&error),
                     )
                     .map_err(|error| error.to_string())?,
                 ),

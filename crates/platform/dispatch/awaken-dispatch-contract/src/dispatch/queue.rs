@@ -458,6 +458,28 @@ pub trait DispatchCommitAuthority: Send + Sync {
             .await?
             .map(ClaimAuthority::Locked))
     }
+
+    /// Read-only snapshot of a claim's current [`CommitEpochObservation`]
+    /// without holding the store's commit-exclusion lock.
+    ///
+    /// Safe only for read-only claim probes (`claim_is_current`) and
+    /// pre-settlement inspections that precede the authoritative fenced
+    /// [`DispatchSettlement::settle`] CAS; never use this to guard a
+    /// cross-aggregate write.
+    async fn observe_commit_epoch(
+        &self,
+        claim: &RunClaim,
+    ) -> Result<Option<crate::CommitEpochObservation>, DispatchError> {
+        let Some(authority) = self.acquire_commit_authority(claim).await? else {
+            return Ok(None);
+        };
+        let observation = authority.observation().clone();
+        authority
+            .release()
+            .await
+            .map_err(DispatchError::unavailable)?;
+        Ok(Some(observation))
+    }
 }
 
 /// Exact-epoch settlement after committed Run truth is observed.
@@ -529,7 +551,10 @@ pub trait DispatchReads: Send + Sync {
             .list_dispatches()
             .await?
             .into_iter()
-            .filter(|row| row.session_thread_id.as_ref() == Some(session_thread_id))
+            .filter(|row| {
+                row.thread_id == *session_thread_id
+                    || row.session_thread_id.as_ref() == Some(session_thread_id)
+            })
             .collect())
     }
 }

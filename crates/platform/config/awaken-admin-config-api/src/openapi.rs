@@ -175,7 +175,8 @@ pub fn openapi_document() -> Value {
         "info": {
             "title": "Awaken Admin Config API",
             "version": crate::API_VERSION,
-            "summary": "Self-hosted management plane: catalog, credentials, MCP (ADR-0043). Sessions/vaults are the official Anthropic SDK wire and are not described here."
+            "summary": "Self-hosted Console/Admin management plane: catalog, credentials, MCP (ADR-0043). App Developers should consume openapi.app-backend.generated.json (server-only) and openapi.browser-client.generated.json (browser aat_*).",
+            "x-awaken-surface": "console-admin"
         },
         "tags": [
             { "name": "catalog", "description": "Providers, protocol endpoints, offerings" },
@@ -244,6 +245,11 @@ fn op(
     operation
 }
 
+fn with_surface(mut operation: Value, surface: &str) -> Value {
+    operation["x-awaken-surface"] = json!(surface);
+    operation
+}
+
 /// The route registry — one entry per route mounted by [`crate::admin_router`].
 #[allow(clippy::too_many_lines)]
 fn paths() -> Value {
@@ -284,8 +290,11 @@ fn paths() -> Value {
                 })], None, 200, array_of("ExecutableModelOption"))
         },
         "/v1/config/catalog": {
-            "get": op("get_catalog", "catalog", "Snapshot the full authored catalog (what the resolver binds against)",
-                &[], None, 200, schema_ref("ProviderCatalog"))
+            "get": with_surface(
+                op("get_catalog", "catalog", "Snapshot the full authored catalog (what the resolver binds against)",
+                    &[], None, 200, schema_ref("ProviderCatalog")),
+                "app-developer",
+            )
         },
         "/v1/config/brokered-models/refresh": {
             "post": op("refresh_brokered_models", "catalog", "Fetch the signed-in tenant's current Awaken Cloud model entitlement and atomically reconcile brokered offerings",

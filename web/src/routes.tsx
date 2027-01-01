@@ -19,6 +19,7 @@ const FilesSurface = lazySurface(() => import("./surfaces/files"));
 const MemorySurface = lazySurface(() => import("./surfaces/memory"));
 const McpOverviewSurface = lazySurface(() => import("./surfaces/mcp-overview"));
 const ModelsSurface = lazySurface(() => import("./surfaces/models"));
+const PermissionsSurface = lazySurface(() => import("./surfaces/permissions"));
 const SkillsSurface = lazySurface(() => import("./surfaces/skills"));
 const AgentEditorSurface = lazySurface(() => import("./surfaces/agent-editor"));
 const AgentsSurface = lazySurface(() => import("./surfaces/agents"));
@@ -27,6 +28,7 @@ const ProtocolsSurface = lazySurface(() => import("./surfaces/protocols"));
 const QuickstartSurface = lazySurface(() => import("./surfaces/quickstart"));
 const SessionDetailSurface = lazySurface(() => import("./surfaces/session-detail"));
 const SessionsSurface = lazySurface(() => import("./surfaces/sessions"));
+const TelemetrySurface = lazySurface(() => import("./surfaces/telemetry"));
 const VaultsSurface = lazySurface(() => import("./surfaces/vaults"));
 const WebhooksSurface = lazySurface(() => import("./surfaces/webhooks"));
 const navRoute = (key: NavKey) => navRoutePattern(key);
@@ -58,6 +60,8 @@ export const router = createBrowserRouter([
       { path: navRoute("artifacts"), element: <SurfaceRoute surface="managed_runtime"><ArtifactsSurface /></SurfaceRoute> },
       { path: navRoute("mcp"), element: <SurfaceRoute surface="managed_runtime"><McpOverviewSurface /></SurfaceRoute> },
       { path: navRoute("vaults"), element: <SurfaceRoute surface="managed_runtime"><VaultsSurface /></SurfaceRoute> },
+      { path: navRoute("permissions"), element: <SurfaceRoute surface="managed_runtime"><PermissionsSurface /></SurfaceRoute> },
+      { path: navRoute("telemetry"), element: <SurfaceRoute surface="managed_runtime"><TelemetrySurface /></SurfaceRoute> },
       { path: navRoute("memory"), element: <SurfaceRoute surface="managed_runtime"><MemorySurface /></SurfaceRoute> },
       { path: "w/:ws/memory/dreams/:dreamId", element: <SurfaceRoute surface="managed_runtime"><DreamDetailSurface /></SurfaceRoute> },
       { path: navRoute("deployments"), element: <SurfaceRoute surface="managed_runtime"><DeploymentsSurface /></SurfaceRoute> },

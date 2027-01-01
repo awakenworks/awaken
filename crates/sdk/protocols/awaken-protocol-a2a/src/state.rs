@@ -75,11 +75,19 @@ pub(crate) struct A2aState {
     clock: Arc<dyn WallClock>,
     inner: Arc<RwLock<Inner>>,
     push_sender: Arc<dyn HttpSender>,
-    delivery_queues: Arc<LeafLock<HashMap<String, mpsc::UnboundedSender<Delivery>>>>,
+    delivery_queues: Arc<LeafLock<HashMap<String, BoundedDeliveryQueue>>>,
     persistence_path: Option<PathBuf>,
     persistence_lock: Arc<Mutex<()>>,
     delivery_recovery_started: Arc<AtomicBool>,
 }
+
+#[derive(Clone)]
+struct BoundedDeliveryQueue {
+    tx: mpsc::Sender<Delivery>,
+    rescan: Arc<AtomicBool>,
+}
+
+const A2A_DELIVERY_QUEUE_CAPACITY: usize = 256;
 
 #[derive(Default)]
 struct Inner {
@@ -435,12 +443,29 @@ impl A2aState {
             delivery.config.id.as_deref().unwrap_or_default()
         );
         let mut queues = self.delivery_queues.lock();
-        let sender = queues.entry(key.clone()).or_insert_with(|| {
-            let (sender, mut receiver) = mpsc::unbounded_channel::<Delivery>();
+        let entry = queues.entry(key.clone()).or_insert_with(|| {
+            let (sender, mut receiver) = mpsc::channel::<Delivery>(A2A_DELIVERY_QUEUE_CAPACITY);
+            let rescan = Arc::new(AtomicBool::new(false));
+            let worker_rescan = Arc::clone(&rescan);
             let state = self.clone();
             let queues = Arc::clone(&self.delivery_queues);
+            let worker_key = key.clone();
             tokio::spawn(async move {
-                while let Some(delivery) = receiver.recv().await {
+                loop {
+                    let next = match receiver.try_recv() {
+                        Ok(delivery) => Some(delivery),
+                        Err(mpsc::error::TryRecvError::Empty) => {
+                            if worker_rescan.swap(false, Ordering::AcqRel) {
+                                state.next_pending_delivery_for_key(&worker_key).await
+                            } else {
+                                receiver.recv().await
+                            }
+                        }
+                        Err(mpsc::error::TryRecvError::Disconnected) => None,
+                    };
+                    let Some(delivery) = next else {
+                        break;
+                    };
                     loop {
                         if !state.delivery_is_pending(&delivery.id).await {
                             break;
@@ -468,11 +493,29 @@ impl A2aState {
                         }
                     }
                 }
-                queues.lock().remove(&key);
+                queues.lock().remove(&worker_key);
             });
-            sender
+            BoundedDeliveryQueue { tx: sender, rescan }
         });
-        let _ = sender.send(delivery);
+        if let Err(mpsc::error::TrySendError::Full(_)) = entry.tx.try_send(delivery) {
+            entry.rescan.store(true, Ordering::Release);
+        }
+    }
+
+    async fn next_pending_delivery_for_key(&self, key: &str) -> Option<Delivery> {
+        let guard = self.inner.read().await;
+        guard
+            .deliveries
+            .values()
+            .filter(|delivery| {
+                format!(
+                    "{}:{}",
+                    delivery.task_id,
+                    delivery.config.id.as_deref().unwrap_or_default()
+                ) == key
+            })
+            .min_by(|a, b| a.id.cmp(&b.id))
+            .cloned()
     }
 
     async fn delivery_is_pending(&self, delivery_id: &str) -> bool {

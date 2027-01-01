@@ -72,4 +72,6 @@ it("keeps exactly two actions: Try run and Publish", () => {
   expect(buttons(header({ onTest: undefined }))).toEqual([["primary", "Publish"]]);
   expect(header({ dirty: true })).toContain("Save draft");
   expect(header({ blockers: ["MCP servers"] })).toContain("1 left: MCP servers");
+  expect(header({ isNew: false, publishedVersion: 3 })).toContain("Published v3");
+  expect(header({ isNew: false, publishedVersion: undefined })).not.toContain("Published v");
 });

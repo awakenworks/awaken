@@ -6,9 +6,11 @@
 
 use awaken_session_contract::{
     PersistedSession, SessionPage, SessionPageCursorDirection, SessionPageOrder, SessionPageQuery,
-    SessionPrivateBinding, SessionPublicStatus, SessionRepositoryError,
+    SessionPageSortField, SessionPrivateBinding, SessionPublicStatus, SessionRepositoryError,
     private_binding_canonical_key, session_agent_pin, session_deployment_id,
-    session_effective_created_at_ms, session_effective_created_at_nanos, session_memory_store_ids,
+    session_effective_created_at_ms, session_effective_created_at_nanos,
+    session_effective_updated_at_ms, session_effective_updated_at_nanos, session_memory_store_ids,
+    session_owner_tenant_id, session_owner_user_id,
 };
 use sqlx::{Database, Encode, QueryBuilder, Row, Type};
 
@@ -125,6 +127,16 @@ where
             .push_bind(memory_store_id)
             .push(")");
     }
+    if let Some(owner_user_id) = query.owner_user_id() {
+        builder
+            .push(" AND c.owner_user_id = ")
+            .push_bind(owner_user_id);
+    }
+    if let Some(owner_tenant_id) = query.owner_tenant_id() {
+        builder
+            .push(" AND c.owner_tenant_id = ")
+            .push_bind(owner_tenant_id);
+    }
     if !query.statuses().is_empty() {
         builder.push(" AND c.status IN (");
         let mut separated = builder.separated(", ");
@@ -180,8 +192,23 @@ where
     true
 }
 
+fn sort_column(sort_field: SessionPageSortField) -> &'static str {
+    match sort_field {
+        SessionPageSortField::CreatedAt => "c.sort_created_at_ms",
+        SessionPageSortField::UpdatedAt => "c.sort_updated_at_ms",
+    }
+}
+
+fn session_sort_nanos(session: &PersistedSession, sort_field: SessionPageSortField) -> i128 {
+    match sort_field {
+        SessionPageSortField::CreatedAt => session_effective_created_at_nanos(session),
+        SessionPageSortField::UpdatedAt => session_effective_updated_at_nanos(session),
+    }
+}
+
 fn push_tuple_bound<DB>(
     builder: &mut QueryBuilder<DB>,
+    sort_field: SessionPageSortField,
     bound_nanos: i128,
     bound_id: &str,
     cmp: CursorComparison,
@@ -191,6 +218,7 @@ where
     for<'q> &'q str: Encode<'q, DB> + Type<DB>,
     for<'q> i64: Encode<'q, DB> + Type<DB>,
 {
+    let col = sort_column(sort_field);
     let q = bound_nanos.div_euclid(NANOS_PER_MS);
     let r = bound_nanos.rem_euclid(NANOS_PER_MS);
     match cmp {
@@ -204,15 +232,19 @@ where
             let ms = q as i64;
             if r == 0 {
                 builder
-                    .push(" AND (c.sort_created_at_ms > ")
+                    .push(" AND (")
+                    .push(col)
+                    .push(" > ")
                     .push_bind(ms)
-                    .push(" OR (c.sort_created_at_ms = ")
+                    .push(" OR (")
+                    .push(col)
+                    .push(" = ")
                     .push_bind(ms)
                     .push(" AND c.session_id > ")
                     .push_bind(bound_id)
                     .push("))");
             } else {
-                builder.push(" AND c.sort_created_at_ms > ").push_bind(ms);
+                builder.push(" AND ").push(col).push(" > ").push_bind(ms);
             }
             true
         }
@@ -226,15 +258,19 @@ where
             let ms = q as i64;
             if r == 0 {
                 builder
-                    .push(" AND (c.sort_created_at_ms < ")
+                    .push(" AND (")
+                    .push(col)
+                    .push(" < ")
                     .push_bind(ms)
-                    .push(" OR (c.sort_created_at_ms = ")
+                    .push(" OR (")
+                    .push(col)
+                    .push(" = ")
                     .push_bind(ms)
                     .push(" AND c.session_id < ")
                     .push_bind(bound_id)
                     .push("))");
             } else {
-                builder.push(" AND c.sort_created_at_ms <= ").push_bind(ms);
+                builder.push(" AND ").push(col).push(" <= ").push_bind(ms);
             }
             true
         }
@@ -253,12 +289,25 @@ fn cursor_comparison(
     }
 }
 
-fn order_clause(order: SessionPageOrder, reversed: bool) -> &'static str {
+fn order_clause(
+    sort_field: SessionPageSortField,
+    order: SessionPageOrder,
+    reversed: bool,
+) -> &'static str {
     let asc = matches!(order, SessionPageOrder::Asc) ^ reversed;
-    if asc {
-        " ORDER BY c.sort_created_at_ms ASC, c.session_id ASC LIMIT "
-    } else {
-        " ORDER BY c.sort_created_at_ms DESC, c.session_id DESC LIMIT "
+    match (sort_field, asc) {
+        (SessionPageSortField::CreatedAt, true) => {
+            " ORDER BY c.sort_created_at_ms ASC, c.session_id ASC LIMIT "
+        }
+        (SessionPageSortField::CreatedAt, false) => {
+            " ORDER BY c.sort_created_at_ms DESC, c.session_id DESC LIMIT "
+        }
+        (SessionPageSortField::UpdatedAt, true) => {
+            " ORDER BY c.sort_updated_at_ms ASC, c.session_id ASC LIMIT "
+        }
+        (SessionPageSortField::UpdatedAt, false) => {
+            " ORDER BY c.sort_updated_at_ms DESC, c.session_id DESC LIMIT "
+        }
     }
 }
 
@@ -268,12 +317,18 @@ fn validate_query(query: &SessionPageQuery) -> Result<bool, SessionRepositoryErr
     {
         return Ok(false);
     }
-    if let Some(cursor) = query.cursor()
-        && cursor.order() != query.order()
-    {
-        return Err(SessionRepositoryError::InvalidMutation(
-            "session pagination cursor order does not match the requested order".into(),
-        ));
+    if let Some(cursor) = query.cursor() {
+        if cursor.order() != query.order() {
+            return Err(SessionRepositoryError::InvalidMutation(
+                "session pagination cursor order does not match the requested order".into(),
+            ));
+        }
+        if cursor.sort_field() != query.sort_field() {
+            return Err(SessionRepositoryError::InvalidMutation(
+                "session pagination cursor sort field does not match the requested sort field"
+                    .into(),
+            ));
+        }
     }
     Ok(true)
 }
@@ -281,6 +336,7 @@ fn validate_query(query: &SessionPageQuery) -> Result<bool, SessionRepositoryErr
 pub(crate) struct ExpectedCatalogRow<'a> {
     pub(crate) scope_id: &'a str,
     pub(crate) sort_created_at_ms: i64,
+    pub(crate) sort_updated_at_ms: i64,
     pub(crate) created_at_known: i64,
     pub(crate) is_archived: i64,
     pub(crate) status: &'static str,
@@ -288,6 +344,8 @@ pub(crate) struct ExpectedCatalogRow<'a> {
     pub(crate) agent_version: Option<i64>,
     pub(crate) deployment_id: Option<&'a str>,
     pub(crate) private_binding_key: Option<String>,
+    pub(crate) owner_user_id: Option<&'a str>,
+    pub(crate) owner_tenant_id: Option<&'a str>,
 }
 
 pub(crate) fn expected_catalog_row<'a>(
@@ -299,6 +357,8 @@ pub(crate) fn expected_catalog_row<'a>(
     }
     let sort_created_at_ms =
         i64::try_from(session_effective_created_at_ms(session)).unwrap_or(i64::MAX);
+    let sort_updated_at_ms =
+        i64::try_from(session_effective_updated_at_ms(session)).unwrap_or(i64::MAX);
     let created_at_known = i64::from(session.created_at_unix_ms.is_some());
     let is_archived = i64::from(session.archived_at().is_some());
     let (agent_id, agent_version) = session_agent_pin(session);
@@ -308,9 +368,12 @@ pub(crate) fn expected_catalog_row<'a>(
         .map_err(corrupt)?;
     let deployment_id = session_deployment_id(session);
     let private_binding_key = SessionPrivateBinding::of(session).map(private_binding_canonical_key);
+    let owner_user_id = session_owner_user_id(session);
+    let owner_tenant_id = session_owner_tenant_id(session);
     Ok(Some(ExpectedCatalogRow {
         scope_id: owner_scope,
         sort_created_at_ms,
+        sort_updated_at_ms,
         created_at_known,
         is_archived,
         status: status_str(session.public_status()),
@@ -318,6 +381,8 @@ pub(crate) fn expected_catalog_row<'a>(
         agent_version,
         deployment_id,
         private_binding_key,
+        owner_user_id,
+        owner_tenant_id,
     }))
 }
 
@@ -353,23 +418,28 @@ pub(crate) async fn sync_sqlite(
     };
     sqlx::query(
         "INSERT INTO managed_session_catalog (\
-            session_id, scope_id, sort_created_at_ms, created_at_known, is_archived, \
-            status, agent_id, agent_version, deployment_id, private_binding_key\
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) \
+            session_id, scope_id, sort_created_at_ms, sort_updated_at_ms, created_at_known, \
+            is_archived, status, agent_id, agent_version, deployment_id, private_binding_key, \
+            owner_user_id, owner_tenant_id\
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13) \
          ON CONFLICT (session_id) DO UPDATE SET \
             scope_id = excluded.scope_id, \
             sort_created_at_ms = excluded.sort_created_at_ms, \
+            sort_updated_at_ms = excluded.sort_updated_at_ms, \
             created_at_known = excluded.created_at_known, \
             is_archived = excluded.is_archived, \
             status = excluded.status, \
             agent_id = excluded.agent_id, \
             agent_version = excluded.agent_version, \
             deployment_id = excluded.deployment_id, \
-            private_binding_key = excluded.private_binding_key",
+            private_binding_key = excluded.private_binding_key, \
+            owner_user_id = excluded.owner_user_id, \
+            owner_tenant_id = excluded.owner_tenant_id",
     )
     .bind(session.session_id.as_str())
     .bind(row.scope_id)
     .bind(row.sort_created_at_ms)
+    .bind(row.sort_updated_at_ms)
     .bind(row.created_at_known)
     .bind(row.is_archived)
     .bind(row.status)
@@ -377,6 +447,8 @@ pub(crate) async fn sync_sqlite(
     .bind(row.agent_version)
     .bind(row.deployment_id)
     .bind(row.private_binding_key)
+    .bind(row.owner_user_id)
+    .bind(row.owner_tenant_id)
     .execute(&mut *tx)
     .await
     .map_err(storage)?;
@@ -415,23 +487,28 @@ pub(crate) async fn sync_postgres(
     };
     sqlx::query(
         "INSERT INTO managed_session_catalog (\
-            session_id, scope_id, sort_created_at_ms, created_at_known, is_archived, \
-            status, agent_id, agent_version, deployment_id, private_binding_key\
-         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
+            session_id, scope_id, sort_created_at_ms, sort_updated_at_ms, created_at_known, \
+            is_archived, status, agent_id, agent_version, deployment_id, private_binding_key, \
+            owner_user_id, owner_tenant_id\
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) \
          ON CONFLICT (session_id) DO UPDATE SET \
             scope_id = excluded.scope_id, \
             sort_created_at_ms = excluded.sort_created_at_ms, \
+            sort_updated_at_ms = excluded.sort_updated_at_ms, \
             created_at_known = excluded.created_at_known, \
             is_archived = excluded.is_archived, \
             status = excluded.status, \
             agent_id = excluded.agent_id, \
             agent_version = excluded.agent_version, \
             deployment_id = excluded.deployment_id, \
-            private_binding_key = excluded.private_binding_key",
+            private_binding_key = excluded.private_binding_key, \
+            owner_user_id = excluded.owner_user_id, \
+            owner_tenant_id = excluded.owner_tenant_id",
     )
     .bind(session.session_id.as_str())
     .bind(row.scope_id)
     .bind(row.sort_created_at_ms)
+    .bind(row.sort_updated_at_ms)
     .bind(row.created_at_known)
     .bind(row.is_archived)
     .bind(row.status)
@@ -439,6 +516,8 @@ pub(crate) async fn sync_postgres(
     .bind(row.agent_version)
     .bind(row.deployment_id)
     .bind(row.private_binding_key)
+    .bind(row.owner_user_id)
+    .bind(row.owner_tenant_id)
     .execute(&mut *tx)
     .await
     .map_err(storage)?;
@@ -500,14 +579,15 @@ pub(crate) async fn list_page_sqlite(
     if let Some(cursor) = query.cursor()
         && !push_tuple_bound(
             &mut qb,
-            cursor.created_at_nanos(),
+            query.sort_field(),
+            cursor.sort_at_nanos(),
             cursor.session_id().as_str(),
             cursor_comparison(query.order(), cursor.direction()),
         )
     {
         return Ok(SessionPage::default());
     }
-    qb.push(order_clause(query.order(), is_before))
+    qb.push(order_clause(query.sort_field(), query.order(), is_before))
         .push_bind(fetch_limit);
 
     let raw_rows = qb.build().fetch_all(pool.sqlx()).await.map_err(storage)?;
@@ -541,7 +621,8 @@ pub(crate) async fn list_page_sqlite(
             && push_time_filters(&mut probe, query)
             && push_tuple_bound(
                 &mut probe,
-                session_effective_created_at_nanos(last),
+                query.sort_field(),
+                session_sort_nanos(last, query.sort_field()),
                 last.session_id.as_str(),
                 cursor_comparison(query.order(), SessionPageCursorDirection::After),
             )
@@ -563,7 +644,8 @@ pub(crate) async fn list_page_sqlite(
             && push_time_filters(&mut probe, query)
             && push_tuple_bound(
                 &mut probe,
-                session_effective_created_at_nanos(first),
+                query.sort_field(),
+                session_sort_nanos(first, query.sort_field()),
                 first.session_id.as_str(),
                 cursor_comparison(query.order(), SessionPageCursorDirection::Before),
             )
@@ -625,14 +707,15 @@ pub(crate) async fn list_page_postgres(
     if let Some(cursor) = query.cursor()
         && !push_tuple_bound(
             &mut qb,
-            cursor.created_at_nanos(),
+            query.sort_field(),
+            cursor.sort_at_nanos(),
             cursor.session_id().as_str(),
             cursor_comparison(query.order(), cursor.direction()),
         )
     {
         return Ok(SessionPage::default());
     }
-    qb.push(order_clause(query.order(), is_before))
+    qb.push(order_clause(query.sort_field(), query.order(), is_before))
         .push_bind(fetch_limit);
 
     let raw_rows = qb.build().fetch_all(pool).await.map_err(storage)?;
@@ -666,7 +749,8 @@ pub(crate) async fn list_page_postgres(
             && push_time_filters(&mut probe, query)
             && push_tuple_bound(
                 &mut probe,
-                session_effective_created_at_nanos(last),
+                query.sort_field(),
+                session_sort_nanos(last, query.sort_field()),
                 last.session_id.as_str(),
                 cursor_comparison(query.order(), SessionPageCursorDirection::After),
             )
@@ -688,7 +772,8 @@ pub(crate) async fn list_page_postgres(
             && push_time_filters(&mut probe, query)
             && push_tuple_bound(
                 &mut probe,
-                session_effective_created_at_nanos(first),
+                query.sort_field(),
+                session_sort_nanos(first, query.sort_field()),
                 first.session_id.as_str(),
                 cursor_comparison(query.order(), SessionPageCursorDirection::Before),
             )

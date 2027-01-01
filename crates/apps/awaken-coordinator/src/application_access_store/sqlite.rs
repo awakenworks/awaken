@@ -108,6 +108,42 @@ impl ApplicationAccessRepository for SqliteApplicationAccessRepository {
         })
     }
 
+    async fn find_by_id(
+        &self,
+        workspace_id: &str,
+        id: &ApplicationAccessTokenId,
+    ) -> Result<ApplicationAccessRecord, ApplicationAccessRepositoryError> {
+        let (
+            token_id,
+            token_hash,
+            workspace_id,
+            created_at_unix_ms,
+            expires_at_unix_ms,
+            revoked_at_unix_ms,
+            grant_json,
+        ) = sqlx::query_as::<_, StoredRow>(
+            "SELECT token_id, token_hash, workspace_id, created_at_unix_ms,
+                    expires_at_unix_ms, revoked_at_unix_ms, grant_json
+             FROM application_access_credential
+             WHERE workspace_id = ?1 AND token_id = ?2",
+        )
+        .bind(workspace_id)
+        .bind(id.to_string())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(read_error)?
+        .ok_or(ApplicationAccessRepositoryError::NotFound)?;
+        ApplicationAccessRecord::from_storage(StoredApplicationAccessRow {
+            token_id,
+            token_hash,
+            workspace_id,
+            created_at_unix_ms,
+            expires_at_unix_ms,
+            revoked_at_unix_ms,
+            grant_json,
+        })
+    }
+
     async fn revoke(
         &self,
         workspace_id: &str,
@@ -147,6 +183,23 @@ impl ApplicationAccessRepository for SqliteApplicationAccessRepository {
                 "terminal_before_unix_ms exceeds i64 storage".into(),
             )
         })?;
+        // Avoid acquiring SQLite's exclusive write lock on the shared sessions.db
+        // during periodic GC ticks when no expired or revoked rows exist.
+        let has_terminal: bool = sqlx::query_scalar(
+            "SELECT EXISTS(
+                 SELECT 1 FROM application_access_credential
+                 WHERE expires_at_unix_ms < ?1
+                    OR (revoked_at_unix_ms IS NOT NULL
+                        AND revoked_at_unix_ms < ?1)
+             )",
+        )
+        .bind(terminal_before_unix_ms)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(unavailable)?;
+        if !has_terminal {
+            return Ok(0);
+        }
         let deleted = sqlx::query(
             "DELETE FROM application_access_credential
              WHERE token_id IN (

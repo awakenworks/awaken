@@ -20,6 +20,8 @@ test-support = []
 
 [dependencies]
 awaken-sqlite-pool.workspace = true
+awaken-sync.workspace = true
+awaken-time.workspace = true
 awaken-worker-contract.workspace = true
 awaken-sql-storage = { workspace = true, features = ["postgres"] }
 async-trait.workspace = true

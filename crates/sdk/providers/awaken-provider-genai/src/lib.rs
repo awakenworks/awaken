@@ -23,8 +23,8 @@ use awaken_runtime_contract::model_operation::{
 use awaken_tool_contract::tool::ToolCall;
 use genai::Client;
 use genai::chat::{
-    Binary, ChatMessage, ChatRequest as GenaiChatRequest, ContentPart, MessageContent,
-    Tool as GenaiTool, ToolCall as GenaiToolCall, ToolName, ToolResponse, Usage,
+    Binary, CacheControl, ChatMessage, ChatRequest as GenaiChatRequest, ContentPart,
+    MessageContent, Tool as GenaiTool, ToolCall as GenaiToolCall, ToolName, ToolResponse, Usage,
 };
 
 /// Wire dialect spoken by a materialized provider endpoint.
@@ -84,12 +84,30 @@ mod live_delta;
 use live_delta::{BufferedLiveDelta, LiveDelta};
 
 fn normalize_provider_base_url(adapter: AdapterKind, base_url: String) -> String {
-    if adapter == AdapterKind::Anthropic {
-        // genai concatenates `messages` for this adapter instead of URL-joining
-        // it, so a custom path prefix must retain its trailing separator.
-        format!("{}/", base_url.trim_end_matches('/'))
-    } else {
-        base_url
+    match adapter {
+        AdapterKind::Anthropic => {
+            // genai concatenates `messages` for this adapter instead of URL-joining
+            // it, so a custom path prefix must retain its trailing separator.
+            format!("{}/", base_url.trim_end_matches('/'))
+        }
+        AdapterKind::OpenAI => {
+            // Preserve root-only URLs (e.g. `https://api.deepseek.com`), while
+            // ensuring OpenAI-compatible gateways with a non-root path prefix
+            // (e.g. `https://dashscope.aliyuncs.com/compatible-mode/v1`) retain
+            // a trailing slash so relative endpoint joins (`chat/completions`)
+            // never drop the final path segment.
+            if let Ok(parsed) = reqwest::Url::parse(&base_url)
+                && parsed.path() != "/"
+                && !parsed.path().ends_with('/')
+                && parsed.query().is_none()
+                && parsed.fragment().is_none()
+            {
+                format!("{base_url}/")
+            } else {
+                base_url
+            }
+        }
+        _ => base_url,
     }
 }
 
@@ -99,6 +117,7 @@ pub struct GenaiExecutor {
     adapter: Option<AdapterKind>,
     provider_kind: Option<String>,
     unspecified_reasoning: awaken_runtime_contract::UnspecifiedReasoning,
+    default_prompt_cache: Option<awaken_runtime_contract::agent_bindings::PromptCacheControl>,
 }
 
 impl GenaiExecutor {
@@ -116,7 +135,19 @@ impl GenaiExecutor {
             adapter: Some(adapter),
             provider_kind: None,
             unspecified_reasoning: Default::default(),
+            default_prompt_cache: None,
         }
+    }
+
+    /// Set a default prompt-caching policy for calls made through this executor
+    /// when the scoped request controls do not explicitly specify one.
+    #[must_use]
+    pub fn with_default_prompt_cache(
+        mut self,
+        policy: awaken_runtime_contract::agent_bindings::PromptCacheControl,
+    ) -> Self {
+        self.default_prompt_cache = Some(policy);
+        self
     }
 
     /// The single materialized transport path: inject the caller-supplied
@@ -231,13 +262,18 @@ impl LlmExecutor for GenaiExecutor {
         let deadline = timing.response_deadline().instant();
         let idle = timing.idle();
         let model = request.model_binding.identity().1.to_owned();
-        let genai_request =
-            to_genai_request_with_adapter(&request, self.adapter, self.provider_kind.as_deref())
-                .map_err(|error| {
-                    error.with_execution_evidence(ModelExecutionEvidence::NotDispatched(
-                        NoDispatchProof::request_projection(),
-                    ))
-                })?;
+        let controls = inference_options::effective_call_controls(self.default_prompt_cache);
+        let genai_request = to_genai_request_with_controls(
+            &request,
+            self.adapter,
+            self.provider_kind.as_deref(),
+            &controls,
+        )
+        .map_err(|error| {
+            error.with_execution_evidence(ModelExecutionEvidence::NotDispatched(
+                NoDispatchProof::request_projection(),
+            ))
+        })?;
 
         // Have genai assemble the committed response for us. It concatenates the text
         // chunks and parses the accumulated tool-argument fragments into a JSON
@@ -246,7 +282,7 @@ impl LlmExecutor for GenaiExecutor {
         // JSON once the block ends. Without `capture_*` the `End` event carries
         // no content and we'd be stuck with the raw, string-encoded deltas.
         let options = self
-            .chat_options(&request, true)
+            .chat_options_with_controls(&request, true, &controls)
             .map_err(|error| {
                 error.with_execution_evidence(ModelExecutionEvidence::NotDispatched(
                     NoDispatchProof::request_projection(),
@@ -457,18 +493,25 @@ impl GenaiExecutor {
             .response_deadline()
             .instant();
         let model = request.model_binding.identity().1.to_owned();
-        let genai_request =
-            to_genai_request_with_adapter(&request, self.adapter, self.provider_kind.as_deref())
-                .map_err(|error| {
-                    error.with_execution_evidence(ModelExecutionEvidence::NotDispatched(
-                        NoDispatchProof::request_projection(),
-                    ))
-                })?;
-        let mut options = self.chat_options(&request, false).map_err(|error| {
+        let controls = inference_options::effective_call_controls(self.default_prompt_cache);
+        let genai_request = to_genai_request_with_controls(
+            &request,
+            self.adapter,
+            self.provider_kind.as_deref(),
+            &controls,
+        )
+        .map_err(|error| {
             error.with_execution_evidence(ModelExecutionEvidence::NotDispatched(
                 NoDispatchProof::request_projection(),
             ))
         })?;
+        let mut options = self
+            .chat_options_with_controls(&request, false, &controls)
+            .map_err(|error| {
+                error.with_execution_evidence(ModelExecutionEvidence::NotDispatched(
+                    NoDispatchProof::request_projection(),
+                ))
+            })?;
         if let Some(max_tokens) = max_tokens_override {
             options = options.with_max_tokens(max_tokens);
         }
@@ -494,17 +537,29 @@ impl GenaiExecutor {
             })
     }
 
-    fn chat_options(
+    #[cfg(test)]
+    pub(crate) fn chat_options(
         &self,
         request: &ChatRequest,
         streaming: bool,
     ) -> Result<genai::chat::ChatOptions> {
-        inference_options::materialize(
+        let controls = inference_options::effective_call_controls(self.default_prompt_cache);
+        self.chat_options_with_controls(request, streaming, &controls)
+    }
+
+    fn chat_options_with_controls(
+        &self,
+        request: &ChatRequest,
+        streaming: bool,
+        controls: &awaken_runtime_contract::llm::InferenceCallControls,
+    ) -> Result<genai::chat::ChatOptions> {
+        inference_options::materialize_with_controls(
             request,
             streaming,
             self.unspecified_reasoning,
             self.adapter,
             self.provider_kind.as_deref(),
+            controls,
         )
     }
 }
@@ -655,16 +710,31 @@ pub(crate) fn to_genai_request_for_provider(
     to_genai_request_with_adapter(request, Some(adapter), Some(provider_kind))
 }
 
+#[cfg(test)]
 fn to_genai_request_with_adapter(
     request: &ChatRequest,
     adapter: Option<AdapterKind>,
     provider_kind: Option<&str>,
 ) -> Result<GenaiChatRequest> {
+    to_genai_request_with_controls(
+        request,
+        adapter,
+        provider_kind,
+        &awaken_runtime_contract::llm::current_inference_call_controls(),
+    )
+}
+
+fn to_genai_request_with_controls(
+    request: &ChatRequest,
+    adapter: Option<AdapterKind>,
+    provider_kind: Option<&str>,
+    controls: &awaken_runtime_contract::llm::InferenceCallControls,
+) -> Result<GenaiChatRequest> {
     let mut messages: Vec<ChatMessage> = Vec::with_capacity(request.messages.len());
     let dialect = transcript_dialect(adapter);
     // Parts of the request-only user message that follows a run of tool messages,
     // on a wire whose tool role is text-only. It exists nowhere but this request.
-    let mut pending_tool_images: Vec<ContentPart> = Vec::new();
+    let mut pending_tool_attachments = PendingToolAttachments::default();
     for message in &request.messages {
         let row_state = message
             .content
@@ -676,10 +746,10 @@ fn to_genai_request_with_adapter(
             continue;
         }
         if message.role != Role::Tool {
-            flush_tool_images(&mut messages, &mut pending_tool_images);
+            flush_tool_attachments(&mut messages, &mut pending_tool_attachments);
         }
         if dialect != TranscriptDialect::Anthropic {
-            collect_tool_images(&message.content, &mut pending_tool_images)?;
+            collect_tool_attachments(&message.content, &mut pending_tool_attachments)?;
         }
         let mut parts: Vec<ContentPart> = message
             .content
@@ -731,9 +801,9 @@ fn to_genai_request_with_adapter(
         };
         messages.push(genai_message);
     }
-    flush_tool_images(&mut messages, &mut pending_tool_images);
+    flush_tool_attachments(&mut messages, &mut pending_tool_attachments);
 
-    let tools: Vec<GenaiTool> = request
+    let mut tools: Vec<GenaiTool> = request
         .tools
         .iter()
         .map(|tool| {
@@ -781,6 +851,15 @@ fn to_genai_request_with_adapter(
         })
         .collect::<Result<Vec<_>>>()?;
 
+    let resolved_cache_control = match controls.prompt_cache {
+        Some(policy) => inference_options::to_genai_cache_control(policy),
+        None if adapter == Some(AdapterKind::Anthropic) => Some(CacheControl::Ephemeral),
+        None => None,
+    };
+    if let Some(cache_control) = resolved_cache_control {
+        apply_prompt_cache_breakpoints(&mut messages, &mut tools, cache_control);
+    }
+
     let mut genai_request = GenaiChatRequest::new(messages);
     if !tools.is_empty() {
         genai_request = genai_request.with_tools(tools);
@@ -788,7 +867,97 @@ fn to_genai_request_with_adapter(
     Ok(genai_request)
 }
 
-fn collect_tool_images(blocks: &[ContentBlock], pending: &mut Vec<ContentPart>) -> Result<()> {
+/// Place up to 3 deterministic prompt-cache breakpoints on stable prefixes:
+/// 1. Last contiguous leading `System` message with non-empty text (static
+///    instructions, discovery guidance, and untrusted-data rules, keeping
+///    trailing final-step system messages outside the cached prefix);
+/// 2. Stable `Tool` prefix (`tool_search` when deferred discovery is active so
+///    newly revealed tools appended afterward never bust the base tool prefix,
+///    otherwise the last tool);
+/// 3. Last non-system history message preceding the latest turn (frozen
+///    Micro-Compact / compacted conversation prefix).
+///
+/// Stays strictly within Anthropic's 4-breakpoint ceiling while avoiding cache
+/// churn on the newest message and leaving empty probes untouched.
+fn apply_prompt_cache_breakpoints(
+    messages: &mut [ChatMessage],
+    tools: &mut [GenaiTool],
+    cache_control: genai::chat::CacheControl,
+) {
+    let leading_system_index = messages
+        .iter()
+        .take_while(|message| message.role == genai::chat::ChatRole::System)
+        .enumerate()
+        .filter(|(_, message)| {
+            message
+                .content
+                .joined_texts()
+                .is_some_and(|text| !text.trim().is_empty())
+        })
+        .map(|(index, _)| index)
+        .last();
+    if let Some(idx) = leading_system_index {
+        messages[idx].options = Some(cache_control.clone().into());
+    }
+
+    if !tools.is_empty() {
+        let stable_tool_index = tools
+            .iter()
+            .position(|tool| {
+                matches!(
+                    &tool.name,
+                    ToolName::Custom(name) if name == awaken_runtime_contract::resolved::TOOL_SEARCH_ID
+                )
+            })
+            .unwrap_or(tools.len() - 1);
+        tools[stable_tool_index] = tools[stable_tool_index]
+            .clone()
+            .with_cache_control(cache_control.clone());
+    }
+
+    let non_system_indices: Vec<usize> = messages
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m.role != genai::chat::ChatRole::System)
+        .map(|(i, _)| i)
+        .collect();
+    if non_system_indices.len() >= 2 {
+        let stable_idx = non_system_indices[non_system_indices.len() - 2];
+        messages[stable_idx].options = Some(cache_control.into());
+    }
+}
+
+#[derive(Default)]
+struct PendingToolAttachments {
+    parts: Vec<ContentPart>,
+    has_document: bool,
+}
+
+fn to_genai_document_part(source: &DocumentSource, title: Option<&str>) -> Result<ContentPart> {
+    match source {
+        DocumentSource::Base64 { media_type, data } => {
+            Ok(ContentPart::Binary(Binary::from_base64(
+                media_type.clone(),
+                data.clone(),
+                title.map(ToOwned::to_owned),
+            )))
+        }
+        DocumentSource::Text { data, .. } => Ok(ContentPart::Text(data.clone())),
+        DocumentSource::Url { url } => Ok(ContentPart::Binary(Binary::from_url(
+            "application/octet-stream",
+            url.clone(),
+            title.map(ToOwned::to_owned),
+        ))),
+        DocumentSource::File { file_id } => Err(Error::InvalidRequest(format!(
+            "File {file_id} was not materialized before provider dispatch"
+        ))),
+    }
+}
+
+fn collect_tool_attachments(
+    blocks: &[ContentBlock],
+    pending: &mut PendingToolAttachments,
+) -> Result<()> {
     for block in blocks {
         let ContentBlock::ToolResult {
             tool_use_id,
@@ -799,27 +968,50 @@ fn collect_tool_images(blocks: &[ContentBlock], pending: &mut Vec<ContentPart>) 
             continue;
         };
         for nested in content {
-            if let ContentBlock::Image { source } = nested {
-                pending.push(ContentPart::Text(format!(
-                    "Image from tool call {tool_use_id}:"
-                )));
-                pending.push(ContentPart::Binary(to_genai_binary(source)?));
+            match nested {
+                ContentBlock::Image { source } => {
+                    pending.parts.push(ContentPart::Text(format!(
+                        "Image from tool call {tool_use_id}:"
+                    )));
+                    pending
+                        .parts
+                        .push(ContentPart::Binary(to_genai_binary(source)?));
+                }
+                ContentBlock::Document { source, title, .. } => {
+                    pending.has_document = true;
+                    let label = match title.as_deref() {
+                        Some(name) if !name.is_empty() => {
+                            format!("Document `{name}` from tool call {tool_use_id}:")
+                        }
+                        _ => format!("Document from tool call {tool_use_id}:"),
+                    };
+                    pending.parts.push(ContentPart::Text(label));
+                    pending
+                        .parts
+                        .push(to_genai_document_part(source, title.as_deref())?);
+                }
+                _ => {}
             }
         }
     }
     Ok(())
 }
 
-/// Emit the collected tool images as one user message after all tool messages of
-/// a turn, so every `tool_call_id` is answered before any other role appears.
-fn flush_tool_images(messages: &mut Vec<ChatMessage>, pending: &mut Vec<ContentPart>) {
-    if pending.is_empty() {
+/// Emit the collected tool attachments (images and/or documents) as one user
+/// message after all tool messages of a turn, so every `tool_call_id` is
+/// answered before any other role appears.
+fn flush_tool_attachments(messages: &mut Vec<ChatMessage>, pending: &mut PendingToolAttachments) {
+    if pending.parts.is_empty() {
         return;
     }
-    let mut parts = vec![ContentPart::Text(
-        transcript_projection::TOOL_IMAGE_MESSAGE_LABEL.to_owned(),
-    )];
-    parts.append(pending);
+    let label = if pending.has_document {
+        transcript_projection::TOOL_ATTACHMENT_MESSAGE_LABEL
+    } else {
+        transcript_projection::TOOL_IMAGE_MESSAGE_LABEL
+    };
+    let mut parts = vec![ContentPart::Text(label.to_owned())];
+    parts.append(&mut pending.parts);
+    pending.has_document = false;
     messages.push(ChatMessage::user(parts));
 }
 
@@ -866,24 +1058,8 @@ fn to_genai_part(block: &ContentBlock, dialect: TranscriptDialect) -> Result<Vec
             anthropic_content::document(source, title.as_deref(), context.as_deref())?,
             None,
         )]),
-        (ProviderPartKind::Binary, ContentBlock::Document { source, .. }) => {
-            let part = match source {
-                DocumentSource::Base64 { media_type, data } => {
-                    ContentPart::Binary(Binary::from_base64(media_type.clone(), data.clone(), None))
-                }
-                DocumentSource::Text { data, .. } => ContentPart::Text(data.clone()),
-                DocumentSource::Url { url } => ContentPart::Binary(Binary::from_url(
-                    "application/octet-stream",
-                    url.clone(),
-                    None,
-                )),
-                DocumentSource::File { file_id } => {
-                    return Err(Error::InvalidRequest(format!(
-                        "File {file_id} was not materialized before provider dispatch"
-                    )));
-                }
-            };
-            Ok(vec![part])
+        (ProviderPartKind::Binary, ContentBlock::Document { source, title, .. }) => {
+            Ok(vec![to_genai_document_part(source, title.as_deref())?])
         }
         (ProviderPartKind::ToolCall, ContentBlock::ToolUse { id, name, input }) => {
             Ok(vec![ContentPart::ToolCall(GenaiToolCall {
@@ -1457,6 +1633,54 @@ mod hermetic_tests {
             normalize_provider_base_url(AdapterKind::OpenAI, "https://api.deepseek.com".into()),
             "https://api.deepseek.com"
         );
+        // OpenAI-compatible gateways with a non-root path prefix get a trailing
+        // slash so joining `chat/completions` preserves the prefix (e.g. `/v1/`).
+        assert_eq!(
+            normalize_provider_base_url(
+                AdapterKind::OpenAI,
+                "https://dashscope.aliyuncs.com/compatible-mode/v1".into(),
+            ),
+            "https://dashscope.aliyuncs.com/compatible-mode/v1/"
+        );
+        assert_eq!(
+            normalize_provider_base_url(
+                AdapterKind::OpenAI,
+                "https://dashscope.aliyuncs.com/compatible-mode/v1/".into(),
+            ),
+            "https://dashscope.aliyuncs.com/compatible-mode/v1/"
+        );
+        assert_eq!(
+            normalize_provider_base_url(AdapterKind::OpenAI, "http://127.0.0.1:8000/v1".into()),
+            "http://127.0.0.1:8000/v1/"
+        );
+        assert_eq!(
+            normalize_provider_base_url(
+                AdapterKind::OpenAI,
+                "https://gateway.example.com/v1?api-version=2025-01".into(),
+            ),
+            "https://gateway.example.com/v1?api-version=2025-01"
+        );
+        // Additional decision-table partitions: root with slash, fragment,
+        // malformed URL, and non-OpenAI/non-Anthropic adapters stay exact.
+        assert_eq!(
+            normalize_provider_base_url(AdapterKind::OpenAI, "https://api.deepseek.com/".into()),
+            "https://api.deepseek.com/"
+        );
+        assert_eq!(
+            normalize_provider_base_url(AdapterKind::OpenAI, "https://host.test/v1#frag".into()),
+            "https://host.test/v1#frag"
+        );
+        assert_eq!(
+            normalize_provider_base_url(AdapterKind::OpenAI, "not a url".into()),
+            "not a url"
+        );
+        assert_eq!(
+            normalize_provider_base_url(
+                AdapterKind::Gemini,
+                "https://generativelanguage.googleapis.com/v1beta".into(),
+            ),
+            "https://generativelanguage.googleapis.com/v1beta"
+        );
     }
 
     /// One SSE frame: `event:`/`data:` lines terminated by a blank line. The
@@ -1829,6 +2053,31 @@ mod hermetic_tests {
                 .contains("not supported by the selected provider dialect"),
             "OpenAI Chat must not masquerade as Responses hosted search"
         );
+
+        let configured = ProviderServerTool::openai_web_search_with(
+            awaken_runtime_contract::resolved::OpenAiWebSearchParameters {
+                allowed_domains: vec!["docs.rs".into()],
+                ..Default::default()
+            },
+        );
+        let configured_req = ChatRequest {
+            model_binding: ModelBinding::parse("route", "model", "native")
+                .expect("valid fixture binding"),
+            inference: Default::default(),
+            messages: Vec::new(),
+            tools: vec![weather_tool().with_provider_server_tool(configured)],
+        };
+        for (provider, adapter) in [
+            ("openai", AdapterKind::OpenAI),
+            ("anthropic", AdapterKind::Anthropic),
+            ("gemini", AdapterKind::Gemini),
+            ("vertex", AdapterKind::Vertex),
+        ] {
+            assert!(
+                to_genai_request_for_provider(&configured_req, provider, adapter).is_err(),
+                "OpenAiWebSearchConfigured must fail closed outside OpenAI Responses ({provider}/{adapter:?})"
+            );
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1989,5 +2238,406 @@ mod hermetic_tests {
             !body.contains("probe-secret"),
             "secret stays in the auth header"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn openai_compatible_path_prefix_without_trailing_slash_hits_exact_wire_endpoint() {
+        // Real loopback HTTP proof: DashScope / vLLM / LiteLLM style URLs with
+        // a non-root path prefix and NO trailing slash must send POST to
+        // `/compatible-mode/v1/chat/completions`, not drop `v1`.
+        let response = r#"{"id":"chatcmpl-1","object":"chat.completion","created":1,"model":"qwen3.8-27b","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7}}"#;
+        let (base_url, requests) = spawn_capturing_status_server("HTTP/1.1 200 OK", response).await;
+        let prefixed = format!("{}/compatible-mode/v1", base_url.trim_end_matches('/'));
+        let executor =
+            GenaiExecutor::from_materialized_endpoint(AdapterKind::OpenAI, prefixed, "test-key")
+                .expect("executor builds");
+
+        let req = ChatRequest {
+            model_binding: ModelBinding::parse("openai", "qwen3.8-27b", "openai")
+                .expect("valid model binding"),
+            inference: Default::default(),
+            messages: vec![ChatMessage {
+                role: Role::User,
+                content: vec![ContentBlock::text("ping")],
+            }],
+            tools: vec![],
+        };
+        let reply = executor
+            .infer(req)
+            .await
+            .expect("path-prefixed OpenAI endpoint succeeds");
+        assert_eq!(reply.output.text_content(), "ok");
+
+        let captured = requests.lock().unwrap();
+        assert_eq!(captured.len(), 1);
+        let first_line = captured[0].lines().next().unwrap_or("");
+        assert!(
+            first_line.starts_with("POST /compatible-mode/v1/chat/completions "),
+            "expected preserved path prefix on wire, got request line: {first_line:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn prompt_cache_breakpoints_and_structured_output_reach_anthropic_wire() {
+        use awaken_runtime_contract::agent_bindings::{PromptCacheControl, ResponseFormat};
+        use awaken_runtime_contract::llm::{InferenceCallControls, scope_inference_call_controls};
+
+        // 1. Unit check: Auto/ExtendedTtl place <= 3 breakpoints (system, tool,
+        //    second-to-last non-system history message); Disabled/None place 0.
+        let req = ChatRequest {
+            model_binding: ModelBinding::parse("anthropic", "claude-sonnet-4-5", "anthropic")
+                .expect("valid binding"),
+            inference: Default::default(),
+            messages: vec![
+                ChatMessage {
+                    role: Role::System,
+                    content: vec![ContentBlock::text("You are helpful.")],
+                },
+                ChatMessage {
+                    role: Role::User,
+                    content: vec![ContentBlock::text("first turn")],
+                },
+                ChatMessage {
+                    role: Role::Assistant,
+                    content: vec![ContentBlock::text("first answer")],
+                },
+                ChatMessage {
+                    role: Role::User,
+                    content: vec![ContentBlock::text("latest turn")],
+                },
+            ],
+            tools: vec![weather_tool()],
+        };
+
+        let disabled = super::to_genai_request_with_controls(
+            &req,
+            Some(AdapterKind::Anthropic),
+            Some("anthropic"),
+            &InferenceCallControls::default().with_prompt_cache(PromptCacheControl::Disabled),
+        )
+        .unwrap();
+        assert!(disabled.messages.iter().all(|m| m.options.is_none()));
+        assert!(
+            disabled
+                .tools
+                .as_ref()
+                .unwrap()
+                .iter()
+                .all(|t| t.cache_control.is_none())
+        );
+
+        let auto = super::to_genai_request_with_controls(
+            &req,
+            Some(AdapterKind::Anthropic),
+            Some("anthropic"),
+            &InferenceCallControls::default().with_prompt_cache(PromptCacheControl::Auto),
+        )
+        .unwrap();
+        let cached_msg_indices: Vec<usize> = auto
+            .messages
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| {
+                m.options
+                    .as_ref()
+                    .and_then(|o| o.cache_control.as_ref())
+                    .is_some()
+            })
+            .map(|(i, _)| i)
+            .collect();
+        // Index 0 = leading system; index 2 = stable assistant turn before newest user msg (3).
+        assert_eq!(cached_msg_indices, vec![0, 2]);
+        assert_eq!(
+            auto.tools.as_ref().unwrap()[0].cache_control,
+            Some(genai::chat::CacheControl::Ephemeral)
+        );
+
+        // 2. Real loopback HTTP wire proof for Anthropic payload with prompt_cache + json_schema.
+        let response = r#"{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"text","text":"{\"verdict\":\"pass\"}"}],"model":"claude-sonnet-4-5","stop_reason":"end_turn","stop_sequence":null,"usage":{"input_tokens":10,"output_tokens":5,"cache_creation_input_tokens":8}}"#;
+        let (base_url, requests) = spawn_capturing_status_server("HTTP/1.1 200 OK", response).await;
+        let executor =
+            GenaiExecutor::from_materialized_endpoint(AdapterKind::Anthropic, base_url, "test-key")
+                .expect("executor builds")
+                .with_default_prompt_cache(PromptCacheControl::ExtendedTtl);
+
+        let controls =
+            InferenceCallControls::default().with_response_format(ResponseFormat::json_schema(
+                "judge_verdict",
+                serde_json::json!({
+                    "type": "object",
+                    "properties": { "verdict": { "type": "string" } },
+                    "required": ["verdict"],
+                    "additionalProperties": false
+                }),
+            ));
+        let reply = scope_inference_call_controls(controls, executor.infer(req))
+            .await
+            .expect("structured output request succeeds");
+        assert_eq!(reply.output.text_content(), r#"{"verdict":"pass"}"#);
+
+        let captured = requests.lock().unwrap();
+        assert_eq!(captured.len(), 1);
+        let (_, body) = captured[0]
+            .split_once("\r\n\r\n")
+            .expect("HTTP body present");
+        assert!(
+            body.contains("\"cache_control\""),
+            "Anthropic wire payload must include explicit cache_control breakpoints: {body}"
+        );
+    }
+
+    #[test]
+    fn tool_result_document_projects_natively_for_anthropic_and_lifts_for_gemini() {
+        use crate::transcript_projection;
+        use awaken_agent_contract::agent::content::DocumentSource;
+
+        let doc_request = ChatRequest {
+            model_binding: ModelBinding::parse("google", "gemini-2.5-pro", "gemini")
+                .expect("valid binding"),
+            inference: Default::default(),
+            messages: vec![
+                ChatMessage {
+                    role: Role::Assistant,
+                    content: vec![ContentBlock::tool_use(
+                        "call_pdf",
+                        "web_fetch",
+                        serde_json::json!({"url": "https://example.com/report.pdf"}),
+                    )],
+                },
+                ChatMessage {
+                    role: Role::Tool,
+                    content: vec![ContentBlock::tool_result(
+                        "call_pdf",
+                        vec![
+                            ContentBlock::text(
+                                "[web_fetch] final_url=https://example.com/report.pdf format=native_document",
+                            ),
+                            ContentBlock::Document {
+                                source: DocumentSource::Base64 {
+                                    media_type: "application/pdf".into(),
+                                    data: "JVBERi0xLjQK".into(),
+                                },
+                                title: Some("report.pdf".into()),
+                                context: None,
+                            },
+                        ],
+                    )],
+                },
+            ],
+            tools: Vec::new(),
+        };
+
+        // 1. Anthropic dialect: native document block inside tool_result, no lifted user message
+        let anthropic_req = super::to_genai_request_with_controls(
+            &doc_request,
+            Some(AdapterKind::Anthropic),
+            Some("anthropic"),
+            &Default::default(),
+        )
+        .expect("anthropic request builds");
+        assert_eq!(anthropic_req.messages.len(), 2);
+        let anthropic_json = serde_json::to_string(&anthropic_req.messages[1]).unwrap();
+        assert!(
+            anthropic_json.contains("\"type\":\"document\"")
+                && anthropic_json.contains("\"media_type\":\"application/pdf\"")
+                && anthropic_json.contains("JVBERi0xLjQK"),
+            "Anthropic tool_result must embed native base64 document: {anthropic_json}"
+        );
+
+        // 2. Gemini dialect: tool message gets follow-up note + user message carries Binary PDF
+        let gemini_req = super::to_genai_request_with_controls(
+            &doc_request,
+            Some(AdapterKind::Gemini),
+            Some("gemini"),
+            &Default::default(),
+        )
+        .expect("gemini request builds");
+        assert_eq!(
+            gemini_req.messages.len(),
+            3,
+            "Gemini must emit assistant, tool response, and lifted user document message"
+        );
+        let tool_json = serde_json::to_string(&gemini_req.messages[1]).unwrap();
+        assert!(
+            tool_json.contains(transcript_projection::TOOL_DOCUMENT_FOLLOWS_NOTE),
+            "tool message must announce lifted document: {tool_json}"
+        );
+        assert_eq!(gemini_req.messages[2].role, genai::chat::ChatRole::User);
+        let lifted_json = serde_json::to_string(&gemini_req.messages[2]).unwrap();
+        assert!(
+            lifted_json.contains(transcript_projection::TOOL_ATTACHMENT_MESSAGE_LABEL)
+                && lifted_json.contains("report.pdf")
+                && lifted_json.contains("application/pdf")
+                && lifted_json.contains("JVBERi0xLjQK"),
+            "lifted user message must carry data framing + PDF binary: {lifted_json}"
+        );
+
+        // 3. Image-only backward compatibility: keeps TOOL_IMAGE_MESSAGE_LABEL unchanged
+        let img_request = ChatRequest {
+            messages: vec![
+                doc_request.messages[0].clone(),
+                ChatMessage {
+                    role: Role::Tool,
+                    content: vec![ContentBlock::tool_result(
+                        "call_img",
+                        vec![
+                            ContentBlock::text("caption"),
+                            ContentBlock::image_base64("image/png", "iVBORw0KGgo="),
+                        ],
+                    )],
+                },
+            ],
+            ..doc_request
+        };
+        let gemini_img = super::to_genai_request_with_controls(
+            &img_request,
+            Some(AdapterKind::Gemini),
+            Some("gemini"),
+            &Default::default(),
+        )
+        .expect("gemini image request builds");
+        assert_eq!(gemini_img.messages.len(), 3);
+        let img_lifted_json = serde_json::to_string(&gemini_img.messages[2]).unwrap();
+        assert!(
+            img_lifted_json.contains(transcript_projection::TOOL_IMAGE_MESSAGE_LABEL),
+            "image-only tool results must preserve exact TOOL_IMAGE_MESSAGE_LABEL: {img_lifted_json}"
+        );
+    }
+
+    #[test]
+    fn tool_result_mixed_image_and_document_and_all_document_sources_on_genai() {
+        use crate::transcript_projection;
+        use awaken_agent_contract::agent::content::DocumentSource;
+
+        // 1. Same turn with two web_fetch results (one Image + one Document) coalesced
+        //    into one follow-up user attachment message on Gemini.
+        let mixed_req = ChatRequest {
+            model_binding: ModelBinding::parse("google", "gemini-2.5-pro", "gemini")
+                .expect("valid binding"),
+            inference: Default::default(),
+            messages: vec![
+                ChatMessage {
+                    role: Role::Assistant,
+                    content: vec![
+                        ContentBlock::tool_use("call_img", "web_fetch", serde_json::json!({})),
+                        ContentBlock::tool_use("call_pdf", "web_fetch", serde_json::json!({})),
+                    ],
+                },
+                ChatMessage {
+                    role: Role::Tool,
+                    content: vec![ContentBlock::tool_result(
+                        "call_img",
+                        vec![
+                            ContentBlock::text("png caption"),
+                            ContentBlock::image_base64("image/png", "iVBORw0KGgo="),
+                        ],
+                    )],
+                },
+                ChatMessage {
+                    role: Role::Tool,
+                    content: vec![ContentBlock::tool_result(
+                        "call_pdf",
+                        vec![
+                            ContentBlock::text("pdf caption"),
+                            ContentBlock::Document {
+                                source: DocumentSource::Base64 {
+                                    media_type: "application/pdf".into(),
+                                    data: "JVBERi0xLjQK".into(),
+                                },
+                                title: Some("spec.pdf".into()),
+                                context: None,
+                            },
+                        ],
+                    )],
+                },
+            ],
+            tools: Vec::new(),
+        };
+        let built = super::to_genai_request_with_controls(
+            &mixed_req,
+            Some(AdapterKind::Gemini),
+            Some("gemini"),
+            &Default::default(),
+        )
+        .expect("mixed image + document request builds");
+        // Assistant + coalesced Tool message + single lifted User message
+        assert_eq!(built.messages.len(), 3);
+        let tool_json = serde_json::to_string(&built.messages[1]).unwrap();
+        assert!(tool_json.contains(transcript_projection::TOOL_IMAGE_FOLLOWS_NOTE));
+        assert!(tool_json.contains(transcript_projection::TOOL_DOCUMENT_FOLLOWS_NOTE));
+        let user_json = serde_json::to_string(&built.messages[2]).unwrap();
+        assert!(user_json.contains(transcript_projection::TOOL_ATTACHMENT_MESSAGE_LABEL));
+        assert!(user_json.contains("iVBORw0KGgo="));
+        assert!(user_json.contains("JVBERi0xLjQK"));
+        assert!(user_json.contains("spec.pdf"));
+
+        // 2. Remaining DocumentSource variants in ToolResult on non-Anthropic path:
+        //    Text -> inline text part; Url -> binary URL part; unmaterialized File -> Err
+        let make_doc_req = |source: DocumentSource| ChatRequest {
+            messages: vec![
+                ChatMessage {
+                    role: Role::Assistant,
+                    content: vec![ContentBlock::tool_use(
+                        "c1",
+                        "web_fetch",
+                        serde_json::json!({}),
+                    )],
+                },
+                ChatMessage {
+                    role: Role::Tool,
+                    content: vec![ContentBlock::tool_result(
+                        "c1",
+                        vec![ContentBlock::Document {
+                            source,
+                            title: None,
+                            context: None,
+                        }],
+                    )],
+                },
+            ],
+            ..mixed_req.clone()
+        };
+
+        let text_doc = super::to_genai_request_with_controls(
+            &make_doc_req(DocumentSource::Text {
+                media_type: "text/plain".into(),
+                data: "inline doc text".into(),
+            }),
+            Some(AdapterKind::Gemini),
+            Some("gemini"),
+            &Default::default(),
+        )
+        .expect("Text document lifts cleanly");
+        assert!(
+            serde_json::to_string(&text_doc.messages[2])
+                .unwrap()
+                .contains("inline doc text")
+        );
+
+        let url_doc = super::to_genai_request_with_controls(
+            &make_doc_req(DocumentSource::Url {
+                url: "https://example.com/doc.pdf".into(),
+            }),
+            Some(AdapterKind::Gemini),
+            Some("gemini"),
+            &Default::default(),
+        )
+        .expect("Url document lifts cleanly");
+        assert!(
+            serde_json::to_string(&url_doc.messages[2])
+                .unwrap()
+                .contains("https://example.com/doc.pdf")
+        );
+
+        let file_err = super::to_genai_request_with_controls(
+            &make_doc_req(DocumentSource::File {
+                file_id: "res:unmaterialized".into(),
+            }),
+            Some(AdapterKind::Gemini),
+            Some("gemini"),
+            &Default::default(),
+        )
+        .expect_err("unmaterialized File in ToolResult must fail closed");
+        assert!(file_err.to_string().contains("res:unmaterialized"));
     }
 }

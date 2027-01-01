@@ -57,6 +57,7 @@ awaken-coordinator-client.workspace = true
 awaken-dispatch = { workspace = true, features = ["test-support"] }
 awaken-lease-testkit.workspace = true
 awaken-store-inmem.workspace = true
+proptest.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "test-util"] }
 
 [lints]

@@ -3,7 +3,7 @@
 // @formal reason: cannot attest the executable Runtime floor.
 import { text as uiText, useTranslationUpdates } from "../../i18n";
 import { Check, TriangleAlert } from "@awaken/ui/icons";
-import { InlineNotice, Button } from "@awaken/ui";
+import { Button, InlineNotice } from "@awaken/ui/core";
 import type { AgentConfig, RuntimeCap } from "../../lib/api/types";
 import { isAcpModelSelection } from "../../lib/agent-model-selection";
 import {

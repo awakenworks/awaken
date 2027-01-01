@@ -518,7 +518,7 @@ class ClaimedCommitSelectionTests(unittest.TestCase):
             block = self.table.split('id = "' + row + '"', 1)[1].split('[[', 1)[0]
             for case in cases:
                 self.assertIn('--require-case=' + case, block)
-        observations = [p for p in phases if p.package == 'awaken-dispatch'
+        observations = [p for p in phases if p.package == 'awaken-dispatch-store'
                         and p.selector == 'backend_parity']
         self.assertEqual(len(observations), 1)
         self.assertIn('--require-case=postgres_exact_physical_execution_observations_use_the_original_store_clock', observations[0].arguments)

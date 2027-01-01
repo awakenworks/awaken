@@ -194,10 +194,13 @@ impl ConfigPlaneManagedAgentRepository {
             else {
                 continue;
             };
-            let agent = self.project_current(publications, versioned).await?;
-            if !params.include_archived && agent.archived_at.is_some() {
+            // Filter-Before-Project typestate: archived records are excluded at
+            // the metadata boundary before any fallible wire projection runs.
+            let Some(visible) = VisibleManagedRevision::admit(versioned, params.include_archived)
+            else {
                 continue;
-            }
+            };
+            let agent = self.project_visible(publications, visible).await?;
             if params
                 .created_at_gte
                 .as_deref()
@@ -212,6 +215,15 @@ impl ConfigPlaneManagedAgentRepository {
             agents.push(agent);
         }
         Ok(agents)
+    }
+
+    async fn project_visible(
+        &self,
+        publications: &ManagedAgentPublications,
+        visible: VisibleManagedRevision,
+    ) -> Result<Agent, ManagedAgentError> {
+        self.project_current(publications, visible.into_inner())
+            .await
     }
 
     async fn project_current(
@@ -1012,6 +1024,24 @@ impl ManagedAgentRepository for ConfigPlaneManagedAgentRepository {
     }
 }
 
+/// Zero-cost Filter-Before-Project typestate token proving a revision passed
+/// archive visibility admission before entering fallible wire projection.
+#[derive(Debug, Clone)]
+pub(crate) struct VisibleManagedRevision(AgentConfigRevision);
+
+impl VisibleManagedRevision {
+    pub(crate) fn admit(revision: AgentConfigRevision, include_archived: bool) -> Option<Self> {
+        if !include_archived && revision.config.archived_at.is_some() {
+            return None;
+        }
+        Some(Self(revision))
+    }
+
+    pub(crate) fn into_inner(self) -> AgentConfigRevision {
+        self.0
+    }
+}
+
 /// Project a bounded, already-admitted native catalog entry with the existing
 /// Managed mapper, including its exact immutable published model resolution.
 pub(crate) fn project_catalog_entry(
@@ -1030,24 +1060,26 @@ fn project_revision_with_publication(
     clock: &dyn WallClock,
     projector: &dyn awaken_executable_agent_contract::PublishedModelReferenceProjector,
 ) -> Result<Agent, ManagedAgentError> {
-    if let Some(publication) = publication
-        && publication.source_revision == revision.revision
-        && matches!(
-            &revision.config.model_binding,
-            ModelSelection::Auto | ModelSelection::Profile { .. }
-        )
-    {
-        let candidate = &publication.snapshot.resolved_spec.model_binding;
-        revision.config.model_binding =
-            match awaken_executable_agent_contract::project_published_model_reference(
-                candidate, projector,
-            )
-            .map_err(|error| ManagedAgentError::Storage(error.to_string()))?
+    use awaken_executable_agent_contract::ManagedProjectionPolicy;
+    match revision.config.model_binding.managed_projection_policy() {
+        ManagedProjectionPolicy::RequiresPublication => {
+            if let Some(publication) = publication
+                && publication.source_revision == revision.revision
             {
-                Some(reference) => parse_managed_model_id(&reference)
-                    .map_err(|error| ManagedAgentError::Storage(error.to_string()))?,
-                None => ModelSelection::Pinned(candidate.binding().clone()),
-            };
+                let candidate = &publication.snapshot.resolved_spec.model_binding;
+                revision.config.model_binding =
+                    match awaken_executable_agent_contract::project_published_model_reference(
+                        candidate, projector,
+                    )
+                    .map_err(|error| ManagedAgentError::Storage(error.to_string()))?
+                    {
+                        Some(reference) => parse_managed_model_id(&reference)
+                            .map_err(|error| ManagedAgentError::Storage(error.to_string()))?,
+                        None => ModelSelection::Pinned(candidate.binding().clone()),
+                    };
+            }
+        }
+        ManagedProjectionPolicy::Direct => {}
     }
     project(revision, clock)
 }

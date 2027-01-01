@@ -407,10 +407,7 @@ impl SessionRealizations {
                 ),
                 SessionEnvironmentEvent::RenewRealization,
             )?;
-            let current = session
-                .realization
-                .clone()
-                .ok_or(SessionRealizationControlFailure::StaleOwnership)?;
+            let (current, is_terminal) = self.admit_terminal_cleanup_renewal(session.snapshot())?;
             if command.requested_expires_at_unix_ms <= current.expires_at_unix_ms {
                 if !commit
                     .validate(&session.session_id, session.revision)
@@ -439,10 +436,11 @@ impl SessionRealizations {
                 .await
             {
                 Ok(commit) => {
-                    return commit
-                        .into_session()
-                        .realization
-                        .ok_or(SessionRealizationControlFailure::NotReady);
+                    return self.finish_committed_renewal(
+                        &command.session_id,
+                        commit.into_session().realization,
+                        is_terminal,
+                    );
                 }
                 // The existing bounded loop owns every retry; exhaustion
                 // returns the same Conflict below, without a second last-row path.
@@ -914,9 +912,11 @@ impl SessionRealizations {
                     .finish_drain(generation.generation())
                     .map_err(unavailable)?;
             }
+            let cursor = self.queries.runtime_cursor(&session).await;
+            let cursor = cursor.map_err(unavailable)?;
             let initial_ready = session
                 .activity()
-                .realization_ready(self.clock.now_ms())
+                .realization_ready_at(self.clock.now_ms(), cursor)
                 .map_err(unavailable)?;
             let ready_fact = initial_ready.then(|| {
                 ManagedLifecycleFact::initial_idle(

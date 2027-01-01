@@ -362,6 +362,113 @@ fn append_current_tail(
                  scope_id, private_binding_key, sort_created_at_ms, session_id) \
              WHERE private_binding_key IS NOT NULL",
     )?);
+    migrations.push(Migration::new(
+        catalog_version + 1,
+        "index Session catalog last-update order and owner filters for client-session pagination",
+        "ALTER TABLE {prefix}_session_catalog \
+             ADD COLUMN sort_updated_at_ms BIGINT NOT NULL DEFAULT 0; \
+         ALTER TABLE {prefix}_session_catalog \
+             ADD COLUMN owner_user_id TEXT; \
+         ALTER TABLE {prefix}_session_catalog \
+             ADD COLUMN owner_tenant_id TEXT; \
+         CREATE INDEX {prefix}_session_catalog_scope_updated_idx \
+             ON {prefix}_session_catalog (scope_id, sort_updated_at_ms, session_id); \
+         CREATE INDEX {prefix}_session_catalog_scope_owner_user_updated_idx \
+             ON {prefix}_session_catalog (scope_id, owner_user_id, sort_updated_at_ms, session_id) \
+             WHERE owner_user_id IS NOT NULL; \
+         CREATE INDEX {prefix}_session_catalog_scope_owner_tenant_updated_idx \
+             ON {prefix}_session_catalog (scope_id, owner_tenant_id, sort_updated_at_ms, session_id) \
+             WHERE owner_tenant_id IS NOT NULL",
+    )?);
+    migrations.push(Migration::new(
+        catalog_version + 2,
+        "materialize Session environment_phase column and covering index for O(log N) phase counts",
+        "ALTER TABLE {prefix}_session \
+             ADD COLUMN environment_phase TEXT NOT NULL DEFAULT 'unmaterialized' \
+             CHECK (environment_phase IN (\
+                 'unmaterialized', 'resident', 'suspending', 'hibernated', 'restoring'\
+             )); \
+         CREATE INDEX {prefix}_session_environment_phase_idx \
+             ON {prefix}_session (environment_phase, session_id)",
+    )?);
+    migrations.push(Migration::new(
+        catalog_version + 3,
+        "prune historical monotonic lease-renewal idempotency receipts to latest per Session",
+        "CREATE TABLE {prefix}_session_idempotency_latest_rev (\
+             session_id TEXT PRIMARY KEY, \
+             max_rev BIGINT NOT NULL); \
+         INSERT INTO {prefix}_session_idempotency_latest_rev (session_id, max_rev) \
+         SELECT session_id, MAX(committed_revision) \
+         FROM {prefix}_session_idempotency \
+         WHERE idempotency_key >= 'session:renew-session-realization-lease:' \
+           AND idempotency_key < 'session:renew-session-realization-lease;' \
+         GROUP BY session_id; \
+         CREATE TABLE {prefix}_session_idempotency_latest_keep (\
+             session_id TEXT PRIMARY KEY, \
+             max_key TEXT NOT NULL); \
+         INSERT INTO {prefix}_session_idempotency_latest_keep (session_id, max_key) \
+         SELECT t.session_id, MAX(t.idempotency_key) \
+         FROM {prefix}_session_idempotency AS t \
+         INNER JOIN {prefix}_session_idempotency_latest_rev AS r \
+           ON t.session_id = r.session_id \
+          AND t.committed_revision = r.max_rev \
+         WHERE t.idempotency_key >= 'session:renew-session-realization-lease:' \
+           AND t.idempotency_key < 'session:renew-session-realization-lease;' \
+         GROUP BY t.session_id; \
+         DELETE FROM {prefix}_session_idempotency \
+         WHERE idempotency_key >= 'session:renew-session-realization-lease:' \
+           AND idempotency_key < 'session:renew-session-realization-lease;' \
+           AND NOT EXISTS ( \
+               SELECT 1 \
+               FROM {prefix}_session_idempotency_latest_keep AS keep \
+               WHERE keep.session_id = {prefix}_session_idempotency.session_id \
+                 AND keep.max_key = {prefix}_session_idempotency.idempotency_key \
+           ); \
+         DROP TABLE {prefix}_session_idempotency_latest_keep; \
+         DROP TABLE {prefix}_session_idempotency_latest_rev",
+    )?);
+    if dialect == awaken_scoped_migration::Dialect::Postgres {
+        migrations.push(Migration::new(
+            catalog_version + 4,
+            "add operational lookup indexes for lease prefix prune, replay points, extraction recovery, and realization owner",
+            "CREATE INDEX {prefix}_session_idempotency_prefix_idx \
+                 ON {prefix}_session_idempotency (session_id, idempotency_key text_pattern_ops); \
+             CREATE INDEX {prefix}_session_idempotency_noop_idx \
+                 ON {prefix}_session_idempotency (session_id) \
+                 WHERE receipt_kind = 'event_no_op'; \
+             CREATE INDEX {prefix}_session_creation_intent_active_idx \
+                 ON {prefix}_session_creation_intent (lease_expires_at_unix_ms, session_id) \
+                 WHERE phase IN ('preparing', 'aborting'); \
+             CREATE INDEX {prefix}_memory_extraction_recoverable_idx \
+                 ON {prefix}_memory_extraction (status, created_at, intent_id); \
+             CREATE INDEX {prefix}_session_realization_owner_idx \
+                 ON {prefix}_session (\
+                     (CASE WHEN aggregate_json IS JSON OBJECT THEN \
+                         COALESCE(\
+                             aggregate_json::jsonb #>> '{{aggregate,realization,owner}}', \
+                             aggregate_json::jsonb #>> '{{realization,owner}}'\
+                         ) \
+                     END), \
+                     session_id\
+                 ) \
+                 WHERE (CASE WHEN aggregate_json IS JSON OBJECT THEN \
+                     COALESCE(\
+                         aggregate_json::jsonb #>> '{{aggregate,realization,owner}}', \
+                         aggregate_json::jsonb #>> '{{realization,owner}}'\
+                     ) \
+                 END) IS NOT NULL",
+        )?);
+    } else {
+        migrations.push(Migration::new(
+            catalog_version + 4,
+            "add operational lookup indexes for creation intent and extraction recovery",
+            "CREATE INDEX {prefix}_session_creation_intent_active_idx \
+                 ON {prefix}_session_creation_intent (lease_expires_at_unix_ms, session_id) \
+                 WHERE phase IN ('preparing', 'aborting'); \
+             CREATE INDEX {prefix}_memory_extraction_recoverable_idx \
+                 ON {prefix}_memory_extraction (status, created_at, intent_id)",
+        )?);
+    }
     MigrationBundle::new(bundle.bundle_id(), migrations)
 }
 
@@ -395,7 +502,7 @@ mod tests {
                 .iter()
                 .map(awaken_scoped_migration::Migration::version)
                 .collect::<Vec<_>>(),
-            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
         );
         let sql = bundle.migrations()[0].sql_for(awaken_scoped_migration::Dialect::Sqlite);
         for retired in [
@@ -589,7 +696,7 @@ mod tests {
         );
         assert_eq!(
             original.complete.migrations().last().unwrap().version(),
-            31,
+            35,
             "E2"
         );
         let compacted_receipts = BTreeMap::from([
@@ -612,7 +719,7 @@ mod tests {
         );
         assert_eq!(
             compacted.complete.migrations().last().unwrap().version(),
-            29,
+            33,
             "E3"
         );
         // H1-H3/E7: release metadata and live PostgreSQL select the same

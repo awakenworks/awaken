@@ -1471,7 +1471,7 @@ def self_test() -> int:
     # must declare its executable. For each gate/tool pair: present -> permit;
     # absent -> refuse by name before compilation or test execution begins.
     required_consumers = {
-        "cargo-llvm-cov": ("e2e",),
+        "cargo-llvm-cov": ("rust", "e2e"),
         "cargo-nextest": ("rust", "formal", "reliability", "postgres",
                           "kubernetes", "k3d", "sandbox"),
     }
@@ -1646,6 +1646,7 @@ def self_test() -> int:
     problems.extend(_third_outcome_problems())
     problems.extend(_host_resource_problems())
     problems.extend(_bootstrap_problems(manifest))
+    problems.extend(_pull_images_problems())
 
     if problems:
         print("gate_tools self-test:", file=sys.stderr)
@@ -1657,6 +1658,147 @@ def self_test() -> int:
         f"method they state or are absent with a named skip"
     )
     return 0
+
+
+def command_pull_images(
+    manifest: dict,
+    gate: str,
+    *,
+    timeout_seconds: int = 600,
+    max_attempts: int = 2,
+) -> int:
+    """Pre-pull absent digest-pinned required container images for a gate.
+
+    Leaves `require` purely read-only while ensuring fresh runners or pruned
+    Docker caches explicitly pull pinned `@sha256:` base images before tests run.
+    Returns 0 when all images are present (or engine is unavailable so `require`
+    can report the canonical engine failure), and 75 on pull failure.
+    """
+    required = [
+        tool
+        for tool in manifest["tools"]
+        if gate in tool.get("gates", [])
+        and tool.get("locate") == "container-image"
+        and tool.get("requirement") == "required"
+    ]
+    if not required:
+        return 0
+    engine = _on_path("docker") or _on_path("podman")
+    if engine is None:
+        return 0
+    for tool in required:
+        reference = tool["name"]
+        override = tool.get("env_override")
+        if override and os.environ.get(override):
+            reference = expand(os.environ[override])
+        status = _image_status(reference)
+        if status.usable or status.status == "undecidable":
+            continue
+        if "@sha256:" not in reference:
+            print(
+                f"ERROR: refusing to auto-pull unpinned container image {reference!r} "
+                f"(must pin @sha256: digest)",
+                file=sys.stderr,
+            )
+            return 75
+        pulled = False
+        last_error = ""
+        for attempt in range(1, max_attempts + 1):
+            print(f"-> pre-pulling required image ({attempt}/{max_attempts}): {reference}")
+            try:
+                result = subprocess.run(
+                    [engine, "pull", reference],
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout_seconds,
+                )
+            except subprocess.TimeoutExpired:
+                last_error = f"{engine} pull timed out after {timeout_seconds}s"
+                continue
+            except (OSError, subprocess.SubprocessError) as error:
+                last_error = str(error)
+                continue
+            if result.returncode == 0:
+                pulled = True
+                break
+            lines = (result.stderr or result.stdout or "").strip().splitlines()
+            last_error = lines[-1] if lines else f"exit {result.returncode}"
+        if not pulled:
+            print(
+                f"ERROR: failed to pre-pull required container image {reference}: {last_error}",
+                file=sys.stderr,
+            )
+            print(f"    fix: {engine} pull {reference}", file=sys.stderr)
+            return 75
+    return 0
+
+
+def _pull_images_problems() -> list[str]:
+    """Decision table for explicit pinned-digest container image pre-pull."""
+    from unittest.mock import patch  # noqa: PLC0415 - self-test only
+
+    problems: list[str] = []
+    pinned = "docker.io/library/ubuntu:24.04@sha256:" + "a" * 64
+    fixture = {
+        "tools": [
+            {
+                "name": pinned,
+                "locate": "container-image",
+                "gates": ["sandbox"],
+                "requirement": "required",
+                "install": f"docker pull {pinned}",
+            }
+        ]
+    }
+    # P1: already cached -> 0 pulls, exit 0.
+    with patch(__name__ + "._on_path", return_value="/usr/bin/docker"), \
+            patch(__name__ + "._image_status", return_value=Found("present", pinned)), \
+            patch(__name__ + ".subprocess.run") as runner:
+        code = _quiet(lambda: command_pull_images(fixture, "sandbox"))
+        if code != 0 or runner.called:
+            problems.append("P1 cached required image must not invoke docker pull")
+    # P2: absent pinned image -> retries once on transient failure, succeeds on attempt 2.
+    with patch(__name__ + "._on_path", return_value="/usr/bin/docker"), \
+            patch(__name__ + "._image_status", return_value=Found("absent")), \
+            patch(
+                __name__ + ".subprocess.run",
+                side_effect=[
+                    subprocess.CompletedProcess(["docker", "pull", pinned], 1, "", "tls timeout"),
+                    subprocess.CompletedProcess(["docker", "pull", pinned], 0, "Pulled", ""),
+                ],
+            ) as runner:
+        code = _quiet(lambda: command_pull_images(fixture, "sandbox", max_attempts=2))
+        if code != 0 or runner.call_count != 2:
+            problems.append("P2 absent pinned image must retry transient pull error and succeed")
+    # P3: persistent pull failure -> exit 75 (environmental refusal, never disguised).
+    with patch(__name__ + "._on_path", return_value="/usr/bin/docker"), \
+            patch(__name__ + "._image_status", return_value=Found("absent")), \
+            patch(
+                __name__ + ".subprocess.run",
+                return_value=subprocess.CompletedProcess(["docker", "pull", pinned], 1, "", "denied"),
+            ):
+        code = _quiet(lambda: command_pull_images(fixture, "sandbox", max_attempts=1))
+        if code != 75:
+            problems.append(f"P3 failed pull returned {code}, expected 75")
+    # P4: unpinned mutable tag -> refused with exit 75 without invoking pull.
+    unpinned_fixture = {
+        "tools": [
+            {
+                "name": "docker.io/library/ubuntu:24.04",
+                "locate": "container-image",
+                "gates": ["sandbox"],
+                "requirement": "required",
+                "install": "docker pull ubuntu:24.04",
+            }
+        ]
+    }
+    with patch(__name__ + "._on_path", return_value="/usr/bin/docker"), \
+            patch(__name__ + "._image_status", return_value=Found("absent")), \
+            patch(__name__ + ".subprocess.run") as runner:
+        code = _quiet(lambda: command_pull_images(unpinned_fixture, "sandbox"))
+        if code != 75 or runner.called:
+            problems.append("P4 unpinned container image must be refused without pulling")
+    return problems
 
 
 def main(argv: list[str]) -> int:
@@ -1700,6 +1842,8 @@ def main(argv: list[str]) -> int:
         return command_locate(manifest, arguments.name or "")
     if action == "require":
         return command_require(manifest, arguments.gate or arguments.name or "")
+    if action == "pull-images":
+        return command_pull_images(manifest, arguments.gate or arguments.name or "")
     if action == "solver-status":
         return command_solver_status(manifest, arguments.name or "")
     if action == "disk":

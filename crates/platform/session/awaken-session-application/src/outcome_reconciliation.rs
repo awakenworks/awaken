@@ -87,6 +87,9 @@ impl SessionOutcomeReconciliation {
             ..Default::default()
         };
         for candidate in &candidates.sessions {
+            if !candidate.interests.outcomes {
+                continue;
+            }
             let session = match self.mutations.repository().get(&candidate.session_id).await {
                 Ok(session) => session,
                 Err(awaken_session_contract::SessionRepositoryError::NotFound) => continue,

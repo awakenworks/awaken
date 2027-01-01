@@ -1,7 +1,7 @@
 // @formal surface requirement=control.admin_publication.audited_publication
 // @formal reason: This panel gathers an explicit publish-and-run intent for the original controller.
 import { ArrowRight, Check, Circle, Info } from "@awaken/ui/icons";
-import { InlineNotice, Button, Card } from "@awaken/ui";
+import { Button, Card, InlineNotice } from "@awaken/ui/core";
 import { text as uiText, useTranslationUpdates } from "../../i18n";
 import type { AgentConfig } from "../../lib/api/types";
 import { outcomeDraftComplete } from "../../lib/session-outcome";

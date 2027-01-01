@@ -83,6 +83,19 @@ commit-checks:
             tags: [read-only]
             run: python3 scripts/ci/check_file_limits.py --staged
 
+    - name: read-only-phase-1b
+      group:
+        parallel: true
+        jobs:
+          # 4. Monorepo git-hosted dependency pins & pnpm allowBuilds consistency.
+          - name: git-dep-pins
+            tags: [read-only]
+            run: python3 scripts/ci/check_git_dep_pins.py
+          # 5. Ban PID-only temp_dir paths that collide across restarts / Windows PID reuse.
+          - name: tempdir-hygiene
+            tags: [read-only]
+            run: python3 scripts/ci/check_tempdir_hygiene.py
+
     # The required-run reader judges nextest's own list JSON and JUnit report;
     # its self-tests use small fixture reports and build nothing.
     - name: nextest-evidence
@@ -494,7 +507,7 @@ commit-checks:
       glob: "{Cargo.toml,Cargo.lock,deny.toml,crates/**/Cargo.toml}"
       # Fold to one shell command: Windows' hook launcher cannot carry the
       # nested double-quoted, multiline `sh -c` body intact.
-      run: if command -v cargo-deny >/dev/null 2>&1; then cargo-deny --exclude-dev --log-level error check --disable-fetch -D unused-wrapper bans sources; else echo 'cargo-deny not installed; skipping dependency-direction check (cargo install cargo-deny)'; fi
+      run: if command -v cargo-deny >/dev/null 2>&1; then cargo-deny --exclude-dev --log-level error check --disable-fetch -D unused-wrapper bans sources && cargo-deny --log-level error check --disable-fetch licenses; else echo 'cargo-deny not installed; skipping dependency-direction check (cargo install cargo-deny)'; fi
 
 
 commit-msg:

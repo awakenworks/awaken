@@ -96,6 +96,141 @@ async fn original_guard_handoff_refuses_unproved_source_or_restore_authority() {
 }
 
 #[tokio::test]
+async fn acquire_pod_cleanup_gate_retries_kubelet_status_churn_409_and_keeps_fail_closed_invariants()
+ {
+    // T3 formal cause-effect table for acquire_pod_cleanup_gate_with_authorization:
+    //   K1: 1..=3 consecutive RV 409 Conflicts (kubelet status churn) -> fresh GET + CAS converges.
+    //   K2: 4 consecutive RV 409 Conflicts (exhausts bounded retries) -> bounded Err, never loops.
+    //   K3: 409 followed by Pod deletion winning (DeletingBeforeGate) -> fails closed immediately.
+    //   K4: 409 followed by Pod UID replacement (StaleUid) -> fails closed immediately.
+    for conflicts in [1usize, 2, 3] {
+        let (runtime, state, _, _, server) = fixture(0, false).await;
+        let authorization = awaken_sandbox_container::test_support::disposal_authorization(
+            &pc::SandboxEffectFence::new("cleanup", "owner", "boot", 1, u64::MAX - 1).unwrap(),
+        );
+        let authority = EffectAuthority::new(authorization.effect_fence());
+        let admit = || {
+            pc::with_current_sandbox_effect(authorization.effect_fence(), &authority, |_| Ok(()))
+                .map_err(backend)
+        };
+        let requested = continuation::PodCleanupAuthorization::Aggregate(authorization.clone());
+        let observed = state.lock().unwrap().pod.clone().unwrap();
+        state.lock().unwrap().acquire_conflicts = conflicts;
+
+        let pending = continuation::acquire_pod_cleanup_gate_with_authorization(
+            &runtime.pods(),
+            &observed,
+            "pod-uid",
+            &requested,
+            &admit,
+        )
+        .await
+        .unwrap_or_else(|err| panic!("K1 ({conflicts} conflicts) must converge: {err}"));
+
+        assert_eq!(pending.pod.metadata.uid.as_deref(), Some("pod-uid"));
+        assert!(continuation::pod_cleanup_gate_held(&pending.pod));
+        assert_eq!(
+            state
+                .lock()
+                .unwrap()
+                .writes
+                .iter()
+                .filter(|w| w.as_str() == "PUT pods")
+                .count(),
+            1,
+            "K1 ({conflicts} conflicts) commits exactly once"
+        );
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
+    }
+
+    // K2: 4 consecutive 409s exhaust the bounded CAS attempts cleanly.
+    {
+        let (runtime, state, _, _, server) = fixture(0, false).await;
+        let authorization = awaken_sandbox_container::test_support::disposal_authorization(
+            &pc::SandboxEffectFence::new("cleanup", "owner", "boot", 1, u64::MAX - 1).unwrap(),
+        );
+        let authority = EffectAuthority::new(authorization.effect_fence());
+        let admit = || {
+            pc::with_current_sandbox_effect(authorization.effect_fence(), &authority, |_| Ok(()))
+                .map_err(backend)
+        };
+        let requested = continuation::PodCleanupAuthorization::Aggregate(authorization.clone());
+        let observed = state.lock().unwrap().pod.clone().unwrap();
+        state.lock().unwrap().acquire_conflicts = 4;
+
+        let err = continuation::acquire_pod_cleanup_gate_with_authorization(
+            &runtime.pods(),
+            &observed,
+            "pod-uid",
+            &requested,
+            &admit,
+        )
+        .await
+        .expect_err("K2 must fail boundedly after exhausting retries");
+        assert!(err.to_string().contains("409") || err.to_string().contains("Conflict"));
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
+    }
+
+    // K3 & K4: stale observed RV causes 409, fresh GET exposes DeletingBeforeGate or StaleUid -> fail closed.
+    for row in ["deleting-before-gate", "stale-uid"] {
+        let (runtime, state, _, _, server) = fixture(0, false).await;
+        let authorization = awaken_sandbox_container::test_support::disposal_authorization(
+            &pc::SandboxEffectFence::new("cleanup", "owner", "boot", 1, u64::MAX - 1).unwrap(),
+        );
+        let authority = EffectAuthority::new(authorization.effect_fence());
+        let admit = || {
+            pc::with_current_sandbox_effect(authorization.effect_fence(), &authority, |_| Ok(()))
+                .map_err(backend)
+        };
+        let requested = continuation::PodCleanupAuthorization::Aggregate(authorization.clone());
+        let observed = state.lock().unwrap().pod.clone().unwrap();
+        {
+            let mut snapshot = state.lock().unwrap();
+            let pod = snapshot.pod.as_mut().unwrap();
+            pod.metadata.resource_version = Some("99".into());
+            match row {
+                "deleting-before-gate" => {
+                    pod.metadata.deletion_timestamp =
+                        Some(k8s_openapi::apimachinery::pkg::apis::meta::v1::Time(
+                            k8s_openapi::jiff::Timestamp::UNIX_EPOCH,
+                        ));
+                }
+                "stale-uid" => {
+                    pod.metadata.uid = Some("replacement-pod-uid".into());
+                }
+                _ => unreachable!(),
+            }
+        }
+        let err = continuation::acquire_pod_cleanup_gate_with_authorization(
+            &runtime.pods(),
+            &observed,
+            "pod-uid",
+            &requested,
+            &admit,
+        )
+        .await
+        .expect_err("K3/K4 must fail closed on fresh GET");
+        let message = err.to_string();
+        if row == "deleting-before-gate" {
+            assert!(
+                message.contains("deletion won before continuation cleanup gate"),
+                "{message}"
+            );
+        } else {
+            assert!(
+                message.contains("incarnation changed before cleanup gate"),
+                "{message}"
+            );
+        }
+        assert!(state.lock().unwrap().writes.is_empty(), "{row}");
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
+    }
+}
+
+#[tokio::test]
 async fn terminal_pod_delete_retries_kubelet_status_churn_409_and_keeps_fail_closed_invariants() {
     // Cause-effect table for guarded terminal Pod DELETE (after cleanup gate acquisition):
     //   D1: 1..=3 consecutive RV 409 Conflicts on DELETE pods (kubelet status churn while

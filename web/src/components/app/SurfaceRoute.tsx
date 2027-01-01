@@ -2,7 +2,7 @@
 // @formal reason: Surface routing selects the visible workspace page; React routing remains outside Rust
 // @formal reason: proofs.
 import { text as uiText, useTranslationUpdates } from "../../i18n";
-import { Skeleton, Button, Card } from "@awaken/ui";
+import { Button, Card, Skeleton } from "@awaken/ui/core";
 
 import type { ReactNode } from "react";
 import { useNavigate, useParams } from "react-router";

@@ -130,13 +130,29 @@ async fn shared_pool_progress(capacity: u32) {
             writer.commit_operation(command).await
         }));
     }
+    // The group-commit sequencer coalesces concurrent commits onto a single
+    // capped writer connection, so `1..=capacity` writer PIDs block behind
+    // `blocker_pid` while every caller task awaits that shared lock.
     tokio::time::timeout(PROGRESS, async {
-        for pid in writer_pids {
-            wait_for_blocker(&observer, pid, blocker_pid).await;
+        loop {
+            let blocked: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM unnest($1::int4[]) AS pid WHERE $2 = ANY(pg_blocking_pids(pid)))",
+            )
+            .bind(&writer_pids)
+            .bind(blocker_pid)
+            .fetch_one(&observer)
+            .await
+            .unwrap();
+            if blocked {
+                break;
+            }
+            // awaken-allow(wait): polls PostgreSQL pg_blocking_pids until the capped writer reaches the held advisory lock.
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
-    .expect("all actual capped writer connections reached their Thread lock");
+    .expect("capped writer connection reached its Thread lock");
+    assert!(tasks.iter().all(|task| !task.is_finished()));
     assert!(pool.size() <= capacity);
     assert_commit_rows(&observer, 0).await;
     blocker.rollback().await.unwrap();

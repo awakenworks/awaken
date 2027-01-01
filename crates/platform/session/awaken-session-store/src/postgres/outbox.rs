@@ -245,11 +245,17 @@ impl LifecycleOutbox for PostgresManagedSessionRepository {
     }
 
     async fn complete_lifecycle(&self, fact_id: &str) -> Result<(), SessionRepositoryError> {
-        sqlx::query("DELETE FROM managed_lifecycle_outbox WHERE fact_id = $1")
+        let mut tx = self.pool.begin().await.map_err(storage)?;
+        sqlx::query("DELETE FROM managed_lifecycle_outbox_claim WHERE fact_id = $1")
             .bind(fact_id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(storage)?;
-        Ok(())
+        sqlx::query("DELETE FROM managed_lifecycle_outbox WHERE fact_id = $1")
+            .bind(fact_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(storage)?;
+        tx.commit().await.map_err(storage)
     }
 }

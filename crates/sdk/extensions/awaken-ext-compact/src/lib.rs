@@ -14,7 +14,9 @@ pub mod agent;
 pub mod backend;
 pub mod config;
 pub mod fold;
+pub mod micro_compact;
 pub mod plugin;
+mod tokens;
 
 pub use agent::{
     COMPACT_AGENT_ID, DEFAULT_COMPACT_INSTRUCTIONS, SUMMARIZE_PROMPT, default_compact_agent,
@@ -22,6 +24,7 @@ pub use agent::{
 pub use backend::{CompactArtifact, CompactBackend, CompactRequest};
 pub use config::CompactConfig;
 pub use fold::fold_point;
+pub use micro_compact::{MicroCompactConfig, MicroCompactPlan, plan_micro_compact};
 pub use plugin::{
     COMPACT_PLUGIN_ID, CompactAuxiliaryAgents, CompactPlugin,
     config_schema as compact_config_schema,

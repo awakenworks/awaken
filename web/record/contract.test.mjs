@@ -6,7 +6,7 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { SecretField } from "@awaken/ui";
+import { SecretField } from "@awaken/ui/core";
 import { REVIEW_SOURCE, verifyReviewSourceFiles } from "./support/review-source.mjs";
 import { LIVE_PROVIDER_STORIES, MARKETING_STORIES, PRODUCT_PROOFS, RECORDING_EDITION, recordingEvidence, storyLocale } from "./catalog.mjs";
 import { CAPTION_MAX_CPS, VIDEO_QUALITY_FLOOR, captionDuration, cursorMoveDuration, hasVisibleStreamGrowth, inspectVideoProbe, runtimeWaitCuts, videoProbeArgs } from "./support/video-quality.mjs";
@@ -1563,7 +1563,7 @@ test("the recording batch fails before its first frame when clean-install prereq
   assert.match(batch, /requireFromE2e\.resolve\("zod"\)/);
   const e2ePackage = JSON.parse(readFileSync(resolve(here, "../../e2e/package.json"), "utf8"));
   const e2eLock = JSON.parse(readFileSync(resolve(here, "../../e2e/package-lock.json"), "utf8"));
-  assert.equal(e2ePackage.dependencies.zod, "4.4.3");
+  assert.equal(e2ePackage.dependencies.zod, "4.6.7");
   assert.equal(e2eLock.packages[""].dependencies.zod, e2ePackage.dependencies.zod);
   assert.match(batch, /npm ci --prefix e2e/);
   assert.match(batch, /AWAKEN_RECORD_RELEASE_BINARY/);
@@ -1796,7 +1796,7 @@ test("shared write-only secrets preserve an accessible label/control contract", 
   // S2 a new secret renders a password input linked to its visible label.
   // Mode transitions belong to @awaken/ui's SecretField interaction tests.
   const source = readFileSync(resolve(here, "../src/components/ui/SecretField.tsx"), "utf8");
-  assert.match(source, /SecretField as SharedSecretField.*from "@awaken\/ui"/);
+  assert.match(source, /SecretField as SharedSecretField[\s\S]*from "@awaken\/ui\/core"/);
   assert.match(source, /<SharedSecretField \{\.\.\.props\} labels=/);
   const html = renderToStaticMarkup(createElement(SecretField, {
     label: "API key", hasStored: false, onChange() {},

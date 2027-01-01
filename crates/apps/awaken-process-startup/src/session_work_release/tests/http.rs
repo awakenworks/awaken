@@ -700,7 +700,7 @@ async fn live_postgres_http_cap_one_checkpoint_and_recovery_keep_exact_fences() 
         ));
         let mut connection = fixture.d.acquire().await.unwrap();
         assert_eq!(
-            awaken_dispatch::PostgresStreamCheckpointStore::get_on(
+            awaken_dispatch_store::PostgresStreamCheckpointStore::get_on(
                 &mut connection,
                 &entry.claim.run_id.0
             )

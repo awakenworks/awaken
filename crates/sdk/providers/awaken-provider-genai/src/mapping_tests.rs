@@ -700,6 +700,12 @@ fn maps_genai_tool_call_back_to_neutral() {
             serde_json::json!("42"),
             serde_json::json!("42"),
         ),
+        ("G4 empty", serde_json::json!(""), serde_json::json!("")),
+        (
+            "G4 whitespace",
+            serde_json::json!("   "),
+            serde_json::json!("   "),
+        ),
         (
             "G4 malformed",
             serde_json::json!("{broken"),
@@ -1067,4 +1073,99 @@ fn genai_stop_reasons_map_onto_neutral_stop_reasons() {
         .expect_err("S6: unclassified stop reason fails closed");
     assert_eq!(error.code(), "provider_error", "S6");
     assert!(error.is_retryable(), "S6");
+}
+
+#[test]
+fn anthropic_routes_pin_ephemeral_cache_breakpoints_on_stable_tool_and_system_prefixes() {
+    use awaken_runtime_contract::resolved::TOOL_SEARCH_ID;
+    use genai::chat::CacheControl;
+
+    let td = |id: &str| {
+        ToolDescriptor::pinned(
+            "test",
+            id,
+            format!("desc {id}"),
+            serde_json::json!({"type": "object"}),
+        )
+    };
+
+    // Deferred catalog with a newly revealed tool appended after `tool_search`,
+    // two leading static system prompts, and a trailing final-step system prompt.
+    let request = ChatRequest {
+        model_binding: binding("claude-sonnet-4-5"),
+        inference: Default::default(),
+        messages: vec![
+            ChatMessage {
+                role: Role::System,
+                content: vec![ContentBlock::text("You are an assistant.")],
+            },
+            ChatMessage {
+                role: Role::System,
+                content: vec![ContentBlock::text("On-demand tool names: create_issue.")],
+            },
+            ChatMessage {
+                role: Role::User,
+                content: vec![ContentBlock::text("help")],
+            },
+            ChatMessage {
+                role: Role::System,
+                content: vec![ContentBlock::text("This is the final inference step.")],
+            },
+        ],
+        tools: vec![td("read"), td(TOOL_SEARCH_ID), td("create_issue")],
+    };
+
+    let anthropic = to_genai_request_for_adapter(&request, AdapterKind::Anthropic).unwrap();
+    let tools = anthropic.tools.as_ref().unwrap();
+    // Breakpoint 1 stays pinned on `tool_search` (index 1), not the appended revealed tool.
+    assert_eq!(tools[0].cache_control, None);
+    assert_eq!(tools[1].cache_control, Some(CacheControl::Ephemeral));
+    assert_eq!(tools[2].cache_control, None);
+    // Breakpoint 2 sits on the last leading system prompt (index 1), never on the trailing final-step system prompt.
+    assert!(anthropic.messages[0].options.is_none());
+    assert_eq!(
+        anthropic.messages[1]
+            .options
+            .as_ref()
+            .and_then(|o| o.cache_control.clone()),
+        Some(CacheControl::Ephemeral)
+    );
+    assert!(anthropic.messages[2].options.is_none());
+    assert!(anthropic.messages[3].options.is_none());
+
+    // Eager-only catalog marks the last tool.
+    let eager_req = ChatRequest {
+        tools: vec![td("read"), td("write")],
+        ..request.clone()
+    };
+    let eager = to_genai_request_for_adapter(&eager_req, AdapterKind::Anthropic).unwrap();
+    let eager_tools = eager.tools.as_ref().unwrap();
+    assert_eq!(eager_tools[0].cache_control, None);
+    assert_eq!(eager_tools[1].cache_control, Some(CacheControl::Ephemeral));
+
+    // Non-Anthropic adapters do not receive Anthropic cache breakpoints.
+    let openai = to_genai_request_for_adapter(&request, AdapterKind::OpenAI).unwrap();
+    assert!(
+        openai
+            .tools
+            .as_ref()
+            .unwrap()
+            .iter()
+            .all(|tool| tool.cache_control.is_none())
+    );
+    assert!(openai.messages.iter().all(|msg| msg.options.is_none()));
+
+    // Requests with no tools and no leading system prompt (e.g. credential probe) stay untouched.
+    let probe = ChatRequest {
+        model_binding: binding("claude-sonnet-4-5"),
+        inference: Default::default(),
+        messages: vec![ChatMessage {
+            role: Role::User,
+            content: vec![ContentBlock::text("ping")],
+        }],
+        tools: Vec::new(),
+    };
+    let mapped_probe = to_genai_request_for_adapter(&probe, AdapterKind::Anthropic).unwrap();
+    assert!(mapped_probe.tools.is_none());
+    assert!(mapped_probe.messages[0].options.is_none());
 }

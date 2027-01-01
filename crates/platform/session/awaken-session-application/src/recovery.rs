@@ -15,7 +15,7 @@
 //! own roots and owns its decisions; this component orders the phases, counts
 //! what they settled or left retryable, and schedules the next cycle.
 
-mod backoff;
+pub(crate) mod backoff;
 mod lifecycle_supervisor;
 
 use std::sync::Arc;
@@ -42,6 +42,7 @@ pub struct SessionRecovery {
     work_assignments: Arc<crate::SessionWorkAssignments>,
     resource_reconciliation: Arc<crate::SessionResourceReconciliation>,
     continuations: Arc<crate::SessionContinuations>,
+    termination_commands: Arc<crate::SessionTerminationCommands>,
     realizations: Arc<crate::SessionRealizations>,
     event_batches: Arc<crate::SessionEventBatchCommands>,
     outcome_reconciliation: Arc<crate::SessionOutcomeReconciliation>,
@@ -57,6 +58,7 @@ pub(crate) struct SessionRecoveryCollaborators {
     pub(crate) work_assignments: Arc<crate::SessionWorkAssignments>,
     pub(crate) resource_reconciliation: Arc<crate::SessionResourceReconciliation>,
     pub(crate) continuations: Arc<crate::SessionContinuations>,
+    pub(crate) termination_commands: Arc<crate::SessionTerminationCommands>,
     pub(crate) realizations: Arc<crate::SessionRealizations>,
     pub(crate) event_batches: Arc<crate::SessionEventBatchCommands>,
     pub(crate) outcome_reconciliation: Arc<crate::SessionOutcomeReconciliation>,
@@ -97,7 +99,7 @@ impl PhaseReport {
             );
         }
         if !report.settled.is_empty() {
-            tracing::info!(
+            tracing::debug!(
                 reconciled_resources = report.settled.len(),
                 "reconciled durable Session Resource activations"
             );
@@ -126,7 +128,7 @@ impl PhaseReport {
             );
         }
         if !report.settled.is_empty() {
-            tracing::info!(
+            tracing::debug!(
                 reconciled_realizations = report.settled.len(),
                 "reconciled durable Session Runtime projections"
             );
@@ -148,7 +150,7 @@ impl PhaseReport {
             );
         }
         if report.settled != 0 {
-            tracing::info!(
+            tracing::debug!(
                 reconciled_event_batches = report.settled,
                 "reconciled durable Session Event batches"
             );
@@ -170,7 +172,7 @@ impl PhaseReport {
             );
         }
         if report.settled != 0 {
-            tracing::info!(
+            tracing::debug!(
                 reconciled_outcomes = report.settled,
                 "reconciled durable Thread Outcomes"
             );
@@ -193,6 +195,7 @@ impl SessionRecovery {
             work_assignments,
             resource_reconciliation,
             continuations,
+            termination_commands,
             realizations,
             event_batches,
             outcome_reconciliation,
@@ -206,6 +209,7 @@ impl SessionRecovery {
             work_assignments,
             resource_reconciliation,
             continuations,
+            termination_commands,
             realizations,
             event_batches,
             outcome_reconciliation,
@@ -292,6 +296,9 @@ impl SessionRecovery {
             .reconcile_environment_continuations_from(&candidates, self.clock.now_ms())
             .await;
         let continuations_elapsed = cycle_started.elapsed();
+        let retention = self
+            .reconcile_session_retention_from(&candidates, self.clock.now_ms())
+            .await;
         let realizations = PhaseReport::realizations(
             self.realizations
                 .reconcile_session_realizations_from(&candidates)
@@ -309,37 +316,101 @@ impl SessionRecovery {
         let outcomes =
             PhaseReport::outcomes(self.outcome_reconciliation.continue_from(&candidates).await);
         let outcomes_elapsed = cycle_started.elapsed();
-        let validation_failures = self
-            .publish_cutover_validation(event_batches.failures)
-            .await;
-        let phases = [resources, realizations, event_batches, outcomes];
+        let phases = [resources, retention, realizations, event_batches, outcomes];
+        let settled =
+            creation_intents.settled + phases.iter().map(|phase| phase.settled).sum::<usize>();
+        let validation_failures = if backoff::should_refresh_cutover_validation(
+            trigger,
+            settled,
+            event_batches.failures,
+            self.event_batch_cutover_validation.snapshot().is_some(),
+        ) {
+            self.publish_cutover_validation(event_batches.failures)
+                .await
+        } else {
+            0
+        };
         let retryable_failures = continuation_failures
             + validation_failures
             + creation_intents.failures
             + phases.iter().map(|phase| phase.failures).sum::<usize>();
-        tracing::info!(
-            pending_sessions = phases.iter().map(|phase| phase.pending).max().unwrap_or(0),
-            quarantined_sessions = phases
-                .iter()
-                .map(|phase| phase.quarantined)
-                .max()
-                .unwrap_or(0),
-            retryable_failures,
-            scan_ms = scan_elapsed.as_millis(),
-            resources_ms = (resources_elapsed - scan_elapsed).as_millis(),
-            continuations_ms = (continuations_elapsed - resources_elapsed).as_millis(),
-            realizations_ms = (realizations_elapsed - continuations_elapsed).as_millis(),
-            event_batches_ms = (event_batches_elapsed - realizations_elapsed).as_millis(),
-            outcomes_ms = (outcomes_elapsed - event_batches_elapsed).as_millis(),
-            validation_ms = (cycle_started.elapsed() - outcomes_elapsed).as_millis(),
-            elapsed_ms = cycle_started.elapsed().as_millis(),
-            "Session recovery scan completed"
-        );
+        let pending_sessions = phases.iter().map(|phase| phase.pending).max().unwrap_or(0);
+        let quarantined_sessions = phases
+            .iter()
+            .map(|phase| phase.quarantined)
+            .max()
+            .unwrap_or(0);
+        let elapsed = cycle_started.elapsed();
+        let scan_ms = scan_elapsed.as_millis();
+        let resources_ms = (resources_elapsed - scan_elapsed).as_millis();
+        let continuations_ms = (continuations_elapsed - resources_elapsed).as_millis();
+        let realizations_ms = (realizations_elapsed - continuations_elapsed).as_millis();
+        let event_batches_ms = (event_batches_elapsed - realizations_elapsed).as_millis();
+        let outcomes_ms = (outcomes_elapsed - event_batches_elapsed).as_millis();
+        let validation_ms = (elapsed - outcomes_elapsed).as_millis();
+        let elapsed_ms = elapsed.as_millis();
+        if quarantined_sessions > 0 {
+            tracing::error!(
+                pending_sessions,
+                quarantined_sessions,
+                retryable_failures,
+                settled,
+                scan_ms,
+                resources_ms,
+                continuations_ms,
+                realizations_ms,
+                event_batches_ms,
+                outcomes_ms,
+                validation_ms,
+                elapsed_ms,
+                "Session recovery scan completed with quarantined sessions"
+            );
+        } else if retryable_failures > 0 {
+            tracing::warn!(
+                pending_sessions,
+                quarantined_sessions,
+                retryable_failures,
+                settled,
+                scan_ms,
+                resources_ms,
+                continuations_ms,
+                realizations_ms,
+                event_batches_ms,
+                outcomes_ms,
+                validation_ms,
+                elapsed_ms,
+                "Session recovery scan completed with retryable failures"
+            );
+        } else if settled > 0 || elapsed >= std::time::Duration::from_secs(1) {
+            tracing::info!(
+                pending_sessions,
+                quarantined_sessions,
+                retryable_failures,
+                settled,
+                scan_ms,
+                resources_ms,
+                continuations_ms,
+                realizations_ms,
+                event_batches_ms,
+                outcomes_ms,
+                validation_ms,
+                elapsed_ms,
+                "Session recovery scan completed"
+            );
+        } else {
+            tracing::debug!(
+                pending_sessions,
+                quarantined_sessions,
+                retryable_failures,
+                settled,
+                elapsed_ms,
+                "Session recovery scan completed (idle)"
+            );
+        }
         SessionRecoveryCycle {
             retryable_failures,
-            settled: creation_intents.settled
-                + phases.iter().map(|phase| phase.settled).sum::<usize>(),
-            elapsed: cycle_started.elapsed(),
+            settled,
+            elapsed,
         }
     }
 
@@ -351,14 +422,28 @@ impl SessionRecovery {
             .await
         {
             Ok(snapshot) => {
-                tracing::info!(
-                    validation_generation = snapshot.generation,
-                    terminal_with_incomplete_event_batches =
-                        snapshot.terminal_with_incomplete_event_batches,
-                    event_batch_failures = snapshot.event_batch_failures,
-                    quarantined_sessions = snapshot.quarantined,
-                    "Session Event-batch cutover validation scan completed"
-                );
+                if snapshot.terminal_with_incomplete_event_batches > 0
+                    || snapshot.event_batch_failures > 0
+                    || snapshot.quarantined > 0
+                {
+                    tracing::warn!(
+                        validation_generation = snapshot.generation,
+                        terminal_with_incomplete_event_batches =
+                            snapshot.terminal_with_incomplete_event_batches,
+                        event_batch_failures = snapshot.event_batch_failures,
+                        quarantined_sessions = snapshot.quarantined,
+                        "Session Event-batch cutover validation scan found incomplete or quarantined sessions"
+                    );
+                } else {
+                    tracing::debug!(
+                        validation_generation = snapshot.generation,
+                        terminal_with_incomplete_event_batches =
+                            snapshot.terminal_with_incomplete_event_batches,
+                        event_batch_failures = snapshot.event_batch_failures,
+                        quarantined_sessions = snapshot.quarantined,
+                        "Session Event-batch cutover validation scan completed"
+                    );
+                }
                 0
             }
             Err(error) => {
@@ -369,6 +454,113 @@ impl SessionRecovery {
                 1
             }
         }
+    }
+
+    async fn reconcile_session_retention_from(
+        &self,
+        candidates: &crate::SessionRecoveryCandidates,
+        now_unix_ms: u64,
+    ) -> PhaseReport {
+        let mut report = PhaseReport::default();
+        for candidate in &candidates.sessions {
+            if candidate.interests.retention_archive {
+                report.pending += 1;
+                match self.repository.get(&candidate.session_id).await {
+                    Ok(session)
+                        if awaken_session_contract::session_retention_archive_due_at(
+                            &session,
+                            now_unix_ms,
+                        ) =>
+                    {
+                        match self
+                            .termination_commands
+                            .archive_session(candidate.session_id.as_str())
+                            .await
+                        {
+                            Ok(mutation) => {
+                                if mutation.transitioned() {
+                                    report.settled += 1;
+                                }
+                            }
+                            Err(
+                                crate::SessionPreparationError::Conflict
+                                | crate::SessionPreparationError::NotFound
+                                | crate::SessionPreparationError::Rejected(_)
+                                | crate::SessionPreparationError::Admission(_),
+                            ) => {
+                                // Concurrent Run activation or already archived/deleted.
+                            }
+                            Err(crate::SessionPreparationError::Unavailable(error)) => {
+                                report.failures += 1;
+                                tracing::warn!(
+                                    session = %candidate.session_id,
+                                    error = %error,
+                                    "Session per-Session idle-archive retention remains pending"
+                                );
+                            }
+                        }
+                    }
+                    Ok(_) | Err(awaken_session_contract::SessionRepositoryError::NotFound) => {}
+                    Err(error) => {
+                        report.failures += 1;
+                        tracing::warn!(
+                            session = %candidate.session_id,
+                            error = %error,
+                            "Session retention re-read failed before idle archive"
+                        );
+                    }
+                }
+            }
+            if candidate.interests.retention_delete {
+                report.pending += 1;
+                match self.repository.get(&candidate.session_id).await {
+                    Ok(session)
+                        if awaken_session_contract::session_retention_delete_due_at(
+                            &session,
+                            now_unix_ms,
+                        ) =>
+                    {
+                        match self
+                            .termination_commands
+                            .delete_session(crate::SessionDeleteCommand::new(
+                                candidate.session_id.clone(),
+                            ))
+                            .await
+                        {
+                            Ok(mutation) => {
+                                if mutation.transitioned() {
+                                    report.settled += 1;
+                                }
+                            }
+                            Err(
+                                crate::SessionPreparationError::Conflict
+                                | crate::SessionPreparationError::NotFound
+                                | crate::SessionPreparationError::Rejected(_)
+                                | crate::SessionPreparationError::Admission(_),
+                            ) => {}
+                            Err(crate::SessionPreparationError::Unavailable(error)) => {
+                                report.failures += 1;
+                                tracing::warn!(
+                                    session = %candidate.session_id,
+                                    error = %error,
+                                    "Session per-Session archived-delete retention remains pending"
+                                );
+                            }
+                        }
+                    }
+                    Ok(_) | Err(awaken_session_contract::SessionRepositoryError::NotFound) => {}
+                    Err(error) => {
+                        report.failures += 1;
+                        tracing::warn!(
+                            session = %candidate.session_id,
+                            error = %error,
+                            "Session retention re-read failed before archived delete"
+                        );
+                    }
+                }
+            }
+        }
+        report
     }
 
     /// Run the sole Session lifecycle supervisor for this application instance.

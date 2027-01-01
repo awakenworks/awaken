@@ -50,11 +50,14 @@ pub(super) fn validate_web_credential_requirement(
     match requirement {
         WebSearchCredentialRequirement::None => Ok(()),
         WebSearchCredentialRequirement::Exact(CredentialUsage::HttpHeader { name, .. })
+        | WebSearchCredentialRequirement::Optional(CredentialUsage::HttpHeader { name, .. })
             if !name.trim().is_empty() =>
         {
             Ok(())
         }
-        WebSearchCredentialRequirement::Exact(_) => Err(WebSearchRegistryError::InvalidDescriptor),
+        WebSearchCredentialRequirement::Exact(_) | WebSearchCredentialRequirement::Optional(_) => {
+            Err(WebSearchRegistryError::InvalidDescriptor)
+        }
     }
 }
 
@@ -70,13 +73,28 @@ impl WebSearchProviderRegistry {
     }
 
     pub fn builtins() -> Self {
+        Self::builtins_with_direct_fetch(Arc::new(AwakenDirectFetchProvider::new()))
+    }
+
+    /// Test-only builtins registry whose direct HTTP fetch provider permits
+    /// loopback targets so local mock-server integration tests can run.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn builtins_for_loopback_tests() -> Self {
+        Self::builtins_with_direct_fetch(Arc::new(AwakenDirectFetchProvider::unguarded_for_tests()))
+    }
+
+    fn builtins_with_direct_fetch(direct_fetch: Arc<dyn WebFetchProvider>) -> Self {
         let mut catalog = Self::try_new([
             Arc::new(DuckDuckGoProvider) as Arc<dyn WebSearchProvider>,
             Arc::new(BraveSearchProvider) as Arc<dyn WebSearchProvider>,
+            Arc::new(TavilySearchProvider) as Arc<dyn WebSearchProvider>,
+            Arc::new(BochaSearchProvider) as Arc<dyn WebSearchProvider>,
+            Arc::new(SerperSearchProvider) as Arc<dyn WebSearchProvider>,
+            Arc::new(SearxngSearchProvider) as Arc<dyn WebSearchProvider>,
         ])
         .expect("built-in web-search provider descriptors are unique and valid");
         catalog
-            .register_fetch(Arc::new(AwakenDirectFetchProvider))
+            .register_fetch(direct_fetch)
             .expect("built-in web-fetch provider descriptor is valid");
         catalog
             .register_server_search(openrouter_server_search_descriptor())
@@ -258,10 +276,19 @@ impl WebSearchProviderRegistry {
                 )
             })
             .collect::<Vec<_>>();
+        let auto_variant = (!host_variants.is_empty()).then(|| {
+            routing::auto_route_variant_schema(
+                "Auto (adaptive cross-model)",
+                routing::auto_search_options_schema(),
+                &host_variants,
+                true,
+            )
+        });
         route_plan_schema(
             "Web search",
             host_variants,
             self.server_search_providers.values().cloned().collect(),
+            auto_variant,
         )
     }
 
@@ -282,11 +309,20 @@ impl WebSearchProviderRegistry {
                     provider.options_schema,
                 )
             })
-            .collect();
+            .collect::<Vec<_>>();
+        let auto_variant = (!host_variants.is_empty()).then(|| {
+            routing::auto_route_variant_schema(
+                "Auto (adaptive cross-model)",
+                routing::auto_fetch_options_schema(),
+                &host_variants,
+                false,
+            )
+        });
         route_plan_schema(
             "Web fetch",
             host_variants,
             self.server_fetch_providers.values().cloned().collect(),
+            auto_variant,
         )
     }
 }

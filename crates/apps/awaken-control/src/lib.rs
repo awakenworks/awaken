@@ -30,6 +30,7 @@ pub use agent_governance::{
 pub mod admin_assistant;
 mod application_credentials;
 mod application_mcp_credentials;
+pub mod config_assist;
 pub use application_credentials::application_credentials_router;
 mod mcp_catalog;
 mod mcp_probe;
@@ -50,7 +51,17 @@ mod data_subject;
 mod managed_agents;
 pub mod model_discovery;
 pub mod model_publication;
+mod permission_config;
+pub mod permission_metrics;
 mod registration_supervisor;
+pub use permission_config::{
+    PermissionConfigService, ResolvedEvaluatorEndpoint, build_runtime_backends,
+    resolve_evaluator_endpoint,
+};
+pub use permission_metrics::{
+    PERMISSION_PROB_BUCKETS, PermissionMetricsStore, PermissionMetricsView,
+    ProbabilityHistogramView, shared_permission_metrics,
+};
 mod telemetry_policy;
 pub use telemetry_policy::{RepositoryTelemetryNarrowing, TelemetryPolicyService};
 pub mod webhook_authoring;
@@ -230,7 +241,9 @@ async fn durable_management_audit(
     if matches!(
         *request.method(),
         Method::GET | Method::HEAD | Method::OPTIONS
-    ) {
+    ) || (*request.method() == Method::POST
+        && request.uri().path() == "/v1/config/assist/suggest")
+    {
         return next.run(request).await;
     }
     let (parts, body) = request.into_parts();
@@ -353,6 +366,7 @@ pub struct ControlRouterInput {
     pub mcp_catalog: mcp_catalog::McpCatalogService,
     /// Workspace narrowing of the deployment content-capture ceiling.
     pub telemetry_policy: TelemetryPolicyService,
+    pub permission_config: PermissionConfigService,
     /// Authored inference profiles (admin aggregate).
     pub profiles: Arc<dyn InferenceProfileStore>,
     /// Authored webhook endpoints (admin aggregate).
@@ -389,6 +403,13 @@ pub struct ControlRouterInput {
     pub agent_governance: AgentGovernanceStores,
     /// Model selection used to publish or recover the reserved Console Assistant.
     pub assistant_model_selection: Option<awaken_agent_config::ModelSelection>,
+    /// Model publication resolver shared with stateless `POST /v1/config/assist/suggest`.
+    pub model_publication_resolver: Arc<dyn awaken_config_service::ModelPublicationResolver>,
+    /// Redacted workspace capability reader shared with stateless `POST /v1/config/assist/suggest`.
+    pub capability_reader: Arc<dyn awaken_admin_assistant::CapabilityReader>,
+    /// Extension-owned state-machine validator (when installed by platform plugins).
+    pub state_machine_validator:
+        Option<awaken_executable_agent_contract::capability::PluginConfigurationValidator>,
     /// The host's global tool descriptors, for `GET /v1/capabilities`.
     pub global_tools: Vec<ToolDescriptor>,
     /// The exact installable plugin catalog composed by the runtime host.
@@ -439,6 +460,8 @@ struct LiveControlCapabilities {
     local_iam: bool,
     model_supply: awaken_admin_config_api::ModelSupplyCapabilityView,
     managed_runtime_available: bool,
+    platform_workspace: String,
+    permission_config: PermissionConfigService,
 }
 
 impl awaken_admin_config_api::ConfigCapabilitiesSource for LiveControlCapabilities {
@@ -456,7 +479,21 @@ impl awaken_admin_config_api::ConfigCapabilitiesSource for LiveControlCapabiliti
                 managed_runtime: self.managed_runtime_available,
                 access_management: self.local_iam,
             },
+            permission:
+                awaken_runtime_contract::permission_evaluation::PermissionCapabilityView::default(),
         }
+    }
+
+    fn permission_resolver(
+        &self,
+    ) -> Option<(
+        String,
+        Arc<dyn awaken_admin_config_api::PermissionCapabilityResolver>,
+    )> {
+        Some((
+            self.platform_workspace.clone(),
+            Arc::new(self.permission_config.clone()),
+        ))
     }
 }
 
@@ -487,6 +524,7 @@ pub fn control_router(input: ControlRouterInput) -> Router {
         profiles,
         mcp_catalog,
         telemetry_policy,
+        permission_config,
         webhook_store,
         resource_store,
         probe,
@@ -501,6 +539,9 @@ pub fn control_router(input: ControlRouterInput) -> Router {
         plane,
         agent_governance,
         assistant_model_selection,
+        model_publication_resolver,
+        capability_reader,
+        state_machine_validator,
         global_tools,
         plugins,
         runtimes,
@@ -536,6 +577,8 @@ pub fn control_router(input: ControlRouterInput) -> Router {
             local_iam: iam.is_some(),
             model_supply,
             managed_runtime_available,
+            platform_workspace: platform_workspace.clone(),
+            permission_config: permission_config.clone(),
         });
     let admin = awaken_admin_config_api::admin_router_with_runtime_capabilities(
         AdminState {
@@ -581,6 +624,24 @@ pub fn control_router(input: ControlRouterInput) -> Router {
     // The config authoring plane (`/v1/config/agents/*`): the console authors the
     // rich `AgentConfig` here and `publish` compiles + installs it so sessions run it.
     let audit_plane = plane.management_audit_plane();
+    let state_machine_schema = plugins
+        .iter()
+        .find(|plugin| plugin.id == "state_machine")
+        .and_then(|plugin| plugin.config_schema.clone());
+    let assist_completer = Arc::new(config_assist::ControlAssistCompleter::new(
+        model_publication_resolver,
+        credentials.clone(),
+        secrets.clone(),
+        assistant_model_selection.clone(),
+        clock.clone(),
+    ));
+    let config_assist_router = config_assist::router(config_assist::ConfigAssistState::new(
+        assist_completer,
+        Some(capability_reader),
+        state_machine_validator,
+        state_machine_schema,
+        clock.clone(),
+    ));
     let assistant_lifecycle =
         crate::admin_assistant_lifecycle_router(plane.clone(), None, assistant_model_selection);
     let definition_plane = plane.clone();
@@ -628,12 +689,14 @@ pub fn control_router(input: ControlRouterInput) -> Router {
         .merge(application_credentials)
         .merge(mcp_catalog::router(mcp_catalog))
         .merge(telemetry_policy::router(telemetry_policy))
+        .merge(permission_config::router(permission_config))
         .merge(vault_router(vault_state))
         .merge(user_profiles)
         .merge(user_profile_consent)
         .merge(user_profile_erasure)
         .merge(agents)
         .merge(config_plane)
+        .merge(config_assist_router)
         .merge(assistant_lifecycle)
         .merge(workspace_context)
         .merge(capabilities)

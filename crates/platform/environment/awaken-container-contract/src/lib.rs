@@ -48,7 +48,10 @@ pub use create::{
     K8S_CREATE_PATH, K8S_CREATE_SEAL_PATH, K8sCreateRequest, K8sCreateResponse, K8sCreateWire,
     K8sSealWire,
 };
-pub use create_broker::{K8sCreateBrokerEffects, RawCreateFailurePhase};
+pub use create_broker::{
+    BrokerHttpDisposition, K8sCreateBrokerEffects, OriginalReadback, RawCreateFailurePhase,
+    classify_broker_http_status,
+};
 pub use host::{AllowlistCapability, normalize_allowlist_host};
 pub use k8s_capacity::{
     DEFAULT_K8S_UNSCHEDULABLE_WAIT, K8sPodReadiness, K8sPodScheduledCondition, K8sPodWait,

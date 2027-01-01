@@ -15,8 +15,8 @@ mod step_outcome;
 
 pub use error::{RunError, RunErrorClassification, RunErrorKind};
 pub use execution::{
-    EventForwardingSink, OwnedRuns, RunMode, RunResume, Runs, StopReceipt, blocks_text,
-    paginate_history,
+    ChildThreadSummary, EventForwardingSink, OwnedRuns, RunMode, RunResume, Runs, StopReceipt,
+    blocks_text, paginate_history,
 };
 pub use pending::Pending;
 pub use step_outcome::{DelegatedRun, StepOutcome};

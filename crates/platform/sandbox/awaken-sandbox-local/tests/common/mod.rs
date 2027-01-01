@@ -1,6 +1,7 @@
 //! Shared test support: adapt a content-addressed `FileStore` (resources tier) to
 //! the provider's dependency-inverted `BlobSource` port — the same adaptation the
 //! composition root performs in production.
+#![allow(unreachable_pub)]
 
 use std::sync::Arc;
 

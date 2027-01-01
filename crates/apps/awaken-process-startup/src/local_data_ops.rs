@@ -1148,11 +1148,7 @@ async fn prune_data(
                 if !db_path.is_file() {
                     continue;
                 }
-                if let Ok(pool) = EmbeddedSqlite::file(&db_path).open().await {
-                    let _ = sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
-                        .execute(&pool)
-                        .await;
-                    pool.close().await;
+                if compact_sqlite_database(&db_path).await.is_ok() {
                     checkpointed_dbs += 1;
                 }
             }
@@ -1187,6 +1183,48 @@ async fn prune_data(
             "busy — skipped offline runtime/WAL sweep"
         }
     ))
+}
+
+/// Offline SQLite maintenance: checkpoint WAL and reclaim freed pages.
+///
+/// For legacy databases still at `auto_vacuum = 0` (NONE) that carry > 256
+/// freelist pages (for example after V0013 pruned historical lease-renewal
+/// receipts), switches to `auto_vacuum = INCREMENTAL` and runs `VACUUM` once
+/// to return space to the OS and enable future incremental reclamation. For
+/// databases already in `INCREMENTAL` mode, runs `PRAGMA incremental_vacuum`
+/// without rewriting the entire file.
+pub(crate) async fn compact_sqlite_database(db_path: &Path) -> Result<(i64, i64), String> {
+    let pool = EmbeddedSqlite::file(db_path)
+        .open()
+        .await
+        .map_err(|error| format!("open {} for compaction: {error}", db_path.display()))?;
+    let auto_vacuum: i64 = sqlx::query_scalar("PRAGMA auto_vacuum")
+        .fetch_one(&pool)
+        .await
+        .unwrap_or(0);
+    let freelist_before: i64 = sqlx::query_scalar("PRAGMA freelist_count")
+        .fetch_one(&pool)
+        .await
+        .unwrap_or(0);
+    if auto_vacuum != 2 && freelist_before > 256 {
+        let _ = sqlx::query("PRAGMA auto_vacuum = INCREMENTAL")
+            .execute(&pool)
+            .await;
+        let _ = sqlx::query("VACUUM").execute(&pool).await;
+    } else if auto_vacuum == 2 && freelist_before > 0 {
+        let _ = sqlx::query("PRAGMA incremental_vacuum")
+            .execute(&pool)
+            .await;
+    }
+    let _ = sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+        .execute(&pool)
+        .await;
+    let freelist_after: i64 = sqlx::query_scalar("PRAGMA freelist_count")
+        .fetch_one(&pool)
+        .await
+        .unwrap_or(0);
+    pool.close().await;
+    Ok((freelist_before, freelist_after))
 }
 
 async fn sqlite_integrity_and_checkpoint(db_path: &Path) -> Result<(), String> {
@@ -2290,5 +2328,69 @@ mod tests {
             fs::read_to_string(restored.join("identity/platform-workspace-id")).unwrap(),
             "ws_legacy_alias"
         );
+    }
+
+    #[tokio::test]
+    async fn compact_sqlite_database_reclaims_freelist_and_enables_incremental_vacuum() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("aged-bloat.db");
+        let pool = EmbeddedSqlite::file(&db_path).open().await.unwrap();
+        // Force legacy auto_vacuum = NONE (0) via VACUUM so we test the legacy upgrade path.
+        sqlx::query("PRAGMA auto_vacuum = NONE")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("VACUUM").execute(&pool).await.unwrap();
+        sqlx::query("CREATE TABLE bloat (id INTEGER PRIMARY KEY, body TEXT NOT NULL)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let payload = "x".repeat(4096);
+        for i in 0..400i64 {
+            sqlx::query("INSERT INTO bloat (id, body) VALUES (?1, ?2)")
+                .bind(i)
+                .bind(&payload)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        sqlx::query("DELETE FROM bloat WHERE id >= 10")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
+        EmbeddedSqlite::file(&db_path).settled().await;
+
+        let size_before = fs::metadata(&db_path).unwrap().len();
+        let (free_before, free_after) = compact_sqlite_database(&db_path).await.unwrap();
+        EmbeddedSqlite::file(&db_path).settled().await;
+        let size_after = fs::metadata(&db_path).unwrap().len();
+
+        assert!(
+            free_before > 256,
+            "expected > 256 freelist pages before compact, got {free_before}"
+        );
+        assert_eq!(free_after, 0, "all freelist pages must be reclaimed");
+        assert!(
+            size_after * 2 < size_before,
+            "physical DB size must shrink >50% (before={size_before}, after={size_after})"
+        );
+
+        let verify = EmbeddedSqlite::file(&db_path).open().await.unwrap();
+        let mode: i64 = sqlx::query_scalar("PRAGMA auto_vacuum")
+            .fetch_one(&verify)
+            .await
+            .unwrap();
+        let remaining: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM bloat")
+            .fetch_one(&verify)
+            .await
+            .unwrap();
+        assert_eq!(mode, 2, "must now be in INCREMENTAL auto_vacuum mode");
+        assert_eq!(remaining, 10, "surviving rows must remain 100% intact");
+        verify.close().await;
     }
 }

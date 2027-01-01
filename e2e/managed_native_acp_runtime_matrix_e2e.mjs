@@ -535,7 +535,9 @@ async function exerciseNativeControlRows() {
   // a local deterministic upstream is still external to the discarded request
   // Future. Decision rule N2-U=C1+C2+C3=>E1+E2+E3. Native provider-fault
   // uncertainty is owned once by managed_session_error_e2e.mjs.
-  const upstream = await startUpstream('echo', { delayMs: 900 });
+  // Keep the upstream delayed past the 2_500ms hold window so precondition C3
+  // ("no provider terminal receipt") holds throughout waitForRetainedUnknownExecution.
+  const upstream = await startUpstream('echo', { delayMs: 10_000 });
   const server = spawnServer('real', PORT + 3, {
     ...realServerEnv('echo', upstream),
     ...SERVER_ENV,
@@ -574,7 +576,7 @@ async function exerciseNativeControlRows() {
       BETAS,
       DISPATCH_DATABASE,
       'Native interrupted input to retain physical occupancy',
-      { cancellationRequested: true },
+      { cancellationRequested: true, holdMs: 2_500 },
     );
     pass('native: active interrupt/unknown/unprocessed-input/slot retention');
   } finally {

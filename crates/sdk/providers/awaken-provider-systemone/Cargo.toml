@@ -1,0 +1,29 @@
+[package]
+name = "awaken-provider-systemone"
+version = "1.0.0"
+edition.workspace = true
+license.workspace = true
+
+[package.metadata.awaken]
+# SDK publishing preparation: System One decision model adapter (`/v1/systemone`).
+api_snapshot = true
+context = "runtime"
+product = "sdk"
+bounded_context = "agent-runtime"
+layer = "infrastructure"
+authority = "provider-systemone"
+separation = "publish"
+
+[dependencies]
+async-trait.workspace = true
+awaken-outbound-http.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["time"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util", "time"] }
+
+[lints]
+workspace = true

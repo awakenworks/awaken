@@ -115,7 +115,14 @@ const ROUTE_OWNED_KEYS: [&str; 2] = ["generation", "permission_preset"];
 /// `type` / `published` are projection metadata. Silently ignoring these is
 /// correct precisely because a client cannot set them by sending them —
 /// unlike an unknown key, whose only possible meaning is authored intent.
-const SERVER_OWNED_KEYS: [&str; 5] = ["archived_at", "disabled_at", "id", "published", "type"];
+const SERVER_OWNED_KEYS: [&str; 6] = [
+    "archived_at",
+    "disabled_at",
+    "id",
+    "managed_wire_compatibility",
+    "published",
+    "type",
+];
 
 /// Refuse a body carrying a key this projection does not model.
 ///

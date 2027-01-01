@@ -301,7 +301,16 @@ async fn original_readback_status_precedes_body_poll_without_changing_receipt() 
             assert_eq!(decoded.object, complete, "R2 complete original object");
             assert_eq!(polls.load(Ordering::SeqCst), 1, "R2 complete ready frame");
         } else {
-            assert!(result.is_err(), "R1/R3 status {status}");
+            let error = result.err().expect("R1/R3 refusal");
+            let expected_kind = if status == 404 {
+                awaken_session_execution_contract::ApplicationErrorKind::Conflict
+            } else {
+                awaken_session_execution_contract::ApplicationErrorKind::Unavailable
+            };
+            assert_eq!(
+                error.kind, expected_kind,
+                "R1/R3 status {status} error kind classification"
+            );
             assert_eq!(polls.load(Ordering::SeqCst), 0, "R1/R3 status {status}");
         }
         assert_eq!(
@@ -376,6 +385,121 @@ async fn original_raw_request_build_refusal_precedes_the_one_service() {
     assert_eq!(error.message, "original Create readback path invalid");
     assert_eq!(f.api_calls.load(Ordering::SeqCst), calls);
     assert_eq!(*f.stored.lock().unwrap(), before);
+}
+
+#[tokio::test]
+async fn terminal_replay_refusals_return_non_retryable_conflict_over_http() {
+    // L3 broker HTTP classification contract:
+    // - Finished(Created) + K8s GET 404 -> 409 Conflict (non-retryable, zero body polls)
+    // - Finished(Created) + K8s GET 503 -> 503 Service Unavailable (retryable transient)
+    // - Sealed Worker Create group -> 409 Conflict (non-retryable irreversible state)
+    use awaken_worker_contract::WorkerCurrentSource as _;
+    use tower::ServiceExt;
+
+    let f = super::fixture::broker_fixture(|_| {}).await;
+    f.release.notify_one();
+    let router = Arc::new(f.broker.clone()).router(
+        f.directory.clone(),
+        Arc::new(HeaderWorkerAuthenticator),
+        f.clock.clone(),
+    );
+    f.broker
+        .create(
+            f.directory.clone(),
+            f.clock.clone(),
+            f.identity.clone(),
+            f.create.clone(),
+        )
+        .await
+        .expect("initial create succeeds");
+    let body = serde_json::to_vec(&K8sCreateWire {
+        wire_version: K8S_CREATE_WIRE_VERSION,
+        identity: f.identity.clone(),
+        create: f.create.clone(),
+    })
+    .unwrap();
+    let owner = f.identity.worker_id.clone();
+
+    // Case 1: Original Pod was disposed (K8s GET 404) -> HTTP 409 Conflict, zero polls.
+    let polls_404 = Arc::new(AtomicUsize::new(0));
+    *f.readback_response.lock().unwrap() = Some(super::fixture::ReadbackResponse {
+        status: 404,
+        body: b"not found body must never be polled".to_vec(),
+        polls: polls_404.clone(),
+    });
+    let resp_404 = router
+        .clone()
+        .oneshot(super::fixture::route_request(
+            PATH,
+            body.clone(),
+            Some(&owner),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        resp_404.status(),
+        StatusCode::CONFLICT,
+        "404 readback must be 409 Conflict"
+    );
+    assert_eq!(polls_404.load(Ordering::SeqCst), 0);
+
+    // Case 2: Transient K8s API 503 on readback -> HTTP 503 Service Unavailable.
+    let polls_503 = Arc::new(AtomicUsize::new(0));
+    *f.readback_response.lock().unwrap() = Some(super::fixture::ReadbackResponse {
+        status: 503,
+        body: b"transient 503 body must never be polled".to_vec(),
+        polls: polls_503.clone(),
+    });
+    let resp_503 = router
+        .clone()
+        .oneshot(super::fixture::route_request(
+            PATH,
+            body.clone(),
+            Some(&owner),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        resp_503.status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "transient 503 readback stays retryable 503"
+    );
+    assert_eq!(polls_503.load(Ordering::SeqCst), 0);
+
+    // Case 3: Sealed group -> HTTP 409 Conflict (irreversible, must not retry).
+    let pod = KubernetesPodIdentity::from_worker_id(&f.identity.worker_id).unwrap();
+    let anchor = f
+        .directory
+        .current(&f.identity.worker_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .create_ledger
+        .unwrap();
+    let exact = binding(f.ledger.as_ref(), &anchor, &pod, &f.identity, "provider-a").unwrap();
+    f.ledger.seal_worker(exact).await.unwrap();
+    let mut fresh_create = f.create.clone();
+    fresh_create.object["metadata"]["name"] = "pod-after-seal".into();
+    let sealed_body = serde_json::to_vec(&K8sCreateWire {
+        wire_version: K8S_CREATE_WIRE_VERSION,
+        identity: f.identity.clone(),
+        create: fresh_create,
+    })
+    .unwrap();
+    let resp_sealed = router
+        .clone()
+        .oneshot(super::fixture::route_request(
+            PATH,
+            sealed_body,
+            Some(&owner),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        resp_sealed.status(),
+        StatusCode::CONFLICT,
+        "sealed group refusal must be 409 Conflict"
+    );
 }
 
 #[tokio::test]

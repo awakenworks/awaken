@@ -33,7 +33,8 @@ pub use env::{
 pub use guard::{RunEndContext, RunEndDecision, RunEndGuard};
 pub use phase::{
     AfterToolContext, ContextMessages, ContextWindow, ContextWindowPlan, HookReaction,
-    PhaseContext, PhaseHook, PhaseHookPoint, PhaseKind,
+    LastPromptUsage, LastPromptUsageSnapshot, PhaseContext, PhaseHook, PhaseHookPoint, PhaseKind,
+    ToolResultPruneMap,
 };
 
 #[cfg(test)]

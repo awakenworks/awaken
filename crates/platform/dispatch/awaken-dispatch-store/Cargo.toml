@@ -1,0 +1,147 @@
+[package]
+name = "awaken-dispatch-store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[package.metadata.awaken]
+context = "coordinator"
+product = "platform"
+bounded_context = "dispatch"
+layer = "infrastructure"
+authority = "dispatch"
+separation = "isolation"
+isolates = ["async-nats", "sqlx"]
+
+[dependencies]
+awaken-dispatch.workspace = true
+awaken-dispatch-contract.workspace = true
+awaken-sync.workspace = true
+awaken-credential-contract.workspace = true
+awaken-agent-contract.workspace = true
+awaken-worker-contract.workspace = true
+awaken-session-types.workspace = true
+awaken-time.workspace = true
+awaken-scoped-migration = { workspace = true, features = ["postgres", "sqlite"] }
+awaken-sqlite-pool.workspace = true
+awaken-sql-storage = { workspace = true, features = ["postgres"] }
+sqlx = { workspace = true, default-features = false, features = ["runtime-tokio", "postgres", "sqlite", "json", "time"] }
+async-nats = { version = "0.50", optional = true }
+futures-lite = { version = "2", optional = true }
+tracing = "0.1"
+futures-util = "0.3"
+async-trait.workspace = true
+serde = { workspace = true }
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+uuid = { version = "1", features = ["v7"] }
+
+[features]
+default = []
+# Private SQLite/Postgres dispatch fixtures for unit/integration/scenario tests.
+test-support = ["awaken-dispatch/test-support"]
+# Optional cross-node wake signal over NATS. Off by default.
+nats = ["dep:async-nats", "dep:futures-lite"]
+
+[dev-dependencies]
+awaken-dispatch = { workspace = true, features = ["test-support"] }
+awaken-dispatch-execution.workspace = true
+awaken-scoped-migration = { workspace = true, features = ["serde"] }
+awaken-dispatch-erasure.workspace = true
+awaken-tool-contract.workspace = true
+awaken-lease-testkit.workspace = true
+awaken-runtime.workspace = true
+awaken-store-conformance.workspace = true
+awaken-worker-registry = { workspace = true, features = ["test-support"] }
+awaken-reliability-testkit = { workspace = true, features = ["postgres", "tracing"] }
+awaken-dispatch-testkit = { workspace = true }
+awaken-store-inmem.workspace = true
+awaken-store-postgres = { workspace = true }
+awaken-store-sqlite = { workspace = true, features = ["test-support"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "test-util"] }
+tempfile = "3"
+awaken-lease-contract.workspace = true
+awaken-observability.workspace = true
+awaken-runtime-contract.workspace = true
+awaken-session-application-contract.workspace = true
+
+[[test]]
+name = "any_store"
+required-features = ["test-support"]
+
+[[test]]
+name = "attempt_inventory"
+required-features = ["test-support"]
+
+[[test]]
+name = "checkpoint_fence"
+required-features = ["test-support"]
+
+[[test]]
+name = "crash_before_settle"
+required-features = ["test-support"]
+
+[[test]]
+name = "crash_effect_recovery"
+required-features = ["test-support"]
+
+[[test]]
+name = "discovery_keyset"
+required-features = ["test-support"]
+
+[[test]]
+name = "dispatch_claim_perf"
+required-features = ["test-support"]
+
+[[test]]
+name = "dispatch_conformance"
+required-features = ["test-support"]
+
+[[test]]
+name = "dispatch_lease_takeover"
+required-features = ["test-support"]
+
+[[test]]
+name = "dispatch_queries"
+required-features = ["test-support"]
+
+[[test]]
+name = "dispatch_wake_latency"
+required-features = ["test-support", "nats"]
+
+[[test]]
+name = "durable_postgres"
+required-features = ["test-support"]
+
+[[test]]
+name = "guarded_admission_conformance"
+required-features = ["test-support"]
+
+[[test]]
+name = "lease_semantics"
+required-features = ["test-support"]
+
+[[test]]
+name = "reconciliation_scan"
+required-features = ["test-support"]
+
+[[test]]
+name = "sandbox_binding"
+required-features = ["test-support"]
+
+[[test]]
+name = "sqlite_dispatch"
+required-features = ["test-support"]
+
+[[test]]
+name = "units"
+required-features = ["test-support"]
+
+[[test]]
+name = "worker_edge_cases"
+required-features = ["test-support"]
+
+[lints]
+workspace = true

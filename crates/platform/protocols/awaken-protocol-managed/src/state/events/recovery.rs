@@ -323,6 +323,7 @@ impl ManagedState {
                 name,
                 input,
                 session_thread_id,
+                ..
             } = &event.kind
                 && !declared_custom_tools.contains(name.as_str())
             {

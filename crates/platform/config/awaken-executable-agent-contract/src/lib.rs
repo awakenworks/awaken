@@ -36,7 +36,7 @@ pub use managed_model_id::{
     PublishedModelReferenceProjector, parse_managed_model_id, project_published_model_reference,
     render_managed_model_id,
 };
-pub use model_selection::ModelSelection;
+pub use model_selection::{ManagedProjectionPolicy, ModelSelection};
 mod session_profile;
 mod snapshot_pin;
 

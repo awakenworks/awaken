@@ -255,6 +255,11 @@
             "const": "vertex_gemini",
             "description": "Gemini on Vertex AI: native Gemini payloads with OAuth Bearer auth and\na project/location endpoint.",
             "type": "string"
+          },
+          {
+            "const": "system_one",
+            "description": "System One decision wire (`POST /v1/systemone`): TypeSafe Jev, NVIDIA\nNemotron Decision (NIM/vLLM), OpenRouter Decisions, Microsoft-Decision-1.",
+            "type": "string"
           }
         ],
         "title": "ApiDialect"
@@ -469,6 +474,30 @@
       },
       "ConfigCapabilitiesView": {
         "$defs": {
+          "AutoModeCapabilityStatus": {
+            "description": "Capability posture reported by `/v1/config/capabilities`.",
+            "enum": [
+              "unavailable",
+              "observing_only",
+              "model_backed"
+            ],
+            "type": "string"
+          },
+          "EvaluatorBackendKind": {
+            "description": "Which wire family a configured evaluator backend speaks.",
+            "oneOf": [
+              {
+                "const": "system_one",
+                "description": "System One `/v1/systemone` decision models (Jev, Nemotron Decision, OpenRouter).",
+                "type": "string"
+              },
+              {
+                "const": "llm",
+                "description": "Generative LLM classifier invoked through `LlmExecutor`.",
+                "type": "string"
+              }
+            ]
+          },
           "IdentityCapabilityView": {
             "properties": {
               "authenticated": {
@@ -511,6 +540,34 @@
             ],
             "type": "object"
           },
+          "PermissionCapabilityView": {
+            "description": "Permission capability projection in `/v1/config/capabilities`.",
+            "properties": {
+              "auto_mode": {
+                "$ref": "#/components/schemas/ConfigCapabilitiesView/$defs/AutoModeCapabilityStatus"
+              },
+              "evaluator_kind": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ConfigCapabilitiesView/$defs/EvaluatorBackendKind"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "reason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "auto_mode"
+            ],
+            "type": "object"
+          },
           "ProductSurfaceCapabilityView": {
             "description": "Product surfaces actually mounted by the same-origin process composition.\nThis is presentation discovery only; mounted routes retain their own PEP.",
             "properties": {
@@ -536,6 +593,12 @@
           },
           "models": {
             "$ref": "#/components/schemas/ConfigCapabilitiesView/$defs/ModelSupplyCapabilityView"
+          },
+          "permission": {
+            "$ref": "#/components/schemas/ConfigCapabilitiesView/$defs/PermissionCapabilityView",
+            "default": {
+              "auto_mode": "observing_only"
+            }
           },
           "surfaces": {
             "$ref": "#/components/schemas/ConfigCapabilitiesView/$defs/ProductSurfaceCapabilityView"
@@ -4496,6 +4559,11 @@
                 "const": "vertex_gemini",
                 "description": "Gemini on Vertex AI: native Gemini payloads with OAuth Bearer auth and\na project/location endpoint.",
                 "type": "string"
+              },
+              {
+                "const": "system_one",
+                "description": "System One decision wire (`POST /v1/systemone`): TypeSafe Jev, NVIDIA\nNemotron Decision (NIM/vLLM), OpenRouter Decisions, Microsoft-Decision-1.",
+                "type": "string"
               }
             ]
           },
@@ -4567,6 +4635,7 @@
           },
           "status": {
             "$ref": "#/components/schemas/Offering/$defs/OfferingStatus",
+            "default": "active",
             "description": "Whether this route may be selected for a new publication. Provider sync is\nnon-destructive: a missing discovered model becomes unavailable instead of\nbeing deleted, so existing immutable publications remain explainable."
           },
           "upstream_model": {
@@ -4638,6 +4707,11 @@
               {
                 "const": "vertex_gemini",
                 "description": "Gemini on Vertex AI: native Gemini payloads with OAuth Bearer auth and\na project/location endpoint.",
+                "type": "string"
+              },
+              {
+                "const": "system_one",
+                "description": "System One decision wire (`POST /v1/systemone`): TypeSafe Jev, NVIDIA\nNemotron Decision (NIM/vLLM), OpenRouter Decisions, Microsoft-Decision-1.",
                 "type": "string"
               }
             ]
@@ -4766,6 +4840,11 @@
                 "const": "vertex_gemini",
                 "description": "Gemini on Vertex AI: native Gemini payloads with OAuth Bearer auth and\na project/location endpoint.",
                 "type": "string"
+              },
+              {
+                "const": "system_one",
+                "description": "System One decision wire (`POST /v1/systemone`): TypeSafe Jev, NVIDIA\nNemotron Decision (NIM/vLLM), OpenRouter Decisions, Microsoft-Decision-1.",
+                "type": "string"
               }
             ]
           },
@@ -4866,6 +4945,7 @@
               },
               "status": {
                 "$ref": "#/components/schemas/ProviderCatalog/$defs/OfferingStatus",
+                "default": "active",
                 "description": "Whether this route may be selected for a new publication. Provider sync is\nnon-destructive: a missing discovered model becomes unavailable instead of\nbeing deleted, so existing immutable publications remain explainable."
               },
               "upstream_model": {
@@ -5130,6 +5210,11 @@
               {
                 "const": "vertex_gemini",
                 "description": "Gemini on Vertex AI: native Gemini payloads with OAuth Bearer auth and\na project/location endpoint.",
+                "type": "string"
+              },
+              {
+                "const": "system_one",
+                "description": "System One decision wire (`POST /v1/systemone`): TypeSafe Jev, NVIDIA\nNemotron Decision (NIM/vLLM), OpenRouter Decisions, Microsoft-Decision-1.",
                 "type": "string"
               }
             ]
@@ -6205,6 +6290,11 @@
               {
                 "const": "vertex_gemini",
                 "description": "Gemini on Vertex AI: native Gemini payloads with OAuth Bearer auth and\na project/location endpoint.",
+                "type": "string"
+              },
+              {
+                "const": "system_one",
+                "description": "System One decision wire (`POST /v1/systemone`): TypeSafe Jev, NVIDIA\nNemotron Decision (NIM/vLLM), OpenRouter Decisions, Microsoft-Decision-1.",
                 "type": "string"
               }
             ]
@@ -8320,6 +8410,11 @@
                 "const": "vertex_gemini",
                 "description": "Gemini on Vertex AI: native Gemini payloads with OAuth Bearer auth and\na project/location endpoint.",
                 "type": "string"
+              },
+              {
+                "const": "system_one",
+                "description": "System One decision wire (`POST /v1/systemone`): TypeSafe Jev, NVIDIA\nNemotron Decision (NIM/vLLM), OpenRouter Decisions, Microsoft-Decision-1.",
+                "type": "string"
               }
             ]
           },
@@ -8467,9 +8562,10 @@
     }
   },
   "info": {
-    "summary": "Self-hosted management plane: catalog, credentials, MCP (ADR-0043). Sessions/vaults are the official Anthropic SDK wire and are not described here.",
+    "summary": "Self-hosted Console/Admin management plane: catalog, credentials, MCP (ADR-0043). App Developers should consume openapi.app-backend.generated.json (server-only) and openapi.browser-client.generated.json (browser aat_*).",
     "title": "Awaken Admin Config API",
-    "version": "0"
+    "version": "0",
+    "x-awaken-surface": "console-admin"
   },
   "openapi": "3.1.0",
   "paths": {
@@ -8655,7 +8751,8 @@
         "summary": "Snapshot the full authored catalog (what the resolver binds against)",
         "tags": [
           "catalog"
-        ]
+        ],
+        "x-awaken-surface": "app-developer"
       }
     },
     "/v1/config/cloud-login": {

@@ -8,6 +8,8 @@
 
 mod channel_entry;
 mod durability_boundaries;
+#[cfg(feature = "real-acp")]
+mod mcp_permission_normalization;
 mod permission_narrowing;
 #[cfg(feature = "real-acp")]
 mod permission_source;
@@ -2536,8 +2538,8 @@ async fn a_session_persisted_in_one_dir_is_recovered_in_another_through_the_exec
         }
     }
 
-    let root = std::env::temp_dir().join(format!("acp-recovery-e2e-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().to_path_buf();
     let (store_a, store_b) = (root.join("a"), root.join("b"));
     let dir_a = ConfigHome::open(Some(&store_a), &activation().thread_id.0)
         .unwrap()
@@ -2585,8 +2587,6 @@ async fn a_session_persisted_in_one_dir_is_recovered_in_another_through_the_exec
             .any(|m| m.text_content() == "resumed:s1"),
         "the session persisted in dir A was recovered in dir B through the executor"
     );
-
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[derive(Default)]
@@ -3862,7 +3862,7 @@ fn a_rate_limited_acp_failure_ends_error_with_the_rate_limited_code() {
         message: "quota exhausted".to_string(),
     };
     match failure_cause(&rate_limited) {
-        EndCause::Error(Failure::Inference { code, message }) => {
+        EndCause::Error(Failure::Inference { code, message, .. }) => {
             assert_eq!(
                 code, "rate_limited",
                 "the rate-limit authority is preserved (ADR-0103)"
@@ -3897,6 +3897,141 @@ fn a_rate_limited_acp_failure_ends_error_with_the_rate_limited_code() {
         failure_cause(&permanent),
         EndCause::Error(Failure::Inference { .. })
     ));
+}
+
+#[cfg(feature = "real-acp")]
+#[tokio::test]
+async fn acp_run_executor_fails_closed_on_streamed_upstream_404_banner_end_to_end() {
+    // Full end-to-end wire -> AcpBridge -> AcpError::StreamedFailure ->
+    // classify_from_acp_error -> AcpRunExecutor::execute -> committed RunState.
+    // Reproduces incident #25: prior progress text followed by a standalone
+    // `⚠ NOT_FOUND (code 404): Requested entity was not found.` and `end_turn`
+    // must commit `Error(Inference { code: "provider_error", .. })`, never
+    // `NaturalEnd`.
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    struct StreamedBannerSource;
+
+    #[async_trait]
+    impl AgentChannelSource for StreamedBannerSource {
+        fn check_tool_narrowing(
+            &self,
+            narrowing: &awaken_runtime_contract::permission::ToolCapabilityNarrowing,
+        ) -> std::result::Result<(), OpenError> {
+            crate::opaque_tool_narrowing(narrowing)
+        }
+
+        async fn open(
+            &self,
+            _activation: &RunActivation,
+            _context: &RuntimeRunContext,
+            _door: ChannelOpenDoor,
+        ) -> std::result::Result<AgentSession, OpenError> {
+            let (ours, theirs) = tokio::io::duplex(16 * 1024);
+            tokio::spawn(async move {
+                async fn send(
+                    writer: &mut tokio::io::WriteHalf<tokio::io::DuplexStream>,
+                    frame: &str,
+                ) {
+                    let _ = writer.write_all(frame.as_bytes()).await;
+                    let _ = writer.write_all(b"\n").await;
+                    let _ = writer.flush().await;
+                }
+                let (reader, mut writer) = tokio::io::split(theirs);
+                let mut lines = BufReader::new(reader).lines();
+                if let Ok(Some(line)) = lines.next_line().await {
+                    let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                    send(
+                        &mut writer,
+                        &format!(
+                            r#"{{"jsonrpc":"2.0","id":{},"result":{{"protocolVersion":1}}}}"#,
+                            req["id"]
+                        ),
+                    )
+                    .await;
+                }
+                if let Ok(Some(line)) = lines.next_line().await {
+                    let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                    send(
+                        &mut writer,
+                        &format!(
+                            r#"{{"jsonrpc":"2.0","id":{},"result":{{"sessionId":"sess-e2e-404"}}}}"#,
+                            req["id"]
+                        ),
+                    )
+                    .await;
+                }
+                if let Ok(Some(line)) = lines.next_line().await {
+                    let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                    send(
+                        &mut writer,
+                        r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-e2e-404","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Committed fixes to a8d7643."}}}}"#,
+                    )
+                    .await;
+                    send(
+                        &mut writer,
+                        r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-e2e-404","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"⚠ NOT_FOUND (code 404): Requested entity was not found."}}}}"#,
+                    )
+                    .await;
+                    send(
+                        &mut writer,
+                        &format!(
+                            r#"{{"jsonrpc":"2.0","id":{},"result":{{"stopReason":"end_turn"}}}}"#,
+                            req["id"]
+                        ),
+                    )
+                    .await;
+                }
+            });
+            Ok(fixture_session(
+                Box::new(ours),
+                Arc::new(CountingProcess {
+                    polls: Arc::new(AtomicUsize::new(0)),
+                    observation: Arc::new(AtomicUsize::new(0)),
+                }),
+                Codec::Acp,
+                None,
+            ))
+        }
+    }
+
+    let committed = Arc::new(RecordingCoordinator::default());
+    let executor = AcpRunExecutor::new(Arc::new(StreamedBannerSource));
+    let original = activation();
+    let thread_id = original.thread_id.clone();
+    let state = executor
+        .execute(
+            original,
+            RuntimeRunContext::new().with_store(committed.clone()),
+        )
+        .await
+        .unwrap();
+
+    match state {
+        RunState::Ended(EndCause::Error(Failure::Inference { code, message, .. })) => {
+            assert_eq!(code, "provider_error");
+            assert!(
+                message.contains("NOT_FOUND (code 404)"),
+                "raw upstream error detail must survive: {message}"
+            );
+        }
+        other => panic!("expected Error(Inference(provider_error)), got {other:?}"),
+    }
+
+    // The raw error banner is never committed as a clean assistant answer.
+    let messages = committed.committed_messages(&thread_id);
+    assert!(
+        !messages.iter().any(|message| {
+            message.content.iter().any(|block| {
+                matches!(
+                    block,
+                    ContentBlock::Text { text }
+                        if text.trim() == "⚠ NOT_FOUND (code 404): Requested entity was not found."
+                )
+            })
+        }),
+        "error banner must not be committed as a plain assistant reply"
+    );
 }
 
 // Fail-open guard (the class found in run-executor-a2a): a clean Run that ends on
@@ -5475,4 +5610,67 @@ fn runtime_binding_round_trips_in_existing_thread_checkpoint() {
         )
         .is_err()
     );
+}
+
+/// Method 4 (Cross-boundary wire-to-executor contract): real JSON-RPC error
+/// frames emitted by an ACP subprocess must propagate through the official
+/// codec, `classify_error`, and `failure_cause` to the exact typed `Failure`
+/// code (`model_not_found`) on `AcpRunExecutor::execute`.
+#[cfg(all(feature = "real-acp", unix))]
+#[tokio::test]
+async fn real_acp_wire_model_unsupported_errors_project_to_model_not_found_on_executor() {
+    const UNKNOWN_MODEL_NEW_SESSION: &str = "while IFS= read -r line; do \
+      case \"$line\" in \
+        *'\"id\":1'*) printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{}}}';; \
+        *'\"id\":2'*) printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32602,\"message\":\"Unknown model ID\"}}'; exit 0;; \
+      esac; \
+    done";
+
+    const UNSUPPORTED_MODEL_PROMPT: &str = "while IFS= read -r line; do \
+      case \"$line\" in \
+        *'\"id\":1'*) printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{}}}';; \
+        *'\"id\":2'*) printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"s1\"}}';; \
+        *'\"id\":3'*) printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":3,\"error\":{\"code\":-32000,\"message\":\"The '\\''gpt-6.2-sol'\\'' model is not supported when using Codex with a ChatGPT account.\"}}'; exit 0;; \
+      esac; \
+    done";
+
+    const ARGS_NEW_SESSION: &[&str] = &["-c", UNKNOWN_MODEL_NEW_SESSION];
+    const ARGS_PROMPT: &[&str] = &["-c", UNSUPPORTED_MODEL_PROMPT];
+
+    for (label, args) in [
+        ("new_session_unknown_model_id", ARGS_NEW_SESSION),
+        ("prompt_codex_unsupported_model", ARGS_PROMPT),
+    ] {
+        let mut cli = *acp_cli("claude").expect("claude in the catalog");
+        cli.acquisition = AcpAcquisition::Direct {
+            executable: "/bin/sh",
+            args,
+        };
+        let source = Arc::new(ProjectingChannelSource::new(
+            cli,
+            Arc::new(FixedModel(ResolvedModel::Managed {
+                base_url: "u".into(),
+                model: "m".into(),
+                process_secret: None,
+                credential_artifact: None,
+                acp: None,
+                provider_server_tools: Vec::new(),
+            })),
+        ));
+        let executor = AcpRunExecutor::new(source);
+        let coord = Arc::new(RecordingCoordinator::default());
+        let state = executor
+            .execute(activation(), RuntimeRunContext::new().with_commit(coord))
+            .await
+            .unwrap();
+        match state {
+            RunState::Ended(EndCause::Error(Failure::Inference { code, .. })) => {
+                assert_eq!(
+                    code, "model_not_found",
+                    "{label}: wire error must project to `model_not_found`, got `{code}`"
+                );
+            }
+            other => panic!("{label}: expected Error(Inference(model_not_found)), got {other:?}"),
+        }
+    }
 }

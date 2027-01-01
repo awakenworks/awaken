@@ -39,12 +39,20 @@ REQUIRED_SURFACES = (
     "fuzz/fuzz_targets/sse_chunks.rs",
     "fuzz/fuzz_targets/thread_commit_wire.rs",
     "fuzz/fuzz_targets/tool_batch_transitions.rs",
+    "fuzz/fuzz_targets/git_pkt_line.rs",
+    "fuzz/fuzz_targets/skill_bundle_zip.rs",
+    "fuzz/fuzz_targets/tool_pattern.rs",
+    "fuzz/fuzz_targets/protocol_wire_requests.rs",
 )
 
 REQUIRED_TOOL_GATES = (
     "cargo +nightly fuzz run sse_chunks",
     "cargo +nightly fuzz run thread_commit_wire",
     "cargo +nightly fuzz run tool_batch_transitions",
+    "cargo +nightly fuzz run git_pkt_line",
+    "cargo +nightly fuzz run skill_bundle_zip",
+    "cargo +nightly fuzz run tool_pattern",
+    "cargo +nightly fuzz run protocol_wire_requests",
     "--re 'permits_call_transition|next_execution_attempt'",
     "cargo clean -p awaken-runtime-contract",
     "cargo clean -p awaken-tool-contract",
@@ -54,6 +62,14 @@ REQUIRED_TOOL_GATES = (
     "cargo +nightly test -p awaken-worker --lib",
     "credential_liveness::tests::heartbeat_snapshot_never_mixes_concurrent_publication_batches",
     'python3 scripts/ci/check_reliability.py --tsan-log "$tsan_log"',
+    "cargo +nightly test -p awaken-mcp-wire --lib",
+    "jsonrpc::owner_lifetime_tests::",
+    'python3 scripts/ci/check_reliability.py --tsan-log "$tsan_mcp_wire_log" --tsan-expected 2',
+    "cargo +nightly test -p awaken-ext-mcp --lib",
+    "transport::lifetime_tests::",
+    'python3 scripts/ci/check_reliability.py --tsan-log "$tsan_ext_mcp_log" --tsan-expected 7',
+    "cargo +nightly test -p awaken-protocol-ai-sdk --test disconnect_policy",
+    'python3 scripts/ci/check_reliability.py --tsan-log "$tsan_ai_sdk_log" --tsan-expected 3',
     "cargo mutants",
     "cleanup_mutation_artifacts",
     'export CARGO_TARGET_DIR="${CARGO_TARGET_DIR%/}/reliability-mutation-build"',
@@ -66,14 +82,16 @@ REQUIRED_TOOL_GATES = (
 )
 
 
-def tsan_workload_passed(output: str) -> bool:
-    """The single exact libtest target must execute, not merely compile."""
+def tsan_workload_passed(output: str, expected: int = 1) -> bool:
+    """The exact libtest target(s) must execute, not merely compile."""
+    if expected <= 0:
+        return False
     summaries = re.findall(
         r"^test result: (ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored;",
         output,
         re.MULTILINE,
     )
-    return summaries == [("ok", "1", "0", "0")]
+    return summaries == [("ok", str(expected), "0", "0")]
 
 
 def mutation_evidence_passed(directory: Path) -> bool:
@@ -215,6 +233,12 @@ case "$*" in
   "install --list") exit 3 ;;
 """ + FAKE_NEXTEST + """  *"heartbeat_snapshot_never_mixes_concurrent_publication_batches"*)
     echo 'test result: ok. 1 passed; 0 failed; 0 ignored;' ;;
+  *"jsonrpc::owner_lifetime_tests::"*)
+    echo 'test result: ok. 2 passed; 0 failed; 0 ignored;' ;;
+  *"transport::lifetime_tests::"*)
+    echo 'test result: ok. 7 passed; 0 failed; 0 ignored;' ;;
+  *"--test disconnect_policy"*)
+    echo 'test result: ok. 3 passed; 0 failed; 0 ignored;' ;;
 esac
 """
 PARTIAL_LIST_CARGO = """#!/usr/bin/env bash
@@ -223,6 +247,12 @@ case "$*" in
   "install --list") printf '%s\\n' 'prefix cargo-fuzz 1' 'cargo-fuzz-extra 1' 'cargo-mutants 1' ;;
 """ + FAKE_NEXTEST + """  *"heartbeat_snapshot_never_mixes_concurrent_publication_batches"*)
     echo 'test result: ok. 1 passed; 0 failed; 0 ignored;' ;;
+  *"jsonrpc::owner_lifetime_tests::"*)
+    echo 'test result: ok. 2 passed; 0 failed; 0 ignored;' ;;
+  *"transport::lifetime_tests::"*)
+    echo 'test result: ok. 7 passed; 0 failed; 0 ignored;' ;;
+  *"--test disconnect_policy"*)
+    echo 'test result: ok. 3 passed; 0 failed; 0 ignored;' ;;
 esac
 """
 
@@ -392,6 +422,12 @@ case "$*" in
     [ "$FAIL_MUTANT" != 1 ] || exit 7 ;;
   *"heartbeat_snapshot_never_mixes_concurrent_publication_batches"*)
     echo 'test result: ok. 1 passed; 0 failed; 0 ignored;' ;;
+  *"jsonrpc::owner_lifetime_tests::"*)
+    echo 'test result: ok. 2 passed; 0 failed; 0 ignored;' ;;
+  *"transport::lifetime_tests::"*)
+    echo 'test result: ok. 7 passed; 0 failed; 0 ignored;' ;;
+  *"--test disconnect_policy"*)
+    echo 'test result: ok. 3 passed; 0 failed; 0 ignored;' ;;
 esac
 '''
             tools = {"cargo": cargo, "python3": self.python_adapter(), "rustup": "#!/bin/sh\necho nightly-test\n", "rustc": "#!/bin/sh\necho 'host: x86_64-unknown-linux-gnu'\n"}
@@ -552,6 +588,8 @@ exit 2
         # is independently enforced by the shell's pipefail before this check.
         accepted = "test result: ok. 1 passed; 0 failed; 0 ignored; 39 filtered out;"
         self.assertTrue(tsan_workload_passed(accepted), "T1")
+        self.assertTrue(tsan_workload_passed(accepted.replace("1 passed", "7 passed"), expected=7), "T1 multi")
+        self.assertFalse(tsan_workload_passed(accepted, expected=0), "T2 zero expected")
         for rejected in (
             "", "test result: ok. 0 passed; 0 failed; 0 ignored; 40 filtered out;",
             "test result: ok. 0 passed; 0 failed; 1 ignored; 39 filtered out;",
@@ -629,6 +667,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--self-test", nargs="?", const="all",
                         choices=("all", "preflight", "directories", "faults"))
     parser.add_argument("--tsan-log", type=Path)
+    parser.add_argument("--tsan-expected", type=int, default=1)
     parser.add_argument("--mutants", type=Path)
     args = parser.parse_args(argv)
     if args.mutants is not None:
@@ -638,10 +677,10 @@ def main(argv: list[str] | None = None) -> int:
         print("mutation evidence: complete nonempty batch caught by executed tests")
         return 0
     if args.tsan_log is not None:
-        if not tsan_workload_passed(args.tsan_log.read_text(encoding="utf-8")):
-            print("ERROR: TSan must execute exactly one passing, non-ignored production workload", file=sys.stderr)
+        if not tsan_workload_passed(args.tsan_log.read_text(encoding="utf-8"), expected=args.tsan_expected):
+            print(f"ERROR: TSan must execute exactly {args.tsan_expected} passing, non-ignored production workload(s)", file=sys.stderr)
             return 1
-        print("TSan production workload: 1 executed / 1 passed")
+        print(f"TSan production workload: {args.tsan_expected} executed / {args.tsan_expected} passed")
         return 0
     if args.self_test:
         suite = self_test_suite(args.self_test)

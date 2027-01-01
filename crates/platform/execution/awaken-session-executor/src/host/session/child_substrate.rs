@@ -178,11 +178,14 @@ mod tests {
             )])
             .model(ModelBinding::new("test", "model", "native"))
             .build();
-        let store = Arc::new(
-            awaken_dispatch::open_sqlite_dispatch_store_in_memory(awaken_time::system_clock())
+        let store =
+            Arc::new(
+                awaken_dispatch_store::open_sqlite_dispatch_store_in_memory(
+                    awaken_time::system_clock(),
+                )
                 .await
                 .expect("dispatch store"),
-        );
+            );
         let roots = crate::host::tests::ManagedSessionRootFixture::new().await;
         let host = roots
             .configure(

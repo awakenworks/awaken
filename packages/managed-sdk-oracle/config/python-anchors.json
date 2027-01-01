@@ -23,6 +23,7 @@
     { "version": "1.9.0", "role": "protocol_change_point", "reason": "typed Managed event-list filter and updated Managed declarations" },
     { "version": "1.10.0", "role": "protocol_change_point", "reason": "refusal stop details, repository error types, and unnamed multipart file transport" },
     { "version": "1.12.1", "role": "protocol_change_point", "reason": "WebFetch URL sources, Models lifecycle, preserved empty queries, and well-formed Session tool results" },
-    { "version": "2.18.0", "role": "current_oracle", "reason": "GA UserProfiles, action URLs, eligibility lists, Google managed data controls, multiagent_20261001, workflow_run event types, thread status filters, and removal of ?beta=true transport query" }
+    { "version": "2.18.0", "role": "protocol_change_point", "reason": "GA UserProfiles, action URLs, eligibility lists, Google managed data controls, multiagent_20261001, workflow_run event types, thread status filters, and removal of ?beta=true transport query" },
+    { "version": "2.25.0", "role": "current_oracle", "reason": "Session and Deployment async_tools, ModelCapabilities.async_tools, CustomTool permission_policy and open-object input_schema, AgentCustomToolUse evaluation fields, media/file session error objects, cryptanalysis refusal category, claude-opus-5-6 and claude-sonnet-5-6 models, and resource-specific *_id fields on delete responses and webhooks" }
   ]
 }

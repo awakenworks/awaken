@@ -15,8 +15,16 @@
 
 use std::collections::BTreeSet;
 
-use chrono::{Datelike, TimeZone, Timelike, Utc};
+use chrono::{Datelike, SecondsFormat, TimeZone, Timelike, Utc};
 use chrono_tz::Tz;
+
+/// One upcoming scheduled instant projected in both UTC and the schedule's IANA timezone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CronRunPreview {
+    pub utc_ms: u64,
+    pub utc: String,
+    pub local: String,
+}
 
 const MS_PER_MIN: u64 = 60_000;
 const MAX_CHRONO_TIMESTAMP_MS: u64 = i64::MAX as u64;
@@ -134,6 +142,44 @@ impl Cron {
             minute = minute.checked_add(1)?;
         }
         None
+    }
+
+    /// Validate a 5-field POSIX cron expression + IANA timezone and project up to `count`
+    /// upcoming runs strictly after `after_ms`. Read-only; reuses the canonical parser.
+    pub fn preview_runs(
+        expression: &str,
+        timezone: &str,
+        after_ms: u64,
+        count: usize,
+    ) -> Result<Vec<CronRunPreview>, String> {
+        let cron = Self::parse(expression.trim())
+            .map_err(|error| format!("invalid cron schedule: {error}"))?;
+        let tz: Tz = timezone
+            .trim()
+            .parse()
+            .map_err(|error| format!("invalid IANA timezone: {error}"))?;
+        let mut cursor = after_ms;
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            let Some(next) = cron.next_after_in(cursor, tz) else {
+                break;
+            };
+            let Some(instant) = Utc.timestamp_millis_opt(next as i64).single() else {
+                break;
+            };
+            out.push(CronRunPreview {
+                utc_ms: next,
+                utc: instant.to_rfc3339_opts(SecondsFormat::Secs, true),
+                local: instant
+                    .with_timezone(&tz)
+                    .to_rfc3339_opts(SecondsFormat::Secs, false),
+            });
+            cursor = next;
+        }
+        if count > 0 && out.is_empty() {
+            return Err("cron schedule has no upcoming run within the next year".into());
+        }
+        Ok(out)
     }
 }
 
@@ -353,5 +399,17 @@ mod tests {
             .expect("DST2 repeated 01:30");
         assert_eq!(first, millis("2026-11-01T05:30:00Z"), "DST2/E2 EDT");
         assert_eq!(second, millis("2026-11-01T06:30:00Z"), "DST2/E2 EST");
+    }
+
+    #[test]
+    fn preview_runs_projects_upcoming_instants_and_rejects_invalid_inputs() {
+        let runs = Cron::preview_runs("0 9 * * 1-5", "Asia/Shanghai", MON_0900, 3).unwrap();
+        assert_eq!(runs.len(), 3);
+        assert!(runs[0].local.ends_with("+08:00"));
+        assert!(runs[0].utc.ends_with('Z'));
+        assert!(runs[0].utc_ms < runs[1].utc_ms && runs[1].utc_ms < runs[2].utc_ms);
+
+        assert!(Cron::preview_runs("not-a-cron", "UTC", MON_0900, 3).is_err());
+        assert!(Cron::preview_runs("0 9 * * *", "Mars/Phobos", MON_0900, 3).is_err());
     }
 }

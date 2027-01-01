@@ -166,11 +166,22 @@ impl AgentChannelSource for BoundLocalChannelSource {
         }
         if let Some(cli) = cli {
             if !backend_owned && self.sandbox.is_container() {
+                let preserve_unattended_args = matches!(
+                    cli.unattended_permission_policy,
+                    awaken_acp_catalog::StaticUnattendedPermissionPolicy::LaunchArgs(args)
+                        if !args.is_empty()
+                            && args
+                                .iter()
+                                .all(|flag| launch.argv.iter().any(|arg| arg == flag))
+                );
                 launch.argv = cli
                     .container_argv
                     .iter()
                     .map(|part| (*part).to_string())
                     .collect();
+                if preserve_unattended_args {
+                    launch.project_unattended_mode(cli);
+                }
             }
 
             // The resolver's host config-home path is outside a namespace/container
@@ -1347,6 +1358,106 @@ mod tests {
             sandbox.command.lock().unwrap().is_none(),
             "a mismatched run must not spawn in the SessionEnvironment"
         );
+    }
+
+    #[tokio::test]
+    async fn backend_owned_agy_default_launch_omits_unattended_skip_permissions() {
+        let sandbox = Arc::new(CapturingAgentSandbox::local());
+        let source = bound_backend_owned_source(
+            sandbox.clone(),
+            "agy",
+            awaken_runtime_contract::resolved::BackendModelSelection::Default,
+            "",
+        );
+        let _session = awaken_run_executor_acp::open_agent_session(
+            &source,
+            &acp_activation("acp:agy"),
+            &awaken_runtime_contract::RuntimeRunContext::new(),
+        )
+        .await
+        .expect("default backend-owned agy launch opens cleanly");
+
+        let command = sandbox.command.lock().unwrap();
+        let argv = &command.as_ref().expect("spawned command").argv;
+        assert_eq!(
+            argv,
+            &vec!["agy".to_string(), "acp".into(), "--stdio".into()]
+        );
+        assert!(
+            !argv
+                .iter()
+                .any(|arg| arg == "--dangerously-skip-permissions"),
+            "default AGY launch must stay on the ACP approval path"
+        );
+    }
+
+    #[tokio::test]
+    async fn container_launch_preserves_unattended_launch_args_only_when_projected() {
+        // Cause/effect table for container argv rewrite on a LaunchArgs CLI:
+        // C1 default launch (unattended flag absent)  -> container_argv without bypass flag
+        // C2 unattended launch (flag already present) -> container_argv + bypass flag once
+        // C3 DenyAll on the same projected source     -> fail closed before spawn
+        let mut cli = *awaken_acp_catalog::acp_cli("claude").unwrap();
+        cli.container_argv = &["container-cli", "acp", "--stdio"];
+        cli.unattended_permission_policy =
+            awaken_acp_catalog::StaticUnattendedPermissionPolicy::LaunchArgs(&[
+                "--dangerously-skip-permissions",
+            ]);
+
+        for (case, resolved_argv, expect_flag) in [
+            ("C1 default", None, false),
+            (
+                "C2 unattended",
+                Some(vec![
+                    "local-cli".to_string(),
+                    "acp".into(),
+                    "--stdio".into(),
+                    "--dangerously-skip-permissions".into(),
+                ]),
+                true,
+            ),
+        ] {
+            let sandbox = Arc::new(CapturingAgentSandbox::default());
+            let source = BoundLocalChannelSource::from_environment(
+                sandbox.clone(),
+                LaunchSource::Projected(
+                    AcpLaunchRegistry::single_with_resolved_argv(
+                        cli,
+                        Arc::new(FakeResolver),
+                        resolved_argv,
+                    )
+                    .unwrap(),
+                ),
+                awaken_runtime_contract::resolved::Backend::from_ref("acp:claude"),
+                Vec::new(),
+                None,
+            );
+            let _session = awaken_run_executor_acp::open_agent_session(
+                &source,
+                &acp_activation("acp:claude"),
+                &awaken_runtime_contract::RuntimeRunContext::new(),
+            )
+            .await
+            .unwrap();
+            let command = sandbox.command.lock().unwrap();
+            let argv = &command.as_ref().expect("spawned command").argv;
+            assert_eq!(argv[..3], ["container-cli", "acp", "--stdio"], "{case}");
+            assert_eq!(
+                argv.iter()
+                    .filter(|arg| arg.as_str() == "--dangerously-skip-permissions")
+                    .count(),
+                usize::from(expect_flag),
+                "{case}"
+            );
+            assert!(
+                source
+                    .check_tool_narrowing(
+                        &awaken_runtime_contract::permission::ToolCapabilityNarrowing::DenyAll
+                    )
+                    .is_err(),
+                "C3 {case}: projected source still refuses DenyAll"
+            );
+        }
     }
 }
 

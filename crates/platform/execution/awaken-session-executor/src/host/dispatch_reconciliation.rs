@@ -146,7 +146,7 @@ mod tests {
         )
         .await
         .with_ephemeral_dispatch(Arc::new(
-            awaken_dispatch::open_sqlite_dispatch_store_in_memory(Arc::new(
+            awaken_dispatch_store::open_sqlite_dispatch_store_in_memory(Arc::new(
                 awaken_lease_testkit::ManualClock::new(0),
             ))
             .await
@@ -185,19 +185,25 @@ mod tests {
                 .is_some(),
             "M1 exit was committed before failed release"
         );
-        crate::host::session_worker_resolver(&host.run_assembly, &host.dispatch)
-            .expect("Host dispatch resolver")
-            .reconcile_worker_evidence()
-            .await
-            .unwrap();
-        crate::host::session_worker_resolver(&host.run_assembly, &host.dispatch)
-            .expect("Host dispatch resolver")
-            .reconcile_worker_evidence()
-            .await
-            .unwrap();
         assert_eq!(
             *source.released.lock().unwrap(),
-            [identities[1].clone(), identities[0].clone()]
+            [identities[1].clone()],
+            "M2 later Worker progresses in the same bounded tick without starvation"
+        );
+        crate::host::session_worker_resolver(&host.run_assembly, &host.dispatch)
+            .expect("Host dispatch resolver")
+            .reconcile_worker_evidence()
+            .await
+            .unwrap();
+        let released = source.released.lock().unwrap().clone();
+        assert!(
+            released.starts_with(&[identities[1].clone(), identities[0].clone()]),
+            "M3 retry releases retention-a after retention-b without losing order: {released:?}"
+        );
+        assert_eq!(
+            released.iter().filter(|id| *id == &identities[0]).count(),
+            1,
+            "M3 retention-a is released once on retry: {released:?}"
         );
         assert!(
             source.stops.lock().unwrap().is_empty(),
@@ -305,7 +311,7 @@ mod tests {
             .snapshot
             .identity;
         directory.deregister(&identity).await.unwrap();
-        let dispatch = awaken_dispatch::open_sqlite_dispatch_store_in_memory(Arc::new(
+        let dispatch = awaken_dispatch_store::open_sqlite_dispatch_store_in_memory(Arc::new(
             awaken_lease_testkit::ManualClock::new(100),
         ))
         .await
@@ -429,7 +435,7 @@ mod tests {
         )
         .await
         .with_ephemeral_dispatch(Arc::new(
-            awaken_dispatch::open_sqlite_dispatch_store_in_memory(Arc::new(
+            awaken_dispatch_store::open_sqlite_dispatch_store_in_memory(Arc::new(
                 awaken_lease_testkit::ManualClock::new(0),
             ))
             .await
@@ -526,7 +532,7 @@ mod tests {
         }
         let clock = Arc::new(awaken_lease_testkit::ManualClock::new(0));
         let dispatch = Arc::new(
-            awaken_dispatch::open_sqlite_dispatch_store_in_memory(clock.clone())
+            awaken_dispatch_store::open_sqlite_dispatch_store_in_memory(clock.clone())
                 .await
                 .unwrap(),
         );
@@ -667,7 +673,7 @@ mod tests {
                 let storage = tempfile::tempdir().unwrap();
                 let clock = Arc::new(awaken_lease_testkit::ManualClock::new(0));
                 let store = Arc::new(
-                    awaken_dispatch::open_sqlite_dispatch_store_in_memory(clock.clone())
+                    awaken_dispatch_store::open_sqlite_dispatch_store_in_memory(clock.clone())
                         .await
                         .unwrap(),
                 );
@@ -1047,7 +1053,7 @@ mod tests {
         let now = awaken_time::system_clock().now().as_epoch_ms();
         let clock = std::sync::Arc::new(awaken_lease_testkit::ManualClock::new(now));
         let store = Arc::new(
-            awaken_dispatch::open_sqlite_dispatch_store_in_memory(clock.clone())
+            awaken_dispatch_store::open_sqlite_dispatch_store_in_memory(clock.clone())
                 .await
                 .expect("dispatch store"),
         );
@@ -1181,7 +1187,7 @@ mod tests {
     async fn coordinator_only_executor(storage: &std::path::Path) -> Arc<ExecutorComponents> {
         let clock = awaken_time::system_clock();
         let store = Arc::new(
-            awaken_dispatch::open_sqlite_dispatch_store_in_memory(clock)
+            awaken_dispatch_store::open_sqlite_dispatch_store_in_memory(clock)
                 .await
                 .expect("dispatch store"),
         );
@@ -1295,7 +1301,7 @@ mod tests {
         let now = awaken_time::system_clock().now().as_epoch_ms();
         let clock = std::sync::Arc::new(awaken_lease_testkit::ManualClock::new(0));
         let store = Arc::new(
-            awaken_dispatch::open_sqlite_dispatch_store_in_memory(clock.clone())
+            awaken_dispatch_store::open_sqlite_dispatch_store_in_memory(clock.clone())
                 .await
                 .expect("dispatch store"),
         );
@@ -1427,7 +1433,7 @@ mod tests {
         let now = awaken_time::system_clock().now().as_epoch_ms();
         let clock = std::sync::Arc::new(awaken_lease_testkit::ManualClock::new(0));
         let store = Arc::new(
-            awaken_dispatch::open_sqlite_dispatch_store_in_memory(clock.clone())
+            awaken_dispatch_store::open_sqlite_dispatch_store_in_memory(clock.clone())
                 .await
                 .expect("dispatch store"),
         );
@@ -1524,7 +1530,7 @@ mod tests {
         let now = awaken_time::system_clock().now().as_epoch_ms();
         let clock = std::sync::Arc::new(awaken_lease_testkit::ManualClock::new(0));
         let store = Arc::new(
-            awaken_dispatch::open_sqlite_dispatch_store_in_memory(clock.clone())
+            awaken_dispatch_store::open_sqlite_dispatch_store_in_memory(clock.clone())
                 .await
                 .expect("dispatch store"),
         );

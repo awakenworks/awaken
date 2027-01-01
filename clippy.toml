@@ -53,6 +53,20 @@ disallowed-methods = [
   { path = "sqlx::Connection::connect_with", reason = "reach the database through the driver's pool owner" },
   { path = "sqlx::pool::PoolConnection::detach", reason = "a pooled connection stays under the pool's policy" },
   { path = "sqlx::pool::PoolConnection::leak", reason = "a pooled connection stays under the pool's policy" },
+
+  # R19: Sync-over-Async bridges (`block_on` / `block_in_place`) can deadlock
+  # single-threaded Tokio runtimes when paired with spawned release/cleanup
+  # tasks. Keep I/O async; only documented OS/FFI/fsync boundaries may opt in
+  # with an explicit `#[expect(clippy::disallowed_methods, reason = "..")]`.
+  { path = "tokio::runtime::Handle::block_on", reason = "keep I/O async; sync-over-async bridges risk current-thread deadlocks" },
+  { path = "tokio::runtime::Runtime::block_on", reason = "keep I/O async; sync-over-async bridges risk current-thread deadlocks" },
+  { path = "tokio::task::block_in_place", reason = "keep I/O async; block_in_place panics on current-thread runtimes" },
+
+  # R20: Blocking a Tokio worker thread with `std::thread::sleep` starves
+  # heartbeats, lease renewals, and timers. Use `tokio::time::sleep` in async
+  # code; only dedicated OS threads, `spawn_blocking`, or sync Drop guards may
+  # opt in with `#[expect(clippy::disallowed_methods, reason = "..")]`.
+  { path = "std::thread::sleep", reason = "use tokio::time::sleep in async code; blocking worker threads starves heartbeats and leases" },
 ]
 disallowed-types = [
   # R10: connect options belong to the SQLite pool owner (this also covers

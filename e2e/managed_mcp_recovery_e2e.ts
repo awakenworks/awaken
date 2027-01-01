@@ -248,7 +248,7 @@ async function main(): Promise<void> {
       // `bind-environment` adoption commits).
       await waitForValue(
         async () => {
-          if (!oldFixtures.every((fixture: any) => fixture.calls.some((call: any) => call.method === 'initialize'))) {
+          if (!oldFixtures.every((fixture: (typeof oldFixtures)[number]) => fixture.calls.some((call: any) => call.method === 'initialize'))) {
             return false;
           }
           try {

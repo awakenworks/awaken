@@ -207,6 +207,15 @@ fn resolve_stable_sandbox_base(deployment: &ResolvedDeployment) -> Option<std::p
     }
 }
 
+/// Construct the canonical filesystem-backed local sandbox quiescence observer
+/// scoped strictly to `sandbox_base`.
+#[must_use]
+pub fn local_sandbox_quiescence_observer(
+    sandbox_base: std::path::PathBuf,
+) -> Arc<dyn awaken_process_startup::LocalSandboxQuiescenceObserver> {
+    Arc::new(FsLocalSandboxQuiescenceObserver { sandbox_base })
+}
+
 struct FsLocalSandboxQuiescenceObserver {
     sandbox_base: std::path::PathBuf,
 }

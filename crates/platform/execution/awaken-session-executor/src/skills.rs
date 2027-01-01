@@ -546,8 +546,8 @@ mod tests {
         use awaken_skill_store::{
             FsSkillStore, SkillBundleFile, SkillDefinition, SkillStore, SkillVersion, bundle_sha256,
         };
-        let root = std::env::temp_dir().join(format!("awaken-skillsrc-{}", std::process::id()));
-        std::fs::remove_dir_all(&root).ok();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_path_buf();
         let store = FsSkillStore::open(&root).unwrap();
         let body = b"---\ndescription: say hi\n---\nHELLO".to_vec();
         let bundle = vec![SkillBundleFile {
@@ -601,7 +601,6 @@ mod tests {
         assert_eq!(spec.description, "say hi");
         assert_eq!(spec.provenance, SkillProvenance::Delivered);
         assert!(spec.body.contains("HELLO"));
-        std::fs::remove_dir_all(&root).ok();
     }
 
     #[tokio::test]
@@ -614,7 +613,8 @@ mod tests {
         // registry rebuild or exposed sandbox root. Decision rules:
         // LA1=C1+C2=>E1; LA2=C1+C2+C3=>E1+E2. An absent source remains the
         // existing no-Skill `None` path; Managed never supplies this live root.
-        let base = std::env::temp_dir().join(format!("awaken-authored-{}", std::process::id()));
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().to_path_buf();
         let provider = LocalProvider::new(&base);
         let env = Arc::new(
             awaken_session_environment::SandboxEnvironment::workdir(
@@ -676,11 +676,8 @@ mod tests {
         // builder (`managed_session_ignores_unbound_host_skill_sources` owns
         // their integration row). Direct live authoring remains owned by
         // `agent_authored_skill_is_discovered_live_from_the_workspace`.
-        let base = std::env::temp_dir().join(format!(
-            "awaken-managed-skill-authority-{}",
-            std::process::id()
-        ));
-        std::fs::remove_dir_all(&base).ok();
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().to_path_buf();
         let env = Arc::new(
             awaken_session_environment::SandboxEnvironment::workdir(
                 LocalProvider::new(&base)
@@ -745,7 +742,6 @@ mod tests {
         );
 
         env.lifecycle().dispose().await.unwrap();
-        std::fs::remove_dir_all(base).ok();
     }
 
     #[tokio::test]
@@ -912,8 +908,8 @@ mod tests {
     async fn a_negotiated_skills_dir_is_scanned_instead_of_the_default() {
         // A hand/agent that authors skills under a non-default dir (its
         // `plugin_config.skills_dir`) is discovered there — the dir is not hardcoded.
-        let base = std::env::temp_dir().join(format!("awaken-skilldir-{}", std::process::id()));
-        std::fs::remove_dir_all(&base).ok();
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().to_path_buf();
         let env = Arc::new(
             awaken_session_environment::SandboxEnvironment::workdir(
                 LocalProvider::new(&base)
@@ -971,11 +967,8 @@ mod tests {
         // R2=C1+C2=>E1; R4=C2+C3=>E2; R5=same-name=>E3;
         // R6=C4=>current-old+next-new. Repository realization itself is reused;
         // this builder neither clones nor fetches.
-        let base = std::env::temp_dir().join(format!(
-            "awaken-repository-skill-snapshot-{}",
-            std::process::id()
-        ));
-        std::fs::remove_dir_all(&base).ok();
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().to_path_buf();
         let env = Arc::new(
             awaken_session_environment::SandboxEnvironment::workdir(
                 LocalProvider::new(&base)
@@ -1094,7 +1087,6 @@ mod tests {
         assert!(next.iter().any(|skill| skill.name == "Late"));
 
         env.lifecycle().dispose().await.unwrap();
-        std::fs::remove_dir_all(base).ok();
     }
 
     #[tokio::test]
@@ -1165,11 +1157,8 @@ mod tests {
         // valid same-named Skill. E1 construction fails on C1 before any prompt
         // is published; C2 cannot replace the attached binding/version/hash
         // authority. R8=C1+C2=>E1.
-        let base = std::env::temp_dir().join(format!(
-            "awaken-managed-skill-integrity-{}",
-            std::process::id()
-        ));
-        std::fs::remove_dir_all(&base).ok();
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().to_path_buf();
         let env = Arc::new(
             awaken_session_environment::SandboxEnvironment::workdir(
                 LocalProvider::new(&base)
@@ -1212,6 +1201,5 @@ mod tests {
         assert!(error.contains("bundle hash mismatch"), "R8/E1: {error}");
 
         env.lifecycle().dispose().await.unwrap();
-        std::fs::remove_dir_all(base).ok();
     }
 }

@@ -4,8 +4,18 @@ import { textForLocale, type AgentsLocale, text as uiText, useTranslationUpdates
 import ApiProblemNotice from "../app/ApiProblemNotice";
 import { useSubmittedDraft } from "../../lib/useSubmittedDraft";
 import { useApplicationProtocolHistory } from "../../lib/useApplicationProtocolHistory";
-import { ArrowRight, RefreshCw, TriangleAlert, X } from "@awaken/ui/icons";
-import { InlineNotice, Button, Card, ChatApproval, ChatComposer, ChatMarkdown, ChatMessage, ChatMessageList, ChatThinking, CopyButton, ToolCallCard, type ToolCallTone } from "@awaken/ui";
+import { ArrowRight, Code2, RefreshCw, TriangleAlert, X } from "@awaken/ui/icons";
+import { Button, Card, CopyButton, InlineNotice, ResizableSplitPane } from "@awaken/ui/core";
+import {
+  ChatApproval,
+  ChatComposer,
+  ChatMarkdown,
+  ChatMessage,
+  ChatMessageList,
+  ChatThinking,
+  ToolCallCard,
+  type ToolCallTone,
+} from "@awaken/ui/ai";
 import { useChat } from "@ai-sdk/react";
 import { DefaultChatTransport, getToolName, isToolUIPart, lastAssistantMessageIsCompleteWithApprovalResponses, type DynamicToolUIPart, type ToolUIPart, type UIMessage } from "ai";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -16,6 +26,8 @@ import { EmptyState, Pill } from "../ui";
 import { ws } from "../../lib/api/client";
 import { currentToolApproval, toolApprovalScope, useSessionExecutionEvidence } from "../../lib/session-execution-evidence";
 import ToolApprovalReviewDetails from "./ToolApprovalReviewDetails";
+import SandboxLiveCodePane from "./SandboxLiveCodePane";
+import type { AgentIntegrationCapabilities } from "../../lib/agent-integration-code";
 import { AgUiConversation, ProtocolEventInspector, inspectProtocolSse, protocolEventType, previewToolLabel, retainProtocolEvents, type PreviewAccess, type PreviewProtocol, type PreviewProtocolEvent } from "./ProtocolDebugger";
 
 /** Attach to the owned Thread after its last committed message. */
@@ -131,6 +143,7 @@ export default function AgentTestConversation({
   initialMessage,
   initialProtocol = "ai-sdk",
   integrationContext,
+  capabilities,
 }: {
   agentName?: string | null;
   access: PreviewAccess;
@@ -145,10 +158,14 @@ export default function AgentTestConversation({
   initialMessage?: string;
   initialProtocol?: PreviewProtocol;
   integrationContext?: ProtocolHelpContext;
+  capabilities?: AgentIntegrationCapabilities;
 }) {
   useTranslationUpdates();
   const app = useApp();
   const [protocol, setProtocol] = useState<PreviewProtocol>(initialProtocol);
+  const [showLiveCode, setShowLiveCode] = useState(false);
+  const [lastPrompt, setLastPrompt] = useState<string | undefined>(initialMessage);
+  const [focusedEvent, setFocusedEvent] = useState<PreviewProtocolEvent | null>(null);
   const [protocolEvents, setProtocolEvents] = useState<PreviewProtocolEvent[]>([]);
   const eventSequence = useRef(0);
   const { draft, setDraft, beginSubmission, restoreSubmission, finishSubmission } = useSubmittedDraft(initialMessage);
@@ -322,6 +339,8 @@ export default function AgentTestConversation({
     if (!draft.trim() || busy || restarting || recovering || !conversationReady || awaitingApproval || retryDecision) return;
     if (retryInput) { await retryOriginal(); return; }
     const text = beginSubmission();
+    setLastPrompt(text);
+    setFocusedEvent(null);
     sentAt.current = Date.now();
     try {
       await sendMessage({ text });
@@ -346,16 +365,18 @@ export default function AgentTestConversation({
           <span className="mut agent-preview-chat__scope">{labels?.scope ?? uiText("Temporary preview")}</span>
           {latencyMs != null && <Pill tone="neutral"><UiText message="{value0} ms" values={{ value0: latencyMs }} /></Pill>}
         </span>
-        <Button variant="ghost" style={{ height: 24 }} disabled={!canRestart || restarting || busy || reconnecting || agUiBlocked || awaitingApproval || pendingRecovery} loading={restarting} loadingLabel={uiText("Authorizing…")} onClick={onNew}>
-          <RefreshCw /> {labels?.restart ?? uiText("New preview")}
-        </Button>
+        <span className="row" style={{ gap: 10, flexShrink: 0 }}>
+          <Link className="protocol-help-link" target="_blank" rel="noreferrer" to={`/w/${encodeURIComponent(app.workspaceId)}/sessions/${encodeURIComponent(access.sessionId)}`}>{uiText("Open full Session")}</Link>
+          <Button variant="ghost" style={{ height: 24 }} disabled={!canRestart || restarting || busy || reconnecting || agUiBlocked || awaitingApproval || pendingRecovery} loading={restarting} loadingLabel={uiText("Authorizing…")} onClick={onNew}>
+            <RefreshCw /> {labels?.restart ?? uiText("New preview")}
+          </Button>
+        </span>
       </div>
       <AgentTestEffectsNotice />
       {awaitingApproval ? <div className="ui-stack">
         {reviewEvidence.error ? <ApiProblemNotice error={reviewEvidence.error} /> : null}
         <Button variant="ghost" disabled={busy || retryDecision} onClick={() => { history.refetch(); void reviewEvidence.refetch(); }}>{uiText("Read current request again")}</Button>
       </div> : null}
-      <Link className="protocol-help-link" target="_blank" rel="noreferrer" to={`/w/${encodeURIComponent(app.workspaceId)}/sessions/${encodeURIComponent(access.sessionId)}`}>{uiText("Open full Session")}</Link>
       {startError ? <ApiProblemNotice error={startError} actions={onConfigure ? <Button variant="secondary" onClick={() => onConfigure()}>{uiText("Review configuration")}</Button> : undefined} /> : null}
       <div className="agent-preview-protocol-bar">
         <div className="agent-preview-protocol-switch" role="group" aria-label={uiText("Preview protocol")}>
@@ -375,9 +396,19 @@ export default function AgentTestConversation({
         <span className="mut">
           {uiText("Use AI SDK or AG-UI with the same Session.")}
         </span>
-        <Link className="protocol-help-link" target="_blank" rel="noreferrer" to={protocolHelpPath(app.workspaceId, protocol, integrationContext)}>
-          {uiText("Connection and API key guide")} <ArrowRight />
-        </Link>
+        <span className="row" style={{ gap: 8, flexWrap: "wrap" }}>
+          <Button
+            variant={showLiveCode ? "secondary" : "ghost"}
+            style={{ height: 28 }}
+            aria-pressed={showLiveCode}
+            onClick={() => setShowLiveCode((open) => !open)}
+          >
+            <Code2 size={14} /> {uiText("Live code")}
+          </Button>
+          <Link className="protocol-help-link" target="_blank" rel="noreferrer" to={protocolHelpPath(app.workspaceId, protocol, integrationContext)}>
+            {uiText("Connection and API key guide")} <ArrowRight />
+          </Link>
+        </span>
       </div>
       {stale && (
         <InlineNotice tone="warning" icon={<TriangleAlert />} style={{ marginBottom: 8 }}>
@@ -386,6 +417,9 @@ export default function AgentTestConversation({
           </span>
         </InlineNotice>
       )}
+      {(() => {
+        const conversationArea = (
+          <>
       <div className="agent-preview-conversation" hidden={protocol !== "ai-sdk"} ref={conversationRef}>
       <ChatMessageList
         className="agent-preview-chat__list"
@@ -502,12 +536,49 @@ export default function AgentTestConversation({
         active={protocol === "ag-ui"}
         suspended={restarting}
         onBlockedChange={setAgUiBlocked}
-        onEvent={(direction, type, payload) => appendProtocolEvent("ag-ui", direction, type, payload)}
+        onEvent={(direction, type, payload) => {
+          if (direction === "request" && type === "RUN_AGENT" && payload && typeof payload === "object" && "message" in payload && typeof (payload as { message?: unknown }).message === "string") {
+            setLastPrompt((payload as { message: string }).message);
+          }
+          appendProtocolEvent("ag-ui", direction, type, payload);
+        }}
       />
+          </>
+        );
+        if (!showLiveCode) return conversationArea;
+        return (
+          <ResizableSplitPane
+            className="agent-preview-split"
+            defaultRatio={56}
+            minRatio={32}
+            maxRatio={75}
+            storageKey="awaken.console.sandbox.codeSplit"
+            handleLabel={uiText("Resize preview and live code panes")}
+            start={conversationArea}
+            end={
+              <SandboxLiveCodePane
+                protocol={protocol}
+                agentName={displayName}
+                integrationContext={integrationContext}
+                capabilities={capabilities}
+                awaitingApproval={awaitingApproval}
+                samplePrompt={lastPrompt}
+                focusedEvent={focusedEvent}
+                guideHref={protocolHelpPath(app.workspaceId, protocol, integrationContext)}
+              />
+            }
+          />
+        );
+      })()}
       <details className="agent-test-execution-details">
       <summary>{uiText("Execution details")}</summary>
       <ProtocolEventInspector
         events={protocolEvents.filter((event) => event.protocol === protocol)}
+        access={access}
+        onLocateInCode={(event) => {
+          setFocusedEvent(event);
+          setShowLiveCode(true);
+        }}
         onClear={() => setProtocolEvents((current) => current.filter((event) => event.protocol !== protocol))}
       />
       </details>

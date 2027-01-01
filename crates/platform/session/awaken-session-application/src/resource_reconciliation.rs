@@ -383,10 +383,14 @@ impl SessionResourceReconciliation {
                     return result;
                 }
                 match self
-                    .reconcile_persisted_resources(owner_scope, session.into_snapshot())
+                    .reconcile_persisted_resources_if_progressed(
+                        owner_scope,
+                        session.into_snapshot(),
+                    )
                     .await
                 {
-                    Ok(session) => result.settled.push(session),
+                    Ok(Some(session)) => result.settled.push(session),
+                    Ok(None) => {}
                     Err(SessionPreparationError::NotFound) => {
                         // An eager terminal-cleanup actor may commit the delete
                         // tombstone after this scan captured its candidate. The
@@ -445,6 +449,53 @@ impl SessionResourceReconciliation {
             )
             .await
             .map(SessionAggregate::into_snapshot)
+        })
+    }
+
+    /// Reconcile one persisted Session and return `Ok(Some(session))` only when
+    /// this pass actually executed an effect or advanced the durable root.
+    /// Pure `Hold` and unchanged `WaitForExternalWorker` passes return `Ok(None)`
+    /// so background recovery does not inflate `settled` or trigger cascading
+    /// cutover-validation scans when nothing changed.
+    fn reconcile_persisted_resources_if_progressed<'a>(
+        &'a self,
+        owner_scope: &'a str,
+        session: PersistedSession,
+    ) -> futures_util::future::BoxFuture<
+        'a,
+        Result<Option<PersistedSession>, SessionPreparationError>,
+    > {
+        Box::pin(async move {
+            let before_revision = session.revision;
+            let session = self
+                .credentials
+                .ensure_repository_credentials_pinned(owner_scope, session)
+                .await?;
+            let instruction = SessionResourceReconciliationInstruction::decide(&session);
+            if instruction == SessionResourceReconciliationInstruction::Hold {
+                return Ok((session.revision != before_revision).then_some(session));
+            }
+            if instruction == SessionResourceReconciliationInstruction::ReleaseTerminal {
+                let Some(committed) = self
+                    .terminal_cleanups
+                    .release_terminal_resources(owner_scope, session.session_id.as_str())
+                    .await?
+                else {
+                    // Terminal deletion committed its tombstone.
+                    return Ok(Some(session));
+                };
+                return Ok((committed.revision != before_revision).then_some(committed));
+            }
+            let updated = self
+                .reconcile_prepared_resources(
+                    owner_scope,
+                    crate::mutation::aggregate_from_snapshot(session)
+                        .map_err(repository_preparation)?,
+                    instruction,
+                )
+                .await
+                .map(SessionAggregate::into_snapshot)?;
+            Ok(Some(updated))
         })
     }
 

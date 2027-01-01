@@ -3,6 +3,11 @@
 // @formal reason: all state transitions to SessionContinuations::request_environment_suspend and
 // @formal reason: owns no Session, lease, or authorization state of its own.
 //! Coordinator route for explicit backend Sandbox suspension (`POST /v1/awaken/sessions/{id}/sandbox/suspend`).
+//!
+//! **Deprecated** in favor of `POST /v1/awaken/sessions/{id}/suspend`.
+//! Kept for backwards compatibility; responses emitted by this route include
+//! RFC 8594 `Deprecation: true` and
+//! `Link: </v1/awaken/sessions/{id}/suspend>; rel="successor-version"`.
 
 use std::sync::Arc;
 
@@ -17,7 +22,9 @@ use axum::routing::post;
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 
-use crate::application_access::{RequiredWorkspaceScope, problem};
+use crate::application_access::{
+    RequiredWorkspaceScope, mark_deprecated_with_successor, percent_encode_path_segment, problem,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub(crate) struct SessionSandboxSuspendResponse {
@@ -47,12 +54,30 @@ async fn suspend(
     RequiredWorkspaceScope(workspace_id): RequiredWorkspaceScope,
     Path(id): Path<String>,
 ) -> Response {
-    let session_id = SessionId::from(id.as_str());
-    let now_unix_ms = state.clock.now_ms();
-    match state
-        .sessions
+    let mut response = suspend_session_sandbox(
+        state.sessions.as_ref(),
+        state.clock.as_ref(),
+        &workspace_id,
+        &id,
+    )
+    .await;
+    let encoded_id = percent_encode_path_segment(&id);
+    let successor = format!("/v1/awaken/sessions/{encoded_id}/suspend");
+    mark_deprecated_with_successor(&mut response, &successor);
+    response
+}
+
+pub(crate) async fn suspend_session_sandbox(
+    sessions: &SessionApplication,
+    clock: &dyn WallClock,
+    workspace_id: &str,
+    id: &str,
+) -> Response {
+    let session_id = SessionId::from(id);
+    let now_unix_ms = clock.now_ms();
+    match sessions
         .continuations()
-        .request_environment_suspend(&workspace_id, &session_id, now_unix_ms)
+        .request_environment_suspend(workspace_id, &session_id, now_unix_ms)
         .await
     {
         Ok(persisted) => {
@@ -218,6 +243,16 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers().get("deprecation"),
+            Some(&axum::http::HeaderValue::from_static("true"))
+        );
+        assert_eq!(
+            resp.headers().get(axum::http::header::LINK),
+            Some(&axum::http::HeaderValue::from_static(
+                "</v1/awaken/sessions/sesn_unmat/suspend>; rel=\"successor-version\""
+            ))
+        );
         let body: SessionSandboxSuspendResponse =
             serde_json::from_slice(&to_bytes(resp.into_body(), 64 * 1024).await.unwrap()).unwrap();
         assert_eq!(body.sandbox_state, "unmaterialized");
@@ -329,17 +364,28 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 
-        // R7: Nonexistent Session -> 404 Not Found.
+        // R7: Nonexistent Session with adversarial characters -> 404 Not Found, still emits
+        // Deprecation + percent-encoded Link without header injection.
         let resp = app
             .clone()
             .oneshot(
-                Request::post("/v1/awaken/sessions/sesn_missing/sandbox/suspend")
+                Request::post("/v1/awaken/sessions/sesn%20%3Cinject%3E/sandbox/suspend")
                     .body(Body::empty())
                     .unwrap(),
             )
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            resp.headers().get("deprecation"),
+            Some(&axum::http::HeaderValue::from_static("true"))
+        );
+        assert_eq!(
+            resp.headers().get(axum::http::header::LINK),
+            Some(&axum::http::HeaderValue::from_static(
+                "</v1/awaken/sessions/sesn%20%3Cinject%3E/suspend>; rel=\"successor-version\""
+            ))
+        );
 
         // R8: Restoring Session -> 409 Conflict.
         let mut restoring = sample_persisted("sesn_restoring");

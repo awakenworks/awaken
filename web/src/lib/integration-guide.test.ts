@@ -12,7 +12,7 @@ import { HttpAgent } from "@ag-ui/client";
 import canonicalChat from "@awaken/application-example/Chat.tsx?raw";
 import canonicalAccess from "@awaken/application-example/browser-access.ts?raw";
 import { PROTOCOLS } from "./protocol-guide";
-import { applicationAuthorizationExample, applicationStarterPrompt, appStarterDocsUrl, browserConnectionOptions, browserIntegrationFiles, browserIntegrationExample, integrationEnvironment, integrationMarkdown, integrationPrompt, protocolExample, type IntegrationGuideContext } from "./integration-guide";
+import { applicationAuthorizationExample, applicationStarterPrompt, appStarterDocsUrl, browserConnectionOptions, browserIntegrationFiles, browserIntegrationExample, clientSessionCurlExample, integrationEnvironment, integrationMarkdown, integrationPrompt, llmsIndexDocument, protocolContractDocument, protocolExample, rustEmbeddedContractDocument, type IntegrationGuideContext } from "./integration-guide";
 import { a2aClientExample, mcpClientExample, sdkInstallCommand, sdkPackageSpec, sdkSupportSource } from "./sdk-examples";
 
 const require=createRequire(new URL("../../../e2e/package.json",import.meta.url));
@@ -58,6 +58,8 @@ describe("one protocol guide and coding-prompt projection",()=>{
     expect(md).toContain("node --env-file=.env integration.mjs");
     expect(md).toContain(protocolExample(method.id,guide));
     expect(md).toContain("Troubleshooting");
+    expect(md).not.toContain("/v1/awaken/client-tokens");
+    expect(prompt).not.toContain("/v1/awaken/client-tokens");
     expect(prompt).toContain(`"protocol": "${method.id}"`);
     if(["managed","ai-sdk","ag-ui"].includes(method.id)) {
       expect(prompt).toContain('"agent_version": 7');expect(prompt).toContain("version=7#protocol-");
@@ -75,7 +77,7 @@ describe("one protocol guide and coding-prompt projection",()=>{
     // D3 dependency declarations -> one installation source, not latest SDK
     // defaults. The separately qualified A2A/MCP compatibility lines stay on
     // their installed major/minor; unsupported names refuse instead of guessing.
-    expect(sdkPackageSpec("@anthropic-ai/sdk")).toMatch(/^@anthropic-ai\/sdk@1\.18\.0$/);
+    expect(sdkPackageSpec("@anthropic-ai/sdk")).toMatch(/^@anthropic-ai\/sdk@1\.25\.0$/);
     expect(sdkPackageSpec("ai")).toBe("ai@^7.0.36");
     expect(sdkPackageSpec("@ai-sdk/react")).toBe("@ai-sdk/react@^4.0.39");
     expect(sdkPackageSpec("@a2a-js/sdk")).toBe("@a2a-js/sdk@0.3");
@@ -86,8 +88,8 @@ describe("one protocol guide and coding-prompt projection",()=>{
   it.each(PROTOCOLS)("$id carries its exact canonical companion source without another setup",method=>{
     // DT-BUNDLE S1 Managed example imports the original support module ->
     // page copy, downloaded bundle and standalone coding prompt include that
-    // same real source. S2 AI SDK / AG-UI (native /v1/awaken/client-tokens)
-    // and A2A/MCP -> zero @anthropic-ai/sdk or support.mjs dependency.
+    // same real source. S2 AI SDK / AG-UI (native /v1/awaken/client-sessions)
+    // and A2A/MCP/LLM Gateway -> zero support.mjs dependency.
     const guide=context(method.id),support=sdkSupportSource(method.id);
     const md=integrationMarkdown(guide),prompt=integrationPrompt(guide);
     if(method.id==="managed") {
@@ -150,8 +152,9 @@ describe("one protocol guide and coding-prompt projection",()=>{
   for(const protocol of ["ai-sdk","ag-ui"] as const) {
     it.each([false,true])(`${protocol} backend authorizer resolves caller access before mint (allowed=%s)`,async allowed=>{
       // DT-AUTH A1 denied caller -> zero issuance HTTP. A2 allowed caller +
-      // exact existing relation -> one narrow token for that protocol/binding,
-      // including on renewal, never Session creation or browser-supplied ids.
+      // exact existing relation -> one narrow token via canonical
+      // /v1/awaken/sessions/:id/tokens (with optional readOnly narrowing and
+      // allowed_origin pinning), never Session creation or browser-supplied ids.
       const requests:{url:string;body:Record<string,unknown>}[]=[];
       const run=new AsyncFunction("fetch",strip(applicationAuthorizationExample(protocol))+"\nreturn createAwakenAuthorizer;");
       const create=await run(async(url:string|URL,init:RequestInit)=>{
@@ -160,8 +163,8 @@ describe("one protocol guide and coding-prompt projection",()=>{
           access_token:"inert-short-token", // awaken-allow(secret): controlled short-token fixture
           expires_at:"2099-01-01T00:00:00Z",
           session_id:"session-exact",
-          thread_id:"thread-exact",
-          agent_id:"reviewer",
+          external_thread_id:"thread-exact",
+          allowed_origin:"https://app.example.test",
           endpoints:{ai_sdk:"/v1/ai-sdk/threads/thread-exact/runs",ag_ui:"/v1/ag-ui"},
         });
       });
@@ -171,15 +174,76 @@ describe("one protocol guide and coding-prompt projection",()=>{
       }});
       if(!allowed)await expect(authorize("authenticated-user","conversation-owned")).rejects.toThrow("denied");
       else {
-        const grant=await authorize("authenticated-user","conversation-owned");
+        const grant=await authorize("authenticated-user","conversation-owned",{allowedOrigin:"https://app.example.test"});
         expect(requests).toEqual([{
-          url:"/v1/awaken/client-tokens",
-          body:{external_thread_id:"thread-exact",session_id:"session-exact",protocols:[protocol],operations:["thread.run","thread.messages.read"],expires_in_seconds:900},
+          url:"/v1/awaken/sessions/session-exact/tokens",
+          body:{external_thread_id:"thread-exact",protocols:[protocol],operations:["thread.run","thread.messages.read"],expires_in_seconds:300,allowed_origin:"https://app.example.test"},
         }]);
-        expect(grant).toMatchObject({session_id:"session-exact",thread_id:"thread-exact",agent_id:"reviewer"});
+        expect(grant).toMatchObject({session_id:"session-exact",thread_id:"thread-exact",agent_id:"reviewer",allowed_origin:"https://app.example.test"});
         expect(JSON.stringify(grant)).not.toContain("backend-key");
       }
       expect(requests).toHaveLength(allowed?1:0);
+    });
+
+    it(`${protocol} browser connector supports public hosted HTTPS data-plane and refuses insecure/foreign destinations`, async () => {
+      // DT-HOSTED-BROWSER: H1 same-origin BFF token endpoint + cross-origin HTTPS
+      // public data-plane protocolBase -> readMessages, runUrl, reconnectUrl, and
+      // DELETE stop all target the hosted data-plane origin with credentials:'omit';
+      // H2 non-loopback HTTP cross-origin protocolBase and foreign/control-plane
+      // destinations fail closed with 0 I/O.
+      const seen: { url: string; method: string; credentials?: RequestCredentials }[] = [];
+      const connect = await browserConnector(async (input, init = {}) => {
+        const href = input instanceof Request ? input.url : String(input);
+        const method = init.method ?? (input instanceof Request ? input.method : "GET");
+        seen.push({ url: href, method, credentials: init.credentials });
+        if (href === "https://app.example.test/api/awaken-token") {
+          return Response.json({
+            access_token: "inert-hosted-token", // awaken-allow(secret): controlled hosted fixture
+            expires_at: "2099-01-01T00:00:00Z",
+            thread_id: "thr_hosted_1",
+            agent_id: "reviewer",
+          });
+        }
+        if (method === "DELETE") {
+          return Response.json({ id: "stop_hosted", thread_id: "session-hosted" }, { status: 202 });
+        }
+        return Response.json({ items: [{ id: "m1" }] });
+      });
+
+      const access = await connect({
+        protocol,
+        authorizationUrl: "/api/awaken-token",
+        protocolBase: `https://client.awaken.example/v1/${protocol}`,
+        conversationId: "conv_hosted",
+      });
+      expect(access.runUrl).toBe(`https://client.awaken.example/v1/${protocol}/threads/thr_hosted_1/runs`);
+      expect(access.messages).toEqual([{ id: "m1" }]);
+      if (protocol === "ai-sdk") {
+        expect(access.reconnectUrl("m1")).toBe("https://client.awaken.example/v1/ai-sdk/threads/thr_hosted_1/stream?after=m1");
+      }
+      await access.stop();
+      expect(seen.map(s => `${s.method} ${s.url}`)).toEqual([
+        "POST https://app.example.test/api/awaken-token",
+        `GET https://client.awaken.example/v1/${protocol}/threads/thr_hosted_1/messages`,
+        `DELETE https://client.awaken.example/v1/${protocol}/threads/thr_hosted_1/runs`,
+      ]);
+      expect(seen[1].credentials).toBe("omit");
+      expect(seen[2].credentials).toBe("omit");
+
+      // Foreign origin and control-plane paths must be refused with 0 I/O
+      const countBefore = seen.length;
+      await expect(access.request("https://evil.example/v1/ai-sdk/threads/thr_hosted_1/runs")).rejects.toThrow("Unexpected protocol destination");
+      await expect(access.request("https://client.awaken.example/v1/sessions")).rejects.toThrow("Unexpected protocol destination");
+      expect(seen).toHaveLength(countBefore);
+
+      // Insecure remote HTTP protocolBase must fail closed before calling BFF
+      await expect(connect({
+        protocol,
+        authorizationUrl: "/api/awaken-token",
+        protocolBase: `http://client.awaken.example/v1/${protocol}`,
+        conversationId: "conv_hosted",
+      })).rejects.toThrow("Unexpected authorization or protocol destination");
+      expect(seen).toHaveLength(countBefore);
     });
 
     it.each([200,401,403,503])(`${protocol} browser history and Stop preserve binding on HTTP %s`,async status=>{
@@ -356,14 +420,72 @@ describe("application-neutral starter contract", () => {
     const prompt = applicationStarterPrompt(locale, "https://agents.example.test///");
     expect(prompt).toContain("https://agents.example.test");
     expect(prompt).not.toContain("https://agents.example.test///");
-    expect(prompt).toContain("/v1/awaken/client-tokens");
+    expect(prompt).toContain("/v1/awaken/sessions/:id/*");
+    expect(prompt).toContain("/v1/awaken/agents/:id/extensions");
+    expect(prompt).toContain("allowed_origin");
+    expect(prompt).toContain("browser_origins");
     expect(prompt).toContain("/v1/sessions");
-    expect(prompt).toContain("/v1/application-access-tokens");
     expect(prompt).toContain("/v1/ai-sdk/threads");
-    expect(prompt).toContain("/sandbox/suspend");
     expect(prompt).toContain("SKILL.md");
     expect(prompt).toContain("user.tool_confirmation");
-    expect(Buffer.byteLength(prompt, "utf8")).toBeLessThan(16_384);
+    expect(prompt).toContain("DefaultChatTransport");
+    expect(prompt).toContain("res.on('close')");
+    expect(Buffer.byteLength(prompt, "utf8")).toBeLessThan(24_576);
     expect(prompt).not.toMatch(/豆包|WorkBuddy|Claude Design/i);
+
+    const aiSdkBundle = applicationStarterPrompt(locale, "https://agents.example.test", "ai-sdk");
+    expect(aiSdkBundle).toContain("lastAssistantMessageIsCompleteWithApprovalResponses");
+    expect(aiSdkBundle).not.toContain("new HttpAgent");
+    const agUiBundle = applicationStarterPrompt(locale, "https://agents.example.test", "ag-ui");
+    expect(agUiBundle).toContain("new HttpAgent");
+    expect(agUiBundle).not.toContain("lastAssistantMessageIsCompleteWithApprovalResponses");
+
+    const gatewayBundle = applicationStarterPrompt(locale, "https://agents.example.test", "llm-gateway");
+    expect(gatewayBundle).toContain("POST /v1/messages");
+    expect(gatewayBundle).toContain("POST /v1/responses");
+    expect(gatewayBundle).toContain("GET /v1/config/catalog");
+    expect(gatewayBundle).toContain("/v1/awaken/sessions/:id/*");
+  });
+
+  it("stays single-source with docs/llms.txt for LLM Gateway and Track B Rust Embedded SDK", () => {
+    const index = llmsIndexDocument();
+    expect(index).toContain("protocols/api-surface.md");
+    expect(index).toContain("protocols/llm-gateway.md");
+    expect(index).toContain("guides/rust-embedded-agent.md");
+    expect(index).not.toContain("/v1/awaken/client-tokens");
+
+    const gateway = protocolContractDocument("en", "llm-gateway");
+    expect(gateway).toContain("POST /v1/messages");
+    expect(gateway).toContain("POST /v1/chat/completions");
+    expect(gateway).toContain("POST /v1/responses");
+
+    const rustDoc = rustEmbeddedContractDocument();
+    expect(rustDoc).toContain("awaken-runtime");
+    expect(rustDoc).toContain("awaken-provider-genai");
+    expect(rustDoc).toContain("MemoryCommitCoordinator");
+    expect(rustDoc).toContain("FsCommitCoordinator");
+    expect(rustDoc).not.toContain("/v1/awaken/client-tokens");
+  });
+
+  it("exports UI-selected session configuration as canonical user-blind session + token curl commands without secrets", () => {
+    const cmd = clientSessionCurlExample({
+      baseUrl: "https://agents.example.test///",
+      agentId: "doc-reviewer",
+      agentVersion: 3,
+      environmentId: "env_default",
+      protocol: "ai-sdk",
+      readOnly: true,
+    });
+    expect(cmd).toContain('POST "https://agents.example.test/v1/sessions"');
+    expect(cmd).toContain('POST "https://agents.example.test/v1/awaken/sessions/$SESSION_ID/tokens"');
+    expect(cmd).toContain("Bearer $AWAKEN_API_KEY");
+    expect(cmd).toContain('"id": "doc-reviewer"');
+    expect(cmd).toContain('"version": 3');
+    expect(cmd).toContain('"thread.messages.read"');
+    expect(cmd).not.toContain('"thread.run"');
+    expect(cmd).toContain('"allowed_origin": "https://app.example.com"');
+    expect(cmd).toContain('"expires_in_seconds": 300');
+    expect(cmd).not.toContain("/v1/awaken/client-sessions");
+    expect(cmd).not.toContain("owner");
   });
 });

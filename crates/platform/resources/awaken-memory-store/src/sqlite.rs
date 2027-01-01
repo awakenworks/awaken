@@ -1220,9 +1220,8 @@ mod memory_repository_tests {
         // D2 attributed update -> its own created_by; D3 attributed redact ->
         // redacted_by while created_by is immutable; D4 reopen -> all actor DTOs
         // remain byte-equivalent. Actor JSON shares the version transaction.
-        let dir = std::env::temp_dir().join(format!("awaken-sql-memory-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).ok();
-        let path = dir.join("m.db");
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("m.db");
         let path_str = path.to_str().unwrap();
         let version_id;
         {
@@ -1288,7 +1287,6 @@ mod memory_repository_tests {
         );
         assert_eq!(versions[1].created_by, versions[0].created_by, "D2/D4");
         assert_eq!(versions[1].content.as_deref(), Some("updated"));
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// A crash mid-`rename` (after the destination is deleted, before the source is

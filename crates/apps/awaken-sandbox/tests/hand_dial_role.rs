@@ -14,9 +14,8 @@ use awaken_tool_relay::{FsOperationLedger, RemoteToolExecutor, wire::HandResult}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_hand_role_reverse_dials_the_brain_and_serves_a_real_tool() {
-    let directory =
-        std::env::temp_dir().join(format!("awaken-hand-dial-role-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&directory);
+    let temp = tempfile::tempdir().expect("hand dial role temp dir");
+    let directory = temp.path().to_path_buf();
     let ledger = std::sync::Arc::new(
         FsOperationLedger::open(&directory).expect("open isolated Hand ledger"),
     );
@@ -57,7 +56,6 @@ async fn the_hand_role_reverse_dials_the_brain_and_serves_a_real_tool() {
         .expect("request reached the dispatch boundary");
 
     hand.abort();
-    let _ = std::fs::remove_dir_all(&directory);
 
     match result {
         HandResult::Ok { output } => {

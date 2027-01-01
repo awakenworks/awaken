@@ -1,3 +1,5 @@
+#![allow(unreachable_pub)]
+
 use async_trait::async_trait;
 use awaken_runtime_contract::resolved::ToolDescriptor;
 use awaken_tool_contract::tool::{Tool, ToolError};

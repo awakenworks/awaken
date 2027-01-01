@@ -47,6 +47,11 @@ pub struct RunAssembly {
     pub(crate) durable_run_cancellation: crate::host::DurableRunCancellation,
     pub(crate) mcp_root_authority: Arc<crate::mcp_host::McpRootAuthority>,
     pub(crate) mcp_application_inputs: Arc<crate::mcp_host::McpApplicationInputs>,
+    /// Process-local round-robin cursor and bounded poison-session quarantine
+    /// state for cold terminal cleanup recovery so failing historical sessions
+    /// cannot starve tail sessions or cause continuous 503 storms.
+    pub(crate) cold_terminal_cleanup_cursor:
+        Arc<tokio::sync::Mutex<awaken_session_realization_driver::TerminalCleanupSweepState>>,
 }
 
 impl RunAssembly {

@@ -129,6 +129,8 @@ pub struct DeploymentCreateParams {
     pub agent: AgentRef,
     pub environment_id: String,
     pub name: String,
+    #[serde(default, deserialize_with = "super::presence::optional_non_null")]
+    pub async_tools: Option<super::SessionAsyncTools>,
     #[serde(default)]
     pub budget: Option<super::BudgetLimit>,
     #[serde(default)]
@@ -150,6 +152,8 @@ pub struct DeploymentCreateParams {
 pub struct DeploymentUpdateParams {
     #[serde(default)]
     pub agent: Option<AgentRef>,
+    #[serde(default, deserialize_with = "super::presence::optional_non_null")]
+    pub async_tools: Option<super::SessionAsyncTools>,
     #[serde(default, deserialize_with = "super::presence::double_option")]
     pub budget: Option<Option<super::BudgetLimit>>,
     #[serde(default)]
@@ -313,6 +317,7 @@ pub struct Deployment {
     #[serde(rename = "type")]
     pub object_type: &'static str,
     pub agent: AgentReference,
+    pub async_tools: super::SessionAsyncTools,
     pub budget: Option<super::BudgetLimit>,
     pub archived_at: Option<String>,
     pub created_at: String,
@@ -439,5 +444,43 @@ mod exhaustive {
                 )
             );
         }
+    }
+
+    #[test]
+    fn deployment_async_tools_wire_is_closed_and_optional_non_null() {
+        let create_disabled: DeploymentCreateParams = serde_json::from_value(serde_json::json!({
+            "agent": "agent_1",
+            "environment_id": "env_1",
+            "name": "nightly",
+            "initial_events": [{"type": "user.message", "content": [{"type": "text", "text": "go"}]}],
+            "async_tools": {"type": "disabled"}
+        }))
+        .unwrap();
+        assert_eq!(
+            create_disabled.async_tools,
+            Some(crate::types::SessionAsyncTools::Disabled {})
+        );
+
+        let update_enabled: DeploymentUpdateParams = serde_json::from_value(serde_json::json!({
+            "async_tools": {"type": "enabled"}
+        }))
+        .unwrap();
+        assert_eq!(
+            update_enabled.async_tools,
+            Some(crate::types::SessionAsyncTools::Enabled {})
+        );
+
+        assert!(
+            serde_json::from_value::<DeploymentUpdateParams>(serde_json::json!({
+                "async_tools": null
+            }))
+            .is_err()
+        );
+        assert!(
+            serde_json::from_value::<DeploymentUpdateParams>(serde_json::json!({
+                "async_tools": {"type": "enabled", "extra": true}
+            }))
+            .is_err()
+        );
     }
 }

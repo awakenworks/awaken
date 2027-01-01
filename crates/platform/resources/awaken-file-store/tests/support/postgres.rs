@@ -1,4 +1,5 @@
 //! The one PostgreSQL fixture for FileStore unit and integration contracts.
+#![allow(unreachable_pub)]
 
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use std::time::Duration;

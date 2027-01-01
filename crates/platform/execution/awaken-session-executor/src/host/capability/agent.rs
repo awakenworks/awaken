@@ -32,6 +32,9 @@ pub(crate) struct AgentExecution {
     /// Runtime-only view of immutable Agent publications.
     pub(crate) agent_publications:
         Option<Arc<dyn awaken_runtime_contract::PublishedAgentSnapshotSource>>,
+    /// Live Workspace + Session `auto` permission evaluator resolver.
+    pub(crate) auto_permission_resolver:
+        Option<Arc<dyn awaken_ext_permission::AutoPermissionEvaluatorResolver>>,
 }
 
 /// The inference and Agent-publication dependencies a composition selects
@@ -51,6 +54,9 @@ pub(crate) struct AgentSelection {
     /// and Memory extraction.
     pub(crate) inference_materializer:
         Option<Arc<dyn awaken_inference_endpoint::InferenceExecutorMaterializer>>,
+    /// Live Workspace + Session `auto` permission evaluator resolver.
+    pub(crate) auto_permission_resolver:
+        Option<Arc<dyn awaken_ext_permission::AutoPermissionEvaluatorResolver>>,
 }
 
 impl AgentSelection {
@@ -65,6 +71,7 @@ impl AgentSelection {
             judge_snapshot: None,
             agent_publications: None,
             inference_materializer: None,
+            auto_permission_resolver: None,
         }
     }
 }
@@ -86,6 +93,7 @@ impl AgentExecution {
             remote_credential_realization: selection.remote_credential_realization,
             judge_snapshot: selection.judge_snapshot,
             agent_publications: selection.agent_publications,
+            auto_permission_resolver: selection.auto_permission_resolver,
         }
     }
 }

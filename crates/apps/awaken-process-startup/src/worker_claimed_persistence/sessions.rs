@@ -97,13 +97,13 @@ impl WorkerSessionClaims for PostgresWorkerClaims {
                 .await
                 .map_err(TxAttemptError::Terminal)?;
             let Some(current) =
-                awaken_dispatch::lock_running_claim_checked(&mut transaction, claim)
+                awaken_dispatch_store::lock_running_claim_checked(&mut transaction, claim)
                     .await
                     .map_err(|error| match error {
-                        awaken_dispatch::PostgresClaimLockError::SerializationConflict(detail) => {
-                            TxAttemptError::SerializationConflict(detail)
-                        }
-                        awaken_dispatch::PostgresClaimLockError::Dispatch(error) => {
+                        awaken_dispatch_store::PostgresClaimLockError::SerializationConflict(
+                            detail,
+                        ) => TxAttemptError::RetryableConflict(detail),
+                        awaken_dispatch_store::PostgresClaimLockError::Dispatch(error) => {
                             TxAttemptError::Terminal(super::internal(error))
                         }
                     })?

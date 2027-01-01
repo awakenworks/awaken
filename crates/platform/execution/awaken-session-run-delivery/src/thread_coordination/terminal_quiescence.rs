@@ -86,6 +86,15 @@ const fn terminal_dispatch_action(
     }
 }
 
+/// Bounded exponential poll interval for terminal dispatch quiescence waits:
+/// starts responsive (20ms) for healthy in-flight completions and backs off up
+/// to 500ms so a stuck/unsettled dispatch never hammers storage at 100Hz.
+const fn quiescence_poll_delay(attempt: u32) -> std::time::Duration {
+    let shift = if attempt > 5 { 5 } else { attempt };
+    let ms = 20_u64 << shift;
+    std::time::Duration::from_millis(if ms > 500 { 500 } else { ms })
+}
+
 impl CoordinatedThreads {
     /// Quiesce every dispatch of terminal Session `thread` and its coordinated
     /// children, then read the delegated Runs and coordinated Threads its
@@ -108,7 +117,7 @@ impl CoordinatedThreads {
             let mut expired_physical = Vec::new();
             if let Some(store) = &store {
                 let dispatches = store
-                    .list_dispatches()
+                    .list_dispatches_for_session(&thread_id)
                     .await
                     .map_err(|error| RunError::internal(error.to_string()))?;
                 for dispatch in dispatches.into_iter().filter(|dispatch| {
@@ -192,9 +201,10 @@ impl CoordinatedThreads {
                 let deadline =
                     awaken_time::mono::MonoDeadline::after(std::time::Duration::from_secs(10));
                 let mut inspect_expired_physical = !expired_physical.is_empty();
+                let mut poll_attempt: u32 = 0;
                 loop {
                     let dispatches = store
-                        .list_dispatches()
+                        .list_dispatches_for_session(&thread_id)
                         .await
                         .map_err(|error| RunError::internal(error.to_string()))?;
                     let active_here = |dispatch: &awaken_dispatch_contract::DispatchSummary| {
@@ -253,7 +263,8 @@ impl CoordinatedThreads {
                             "terminal dispatch quiescence timed out for Session `{thread}`"
                         )));
                     }
-                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    tokio::time::sleep(quiescence_poll_delay(poll_attempt)).await;
+                    poll_attempt = poll_attempt.saturating_add(1);
                 }
             }
         }
@@ -330,6 +341,37 @@ mod tests {
                 "Q3"
             );
         }
+    }
+    #[test]
+    fn quiescence_poll_delay_backs_off_exponentially_to_bounded_cap() {
+        assert_eq!(
+            quiescence_poll_delay(0),
+            std::time::Duration::from_millis(20)
+        );
+        assert_eq!(
+            quiescence_poll_delay(1),
+            std::time::Duration::from_millis(40)
+        );
+        assert_eq!(
+            quiescence_poll_delay(2),
+            std::time::Duration::from_millis(80)
+        );
+        assert_eq!(
+            quiescence_poll_delay(3),
+            std::time::Duration::from_millis(160)
+        );
+        assert_eq!(
+            quiescence_poll_delay(4),
+            std::time::Duration::from_millis(320)
+        );
+        assert_eq!(
+            quiescence_poll_delay(5),
+            std::time::Duration::from_millis(500)
+        );
+        assert_eq!(
+            quiescence_poll_delay(u32::MAX),
+            std::time::Duration::from_millis(500)
+        );
     }
 }
 

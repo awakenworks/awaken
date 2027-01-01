@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Idempotent Linux provisioner for Awaken self-hosted GitHub Actions runners.
-# Profiles: native-heavy (linux-native-heavy) | wsl2 (linux-wsl2)
+# Profiles: native-heavy (linux-native-heavy) | wsl2 (linux-wsl2) | base (linux-base)
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -21,10 +21,10 @@ RUN_REGISTER=0
 
 usage() {
   cat <<'EOF'
-Usage: provision-linux.sh --profile <native-heavy|wsl2> [options]
+Usage: provision-linux.sh --profile <native-heavy|wsl2|base> [options]
 
 Options:
-  --profile <name>           Required. native-heavy (or linux-native-heavy), wsl2 (or linux-wsl2)
+  --profile <name>           Required. native-heavy (linux-native-heavy), wsl2 (linux-wsl2), or base (linux-base)
   --runner-dir <path>        Runner installation directory (default from manifest.toml)
   --work-folder <path>       Runner _work directory (must be outside $HOME for wsl2)
   --proxy <url>              Optional HTTP/SOCKS proxy for GitHub git + Cargo [http]
@@ -122,11 +122,14 @@ case "$PROFILE" in
   wsl2|linux-wsl2)
     CANONICAL_PROFILE="linux-wsl2"
     ;;
+  base|linux-base)
+    CANONICAL_PROFILE="linux-base"
+    ;;
   "")
-    die "--profile is required (native-heavy|wsl2)"
+    die "--profile is required (native-heavy|wsl2|base)"
     ;;
   *)
-    die "Unsupported Linux profile: $PROFILE (expected native-heavy|wsl2)"
+    die "Unsupported Linux profile: $PROFILE (expected native-heavy|wsl2|base)"
     ;;
 esac
 
@@ -499,6 +502,10 @@ EOF
 
 # 6c. Rootless podman wrapper (D-Bus env for systemd runner services + optional WSL2 proxy)
 install_podman_wrapper() {
+  if [[ "$CANONICAL_PROFILE" == "linux-base" ]]; then
+    log "profile linux-base does not require Podman; skipping rootless podman wrapper"
+    return 0
+  fi
   local podman_wrap="${HOME_RESOLVED}/.local/bin/podman"
   if [[ "$DRY_RUN" -eq 1 ]]; then
     log "[dry-run] would ensure rootless podman D-Bus/proxy wrapper at ${podman_wrap}"
@@ -561,14 +568,24 @@ WRAP
   write_file_idempotent "$podman_wrap" "${content}"$'\n' 0755
 }
 
-# 6d. Verify system /usr/bin/node (bwrap sandbox requirement) and systemd user linger
+# 6d. Verify system /usr/bin/node (bwrap sandbox requirement) and systemd user linger (Podman profiles)
 ensure_linux_linger_and_system_node() {
   if [[ "$DRY_RUN" -eq 1 ]]; then
-    log "[dry-run] would verify /usr/bin/node and loginctl enable-linger $(whoami)"
+    if [[ "$CANONICAL_PROFILE" == "linux-base" ]]; then
+      log "[dry-run] would verify /usr/bin/node and bwrap (linux-base does not require Podman linger)"
+    else
+      log "[dry-run] would verify /usr/bin/node and loginctl enable-linger $(whoami)"
+    fi
     return 0
   fi
   if [[ ! -x /usr/bin/node ]]; then
     warn "/usr/bin/node missing (required by bwrap Namespace MCP stdio E2E). Install nodejs or copy standalone node binary to /usr/bin/node."
+  fi
+  if [[ "$CANONICAL_PROFILE" == "linux-base" ]]; then
+    if ! command -v bwrap >/dev/null 2>&1; then
+      warn "bwrap (bubblewrap) missing (required for linux-base / cap-base Namespace sandboxes)."
+    fi
+    return 0
   fi
   if command -v loginctl >/dev/null 2>&1; then
     local linger

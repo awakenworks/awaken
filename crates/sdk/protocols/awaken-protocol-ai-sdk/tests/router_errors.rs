@@ -750,3 +750,327 @@ async fn the_matching_decision_wins_even_when_it_is_not_first() {
         resumes[0].1
     );
 }
+
+/// Issue #327 Bug 2 (Anti-Hang & State x Request matrix):
+/// When a thread is paused in `requires_action` (either tool confirmation or
+/// client tool execution), sending a follow-up user turn via
+/// `POST /v1/ai-sdk/threads/{id}/runs` or `POST /v1/ai-sdk/chat` MUST fail fast
+/// with an explicit UI Message Stream error frame naming the pending tool
+/// (never hanging with 0 bytes) and MUST NOT invoke `run` / `run_streaming_for_owner`.
+#[tokio::test]
+async fn follow_up_turn_while_awaiting_requires_action_fails_fast_without_hanging() {
+    struct AwaitingRejectingRuntime {
+        client_executed: bool,
+        run_calls: AtomicUsize,
+    }
+
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[async_trait::async_trait]
+    impl Runs for AwaitingRejectingRuntime {
+        async fn run(
+            &self,
+            _operation_id: &str,
+            _thread: &str,
+            _agent: Option<String>,
+            _messages: Vec<Message>,
+        ) -> Result<StepOutcome, RunError> {
+            self.run_calls.fetch_add(1, Ordering::SeqCst);
+            std::future::pending().await
+        }
+
+        async fn resume(
+            &self,
+            _operation_id: &str,
+            _thread: &str,
+            _tool_use_id: &str,
+            _resume: RunResume,
+        ) -> Result<StepOutcome, RunError> {
+            unreachable!("follow-up user message is not a resume")
+        }
+
+        async fn pending(&self, _thread: &str) -> Result<Option<Pending>, RunError> {
+            Ok(Some(Pending {
+                tool_use_id: "mtool_v1_pending".into(),
+                name: "catalog-2esearch_assets".into(),
+                input: json!({ "query": "sample" }),
+                client_executed: self.client_executed,
+            }))
+        }
+
+        async fn history(&self, _thread: &str) -> Result<Vec<Message>, RunError> {
+            Ok(vec![
+                Message::text(Id("u1".into()), Role::User, "first"),
+                Message {
+                    id: Id("a1".into()),
+                    role: Role::Assistant,
+                    content: vec![
+                        awaken_agent_contract::agent::content::ContentBlock::ToolUse {
+                            id: "mtool_v1_pending".into(),
+                            name: "catalog-2esearch_assets".into(),
+                            input: json!({ "query": "sample" }),
+                        },
+                    ],
+                },
+            ])
+        }
+
+        fn model(&self) -> String {
+            "awaiting-rejecting".into()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl OwnedRuns for AwaitingRejectingRuntime {
+        async fn run_streaming_for_owner(
+            &self,
+            _owner_scope: &str,
+            _operation_id: &str,
+            _thread: &str,
+            _agent: Option<String>,
+            _messages: Vec<Message>,
+            _sink: Arc<dyn awaken_agent_contract::stream::sink::Sink>,
+        ) -> Result<StepOutcome, RunError> {
+            self.run_calls.fetch_add(1, Ordering::SeqCst);
+            std::future::pending().await
+        }
+
+        async fn resume_for_owner(
+            &self,
+            _owner_scope: &str,
+            _operation_id: &str,
+            _thread: &str,
+            _tool_use_id: &str,
+            _resume: RunResume,
+        ) -> Result<StepOutcome, RunError> {
+            unreachable!("follow-up user message is not a resume")
+        }
+
+        async fn observe_in_flight_for_owner(
+            &self,
+            _: &str,
+            _: &str,
+            _: Option<&str>,
+            _: Arc<awaken_runtime_contract::runs::EventForwardingSink>,
+        ) -> Result<Option<StepOutcome>, RunError> {
+            Ok(None)
+        }
+    }
+
+    let payload = json!({
+        "threadId": "t-awaiting",
+        "messages": [
+            { "id": "u1", "role": "user", "parts": [{ "type": "text", "text": "first" }] },
+            {
+                "id": "a1",
+                "role": "assistant",
+                "parts": [{
+                    "type": "tool-catalog-2esearch_assets",
+                    "toolCallId": "mtool_v1_pending",
+                    "state": "approval-requested",
+                    "input": { "query": "sample" }
+                }]
+            },
+            { "id": "u2", "role": "user", "parts": [{ "type": "text", "text": "follow up" }] }
+        ]
+    });
+
+    for client_executed in [false, true] {
+        for owner_scoped in [false, true] {
+            let runtime = Arc::new(AwaitingRejectingRuntime {
+                client_executed,
+                run_calls: AtomicUsize::new(0),
+            });
+            let app = if owner_scoped {
+                awaken_protocol_ai_sdk::router::router_with_owner_scope(runtime.clone())
+            } else {
+                awaken_protocol_ai_sdk::router::router(runtime.clone(), "test-workspace".into())
+            };
+            let mut req = Request::builder()
+                .method("POST")
+                .uri("/v1/ai-sdk/threads/t-awaiting/runs")
+                .header("content-type", "application/json");
+            if owner_scoped {
+                req = req.extension(awaken_runtime_contract::runs::scope::WorkspaceScope(
+                    "ws-1".into(),
+                ));
+            }
+            let response = tokio::time::timeout(
+                std::time::Duration::from_millis(500),
+                app.oneshot(req.body(Body::from(payload.to_string())).unwrap()),
+            )
+            .await
+            .expect("follow-up request while requires_action must never hang")
+            .unwrap();
+
+            let bytes = tokio::time::timeout(
+                std::time::Duration::from_millis(500),
+                to_bytes(response.into_body(), usize::MAX),
+            )
+            .await
+            .expect("SSE body must close promptly instead of hanging with 0 bytes")
+            .unwrap();
+            let text = String::from_utf8(bytes.to_vec()).unwrap();
+
+            assert!(
+                !text.is_empty() && text.contains("\"type\":\"error\""),
+                "client_executed={client_executed} owner_scoped={owner_scoped}: expected error frame, got {text:?}"
+            );
+            assert!(
+                text.contains("mtool_v1_pending") && text.contains("catalog-2esearch_assets"),
+                "error frame must identify pending tool: {text}"
+            );
+            assert!(
+                text.contains("data: [DONE]"),
+                "stream must terminate cleanly: {text}"
+            );
+            assert_eq!(
+                runtime.run_calls.load(Ordering::SeqCst),
+                0,
+                "must never admit or spawn a conflicting run while awaiting"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn slow_sse_consumer_applies_backpressure_and_unblocks_producer_on_drop() {
+    // Non-LLM F2 (Slow-consumer backpressure & non-OOM oracle):
+    // When a client stops reading the SSE body, the bounded live channel +
+    // bounded SSE channel must pause the producer at a finite in-flight cap
+    // (never queueing 5,000 events unboundedly into heap memory). When the
+    // client subsequently drops the response body, the blocked producer must
+    // wake immediately with `SinkError::Closed` and ZERO deadlock!
+    use awaken_agent_contract::event::{AgentEvent, Delta};
+    use awaken_agent_contract::stream::Event;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use tokio::sync::Notify;
+
+    struct FloodingRuntime {
+        emitted: Arc<AtomicUsize>,
+        saw_closed: Arc<AtomicBool>,
+        finished: Arc<Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl Runs for FloodingRuntime {
+        async fn run(
+            &self,
+            _: &str,
+            _: &str,
+            _: Option<String>,
+            _: Vec<Message>,
+        ) -> Result<StepOutcome, RunError> {
+            unreachable!()
+        }
+
+        async fn run_streaming(
+            &self,
+            _: &str,
+            _: &str,
+            _: Option<String>,
+            _: Vec<Message>,
+            sink: Arc<dyn awaken_agent_contract::stream::sink::Sink>,
+        ) -> Result<StepOutcome, RunError> {
+            let chunk = "x".repeat(1024);
+            for _ in 0..5_000 {
+                let ev = Event {
+                    run_id: awaken_agent_contract::agent::run::Id("r-backpressure".into()),
+                    kind: AgentEvent::Delta(Delta::TextDelta {
+                        delta: chunk.clone(),
+                    }),
+                };
+                match sink.send(ev).await {
+                    Ok(()) => {
+                        self.emitted.fetch_add(1, Ordering::SeqCst);
+                    }
+                    Err(_) => {
+                        self.saw_closed.store(true, Ordering::SeqCst);
+                        break;
+                    }
+                }
+            }
+            self.finished.notify_one();
+            Ok(StepOutcome::ended(
+                Vec::new(),
+                awaken_agent_contract::agent::run::EndCause::NaturalEnd,
+            ))
+        }
+
+        async fn resume(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: RunResume,
+        ) -> Result<StepOutcome, RunError> {
+            unreachable!()
+        }
+        async fn history(&self, _: &str) -> Result<Vec<Message>, RunError> {
+            Ok(Vec::new())
+        }
+        async fn pending(&self, _: &str) -> Result<Option<Pending>, RunError> {
+            Ok(None)
+        }
+        fn model(&self) -> String {
+            "flooding".into()
+        }
+    }
+
+    let emitted = Arc::new(AtomicUsize::new(0));
+    let saw_closed = Arc::new(AtomicBool::new(false));
+    let finished = Arc::new(Notify::new());
+    let app = awaken_protocol_ai_sdk::router::router(
+        Arc::new(FloodingRuntime {
+            emitted: emitted.clone(),
+            saw_closed: saw_closed.clone(),
+            finished: finished.clone(),
+        }),
+        "test-workspace".into(),
+    );
+
+    let payload = json!({
+        "threadId": "t-backpressure",
+        "messages": [
+            { "id": "u1", "role": "user", "parts": [{ "type": "text", "text": "stream lots" }] }
+        ]
+    });
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/ai-sdk/threads/t-backpressure/runs")
+                .header("content-type", "application/json")
+                .body(Body::from(payload.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    // Yield until the producer fills the bounded live + SSE buffers and stalls
+    // on backpressure instead of queueing all 5,000 events unboundedly.
+    for _ in 0..200 {
+        tokio::task::yield_now().await;
+    }
+    let buffered_while_unread = emitted.load(Ordering::SeqCst);
+    assert!(
+        buffered_while_unread < 1_000,
+        "backpressure must bound in-flight events well below 5,000 (got {buffered_while_unread})"
+    );
+    assert!(
+        !saw_closed.load(Ordering::SeqCst),
+        "sink must remain open while client holds response body"
+    );
+
+    // Client disconnects by dropping the unread response body: drain_to_sse
+    // must drop `live_rx` so the blocked producer wakes immediately with Closed.
+    drop(response);
+    tokio::time::timeout(std::time::Duration::from_secs(2), finished.notified())
+        .await
+        .expect("producer blocked on backpressure must wake cleanly on client disconnect");
+    assert!(
+        saw_closed.load(Ordering::SeqCst),
+        "producer must observe SinkError::Closed upon disconnect"
+    );
+}

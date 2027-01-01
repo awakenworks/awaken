@@ -901,7 +901,8 @@ class ProfileTests(unittest.TestCase):
             for cpus, expected_workers in (("1", "1"), ("4", "1"), ("32", "8"), ("64", "8")):
                 calls.unlink(missing_ok=True)
                 env = {k: v for k, v in os.environ.items() if k != "AWAKEN_TLC_JOBS"}
-                env.update(FAKE_CPUS=cpus, AWAKEN_TLC_MEMINFO_PATH=str(meminfo))
+                env.update(FAKE_CPUS=cpus, AWAKEN_TLC_MEMINFO_PATH=str(meminfo),
+                           AWAKEN_TLC_PROC_VERSION_PATH=str(work / "non-wsl"))
                 result = subprocess.run([bash_executable(), str(script)], capture_output=True, text=True, env=env)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 lines = {line.split()[-1]: line.split() for line in calls.read_text().splitlines()}
@@ -909,6 +910,28 @@ class ProfileTests(unittest.TestCase):
                 self.assertIn("-Xmx4096m", lines["b.tla"], "M2")
                 self.assertEqual(lines["b.tla"][lines["b.tla"].index("-workers") + 1], expected_workers, f"M4 cpus={cpus}")
                 self.assertEqual([a for a in lines["c.tla"] if a.startswith("-Xmx")], ["-Xmx2048m"], "M3")
+
+            # M6: WSL2 clamps explicit oversized -workers to max(2, cpus - 2).
+            wsl_version = work / "wsl-version"
+            wsl_version.write_text("Linux version 6.6.87.2-microsoft-standard-WSL2\n")
+            wsl_script = work / "run-wsl.sh"
+            wsl_script.write_text(
+                "set -euo pipefail\nformal_tier=full\n"
+                "formal_tmp_root=" + shlex.quote(str(work / "tmp-wsl")) + "\n"
+                'tlc_state_root="$formal_tmp_root/tlc-states"\n'
+                'nproc() { echo 8; }\n'
+                'java() { printf "%s\\n" "$*" >> ' + shlex.quote(str(calls)) + '; }\n'
+                + runner
+                + 'tlc_model java -XX:+UseParallelGC -jar fixture.jar -workers 8 -config heavy.cfg heavy.tla\n'
+                'tlc_run_queue\n'
+            )
+            calls.unlink(missing_ok=True)
+            env_wsl = {k: v for k, v in os.environ.items() if k != "AWAKEN_TLC_JOBS"}
+            env_wsl.update(AWAKEN_TLC_MEMINFO_PATH=str(meminfo), AWAKEN_TLC_PROC_VERSION_PATH=str(wsl_version))
+            res_wsl = subprocess.run([bash_executable(), str(wsl_script)], capture_output=True, text=True, env=env_wsl)
+            self.assertEqual(res_wsl.returncode, 0, res_wsl.stderr)
+            wsl_tokens = calls.read_text().strip().split()
+            self.assertEqual(wsl_tokens[wsl_tokens.index("-workers") + 1], "6", "M6 WSL2 clamps -workers 8 on 8 vCPU to 6")
 
     def test_kani_batch_queue_bounds_memory_and_serializes_same_package(self):
         """Decision table for Kani package-disjoint batch queue:
@@ -1022,14 +1045,22 @@ class ProfileTests(unittest.TestCase):
             self.assertEqual(res_fail.returncode, 17, res_fail.stderr + res_fail.stdout)
             self.assertIn("META=memory-bound|cargo-kani|pkg-b", res_fail.stdout, "K5 metadata preserved")
 
-            # K6: qualification profile respects 16 GiB admission floor and caps concurrency <= 3
+            # K6: qualification profile respects 16 GiB admission floor, caps <= 3 below 32 GiB,
+            # and allows 4 lanes on high-headroom bare-metal hosts (>=24 CPUs, >=32 GiB).
             mem_qual_low = work / "mem_qual_low"
             mem_qual_mid = work / "mem_qual_mid"
             mem_qual_high = work / "mem_qual_high"
+            mem_qual_bare = work / "mem_qual_bare"
             mem_qual_low.write_text("MemAvailable: 18874368 kB\n")   # 18 GiB -> 1 lane
             mem_qual_mid.write_text("MemAvailable: 20971520 kB\n")   # 20 GiB -> 2 lanes
-            mem_qual_high.write_text("MemAvailable: 25165824 kB\n")  # 24 GiB -> 3 lanes (capped <= 3)
-            for label, memfile, expected_jobs in (("low", mem_qual_low, "1"), ("mid", mem_qual_mid, "2"), ("high", mem_qual_high, "3")):
+            mem_qual_high.write_text("MemAvailable: 25165824 kB\n")  # 24 GiB -> 3 lanes
+            mem_qual_bare.write_text("MemAvailable: 35651584 kB\n")  # 34 GiB + 32 CPUs -> 4 lanes
+            for label, memfile, expected_jobs in (
+                ("low", mem_qual_low, "1"),
+                ("mid", mem_qual_mid, "2"),
+                ("high", mem_qual_high, "3"),
+                ("bare", mem_qual_bare, "4"),
+            ):
                 res_q = subprocess.run(
                     [bash_executable(), "-c", script_low],
                     cwd=work, text=True, capture_output=True,

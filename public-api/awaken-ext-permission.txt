@@ -33,7 +33,9 @@ pub fn awaken_ext_permission::PermissionRuleset::default() -> Self
 pub struct awaken_ext_permission::RuleBasedToolPermissionPolicy
 impl awaken_ext_permission::RuleBasedToolPermissionPolicy
 pub fn awaken_ext_permission::RuleBasedToolPermissionPolicy::new(awaken_ext_permission::PermissionRuleset) -> Self
+pub fn awaken_ext_permission::RuleBasedToolPermissionPolicy::with_async_auto_evaluator(self, alloc::sync::Arc<dyn awaken_ext_permission::AsyncAutoPermissionEvaluator>) -> Self
 pub fn awaken_ext_permission::RuleBasedToolPermissionPolicy::with_auto_evaluator(self, alloc::sync::Arc<dyn awaken_ext_permission::AutoPermissionEvaluator>) -> Self
+pub fn awaken_ext_permission::RuleBasedToolPermissionPolicy::with_context_provider(self, alloc::sync::Arc<dyn awaken_ext_permission::AutoContextProvider>) -> Self
 pub fn awaken_ext_permission::RuleBasedToolPermissionPolicy::with_deferred_members(self, impl core::iter::traits::collect::IntoIterator<Item = alloc::string::String>) -> Self
 pub fn awaken_ext_permission::RuleBasedToolPermissionPolicy::with_mcp_toolsets(self, &[awaken_agent_contract::toolset::ToolsetPolicy]) -> Self
 impl awaken_runtime_contract::permission::ToolPermissionPolicy for awaken_ext_permission::RuleBasedToolPermissionPolicy
@@ -45,12 +47,32 @@ pub awaken_ext_permission::RuleConfig::pattern: alloc::string::String
 pub struct awaken_ext_permission::RulesConfig
 pub awaken_ext_permission::RulesConfig::default_behavior: awaken_ext_permission::ToolPermissionBehavior
 pub awaken_ext_permission::RulesConfig::rules: alloc::vec::Vec<awaken_ext_permission::RuleConfig>
+pub struct awaken_ext_permission::SyncAutoEvaluatorAdapter
+impl awaken_ext_permission::SyncAutoEvaluatorAdapter
+pub fn awaken_ext_permission::SyncAutoEvaluatorAdapter::new(alloc::sync::Arc<dyn awaken_ext_permission::AutoPermissionEvaluator>) -> Self
+impl awaken_ext_permission::AsyncAutoPermissionEvaluator for awaken_ext_permission::SyncAutoEvaluatorAdapter
+pub fn awaken_ext_permission::SyncAutoEvaluatorAdapter::evaluate_allowed_narrowing<'life0, 'life1, 'life2, 'async_trait>(&'life0 self, &'life1 awaken_tool_contract::tool::ToolCall, &'life2 awaken_runtime_contract::permission_evaluation::AutoEvaluationContext) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::option::Option<awaken_ext_permission::AutoDecision>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait
+pub fn awaken_ext_permission::SyncAutoEvaluatorAdapter::evaluate_auto<'life0, 'life1, 'life2, 'async_trait>(&'life0 self, &'life1 awaken_tool_contract::tool::ToolCall, &'life2 awaken_runtime_contract::permission_evaluation::AutoEvaluationContext) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = awaken_ext_permission::AutoDecision> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait
+pub fn awaken_ext_permission::SyncAutoEvaluatorAdapter::process_bound(&self) -> bool
 pub struct awaken_ext_permission::ToolCallPattern(_)
 impl awaken_ext_permission::ToolCallPattern
 pub fn awaken_ext_permission::ToolCallPattern::matches(&self, &str, &serde_json::value::Value) -> core::option::Option<awaken_tool_pattern::types::Specificity>
 pub fn awaken_ext_permission::ToolCallPattern::parse(&str) -> core::result::Result<Self, alloc::string::String>
+pub trait awaken_ext_permission::AsyncAutoPermissionEvaluator: core::marker::Send + core::marker::Sync + core::fmt::Debug
+pub fn awaken_ext_permission::AsyncAutoPermissionEvaluator::evaluate_allowed_narrowing<'life0, 'life1, 'life2, 'async_trait>(&'life0 self, &'life1 awaken_tool_contract::tool::ToolCall, &'life2 awaken_runtime_contract::permission_evaluation::AutoEvaluationContext) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::option::Option<awaken_ext_permission::AutoDecision>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait
+pub fn awaken_ext_permission::AsyncAutoPermissionEvaluator::evaluate_auto<'life0, 'life1, 'life2, 'async_trait>(&'life0 self, &'life1 awaken_tool_contract::tool::ToolCall, &'life2 awaken_runtime_contract::permission_evaluation::AutoEvaluationContext) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = awaken_ext_permission::AutoDecision> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait
+pub fn awaken_ext_permission::AsyncAutoPermissionEvaluator::process_bound(&self) -> bool
+impl awaken_ext_permission::AsyncAutoPermissionEvaluator for awaken_ext_permission::SyncAutoEvaluatorAdapter
+pub fn awaken_ext_permission::SyncAutoEvaluatorAdapter::evaluate_allowed_narrowing<'life0, 'life1, 'life2, 'async_trait>(&'life0 self, &'life1 awaken_tool_contract::tool::ToolCall, &'life2 awaken_runtime_contract::permission_evaluation::AutoEvaluationContext) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::option::Option<awaken_ext_permission::AutoDecision>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait
+pub fn awaken_ext_permission::SyncAutoEvaluatorAdapter::evaluate_auto<'life0, 'life1, 'life2, 'async_trait>(&'life0 self, &'life1 awaken_tool_contract::tool::ToolCall, &'life2 awaken_runtime_contract::permission_evaluation::AutoEvaluationContext) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = awaken_ext_permission::AutoDecision> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait
+pub fn awaken_ext_permission::SyncAutoEvaluatorAdapter::process_bound(&self) -> bool
+pub trait awaken_ext_permission::AutoContextProvider: core::marker::Send + core::marker::Sync + core::fmt::Debug
+pub fn awaken_ext_permission::AutoContextProvider::context_for(&self, &awaken_tool_contract::tool::ToolCall) -> awaken_runtime_contract::permission_evaluation::AutoEvaluationContext
 pub trait awaken_ext_permission::AutoPermissionEvaluator: core::marker::Send + core::marker::Sync + core::fmt::Debug
 pub fn awaken_ext_permission::AutoPermissionEvaluator::evaluate(&self, &awaken_tool_contract::tool::ToolCall) -> awaken_ext_permission::AutoDecision
 impl awaken_ext_permission::AutoPermissionEvaluator for awaken_ext_permission::ObservingToolEvaluator
 pub fn awaken_ext_permission::ObservingToolEvaluator::evaluate(&self, &awaken_tool_contract::tool::ToolCall) -> awaken_ext_permission::AutoDecision
+pub trait awaken_ext_permission::AutoPermissionEvaluatorResolver: core::marker::Send + core::marker::Sync
+pub fn awaken_ext_permission::AutoPermissionEvaluatorResolver::resolve_for_session<'life0, 'life1, 'life2, 'async_trait>(&'life0 self, &'life1 str, &'life2 str, alloc::vec::Vec<alloc::string::String>) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<core::option::Option<alloc::sync::Arc<dyn awaken_ext_permission::AsyncAutoPermissionEvaluator>>, alloc::string::String>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait, 'life2: 'async_trait
+pub fn awaken_ext_permission::coding_read_allow_write_ask() -> awaken_ext_permission::RuleBasedToolPermissionPolicy
 pub fn awaken_ext_permission::parse_ruleset(&serde_json::value::Value) -> core::result::Result<awaken_ext_permission::PermissionRuleset, alloc::string::String>

@@ -1,10 +1,10 @@
 # `@awaken/server`
 
-Server-only Awaken BFF SDK for:
+Server-only Awaken BFF SDK for the user-blind Awaken HTTP extensions that sit alongside the official `@anthropic-ai/sdk`:
 
-1. Issuing and revoking short-lived browser client tokens (`POST/DELETE /v1/awaken/client-tokens`);
-2. Explicitly suspending idle Session sandboxes while keeping Sessions resumable (`POST /v1/awaken/sessions/{id}/sandbox/suspend`);
-3. Mounting a Web-standard BFF token route (`createClientTokenHandler`) in Next.js, Hono, Workers, or Node.
+1. Minting/revoking short-lived browser `aat_*` capability tokens (`mintSessionToken`, `revokeSessionToken`), suspending idle sandboxes (`suspendSession`), and configuring per-Session retention (`getSessionRetention`, `patchSessionRetention`) on standard Managed Sessions (`/v1/awaken/sessions/{id}/{tokens,suspend,retention}`);
+2. Reading and incrementally patching Awaken-native Agent extensions (`getAgentExtensions`, `patchAgentExtensions` on `/v1/awaken/agents/{id}/extensions`) and discovering ready models (`listActiveCatalogModels` on `/v1/config/catalog`);
+3. Mounting a Web-standard BFF token route (`createClientTokenHandler`) in Next.js, Hono, Workers, or Node with a mandatory `authorize(request, context)` callback so end-user RBAC/ownership checks stay strictly in your application.
 
 ## Mechanism-Level Browser Protection
 

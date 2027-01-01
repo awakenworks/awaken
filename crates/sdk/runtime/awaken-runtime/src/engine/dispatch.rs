@@ -111,7 +111,6 @@ fn call_concurrency(
 
 fn requires_sequential_dispatch(resolved: &ResolvedRun, call: &ToolCall) -> bool {
     RuntimeToolOperation::classify(&call.tool_id) == Some(RuntimeToolOperation::ToolSearch)
-        || is_resolved_advisor_call(resolved, call)
         || is_client_executed(resolved, call)
 }
 
@@ -231,6 +230,8 @@ pub(super) async fn run_tool_calls(
             delegation_origin,
             resolved,
             env,
+            &dynamic_descriptors,
+            &executable_descriptors,
             run_id,
             thread_id,
             step,
@@ -280,7 +281,42 @@ pub(super) async fn run_tool_calls(
                 discovery,
             )
         } else {
-            let decision = gate_decision(runtime, &call, env, store, context).await?;
+            let resolved_call = match super::tool_execution::resolve_callable_tool(
+                runtime,
+                resolved,
+                delegation_origin,
+                env,
+                &dynamic_descriptors,
+                &executable_descriptors,
+                &call,
+            ) {
+                super::tool_execution::CallableToolResolution::Callable(resolved_call) => {
+                    resolved_call
+                }
+                super::tool_execution::CallableToolResolution::Unknown(output) => {
+                    record_tool_output(
+                        runtime,
+                        env,
+                        run_id,
+                        thread_id,
+                        context,
+                        step,
+                        &call,
+                        Some(&reaction_call),
+                        output,
+                        returned_child,
+                        false,
+                        delegation_started,
+                        BatchPersistence::WhenIncomplete,
+                        &mut batch,
+                        ledger,
+                        store,
+                    )
+                    .await?;
+                    continue;
+                }
+            };
+            let decision = gate_decision(runtime, resolved_call, env, store, context).await?;
             ledger.audit.extend(decision.audit);
             match decision.outcome {
                 GateOutcome::Allow => {
@@ -537,6 +573,8 @@ async fn run_concurrent_tool_calls(
     delegation_origin: Option<&DelegationOrigin>,
     resolved: &ResolvedRun,
     env: &ResolvedExecutionEnv,
+    dynamic_descriptors: &[ToolDescriptor],
+    executable_descriptors: &[ToolDescriptor],
     run_id: &RunId,
     thread_id: &ThreadId,
     step: usize,
@@ -555,16 +593,34 @@ async fn run_concurrent_tool_calls(
         let mut entered_executor = vec![false; wave_calls.len()];
 
         let mut gates = Vec::with_capacity(wave_calls.len());
-        for call in wave_calls {
-            let decision = gate_decision(runtime, call, env, store, context).await?;
-            ledger.audit.extend(decision.audit);
-            gates.push(decision.outcome);
+        for (position, call) in wave_calls.iter().enumerate() {
+            match super::tool_execution::resolve_callable_tool(
+                runtime,
+                resolved,
+                delegation_origin,
+                env,
+                dynamic_descriptors,
+                executable_descriptors,
+                call,
+            ) {
+                super::tool_execution::CallableToolResolution::Callable(resolved_call) => {
+                    let decision =
+                        gate_decision(runtime, resolved_call, env, store, context).await?;
+                    ledger.audit.extend(decision.audit);
+                    gates.push(Some(decision.outcome));
+                }
+                super::tool_execution::CallableToolResolution::Unknown(output) => {
+                    immediate_outputs[position] = Some(output);
+                    gates.push(None);
+                }
+            }
         }
 
         // A wait applies before any executor in this wave starts. Earlier waves
         // are already durably complete; the remaining Requested calls stay in
         // the open batch and recovery resumes them after this exact ticket.
         for (call, gate) in wave_calls.iter().zip(&gates) {
+            let Some(gate) = gate else { continue };
             match gate {
                 GateOutcome::RequireConfirmation { correlation_id } => {
                     let ticket = resume_ticket(
@@ -638,6 +694,7 @@ async fn run_concurrent_tool_calls(
         }
 
         for (position, (call, gate)) in wave_calls.iter().zip(gates).enumerate() {
+            let Some(gate) = gate else { continue };
             match gate {
                 GateOutcome::Block { reason } => {
                     immediate_outputs[position] = Some(ToolOutput::error(
@@ -1252,7 +1309,42 @@ pub(super) async fn recover_tool_batch(
             && RuntimeToolOperation::classify(&call.tool_id)
                 != Some(RuntimeToolOperation::ToolSearch)
         {
-            let gate = gate_decision(runtime, &call, env, store, context).await?;
+            let resolved_call = match super::tool_execution::resolve_callable_tool(
+                runtime,
+                resolved,
+                delegation_origin,
+                env,
+                &dynamic_descriptors,
+                &executable_descriptors,
+                &call,
+            ) {
+                super::tool_execution::CallableToolResolution::Callable(resolved_call) => {
+                    resolved_call
+                }
+                super::tool_execution::CallableToolResolution::Unknown(output) => {
+                    record_tool_output(
+                        runtime,
+                        env,
+                        run_id,
+                        thread_id,
+                        context,
+                        RECOVERED_STEP,
+                        &call,
+                        Some(&call),
+                        output,
+                        None,
+                        false,
+                        false,
+                        BatchPersistence::Always,
+                        &mut batch,
+                        ledger,
+                        store,
+                    )
+                    .await?;
+                    continue;
+                }
+            };
+            let gate = gate_decision(runtime, resolved_call, env, store, context).await?;
             ledger.audit.extend(gate.audit);
             match gate.outcome {
                 outcome @ (GateOutcome::Block { .. } | GateOutcome::SetResult(_)) => {
@@ -1604,6 +1696,10 @@ fn stage_batch_publication(
             (RunDelegations::SCOPE, RunDelegations::KEY),
             (PendingChildRunResults::SCOPE, PendingChildRunResults::KEY),
             (ThreadUsageKey::SCOPE, ThreadUsageKey::KEY),
+            (
+                awaken_runtime_contract::plugin::LastPromptUsage::SCOPE,
+                awaken_runtime_contract::plugin::LastPromptUsage::KEY,
+            ),
         ]
         .contains(&(command.scope, command.key.0.as_str()))
         {

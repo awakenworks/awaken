@@ -2,7 +2,7 @@
 // @formal reason: Route failure recovery is a browser projection, not an operation retry or authority.
 import { useLocation, useNavigate } from "react-router";
 import { workspaceFromPath } from "../../lib/api/client";
-import { ErrorState } from "@awaken/ui";
+import { ErrorState } from "@awaken/ui/core";
 import { text as uiText, useTranslationUpdates } from "../../i18n";
 import { reloadSurfaceByUser } from "../../lib/surface-load";
 

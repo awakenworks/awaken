@@ -68,6 +68,9 @@ impl TransportDeadline {
     }
 
     fn apply(self, builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+        let builder = builder
+            .pool_idle_timeout(Duration::from_secs(60))
+            .tcp_keepalive(Duration::from_secs(30));
         match self {
             Self::Total { connect, total } => builder.connect_timeout(connect).timeout(total),
             Self::Streaming { connect, read } => {
@@ -272,6 +275,45 @@ async fn send_json(
     Ok(HttpReply { status, body })
 }
 
+async fn send_bounded_bytes(
+    client: &reqwest::Client,
+    request: &JsonRequest,
+    max_bytes: usize,
+) -> Result<HttpReply, TransportError> {
+    let mut builder = client.request(request.method.as_reqwest(), &request.url);
+    if let Some(bearer) = &request.bearer {
+        builder = builder.bearer_auth(bearer);
+    }
+    for (name, value) in &request.headers {
+        builder = builder.header(name.as_str(), value.as_str());
+    }
+    if let Some(body) = &request.body {
+        builder = builder
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(body.clone());
+    }
+    let mut response = builder
+        .send()
+        .await
+        .map_err(|error| TransportError(error.to_string()))?;
+    let status = response.status().as_u16();
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| TransportError(error.to_string()))?
+    {
+        let remaining = max_bytes.saturating_sub(bytes.len());
+        if chunk.len() > remaining {
+            bytes.extend_from_slice(&chunk[..remaining]);
+            break;
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    let body = String::from_utf8_lossy(&bytes).into_owned();
+    Ok(HttpReply { status, body })
+}
+
 /// Private control-plane client. Never inherits an ambient egress proxy: this
 /// traffic stays inside the deployment's own network, and a workstation or
 /// sidecar proxy variable must not silently redirect it.
@@ -334,6 +376,44 @@ impl ExternalHttpClient {
 
     pub async fn send(&self, request: &JsonRequest) -> Result<HttpReply, TransportError> {
         send_json(&self.0, request).await
+    }
+
+    /// Execute one request while bounding the response body to `max_bytes`.
+    pub async fn send_bounded(
+        &self,
+        request: &JsonRequest,
+        max_bytes: usize,
+    ) -> Result<HttpReply, TransportError> {
+        send_bounded_bytes(&self.0, request, max_bytes).await
+    }
+
+    /// POST an opaque binary payload (for example OTLP/HTTP protobuf) through
+    /// the same rustls-backed, loopback-aware egress client.
+    pub async fn post_bytes(
+        &self,
+        url: &str,
+        content_type: &str,
+        headers: &[(String, String)],
+        body: Vec<u8>,
+    ) -> Result<HttpReply, TransportError> {
+        let mut builder = self
+            .0
+            .post(url)
+            .header(reqwest::header::CONTENT_TYPE, content_type)
+            .body(body);
+        for (name, value) in headers {
+            builder = builder.header(name.as_str(), value.as_str());
+        }
+        let response = builder
+            .send()
+            .await
+            .map_err(|error| TransportError(error.to_string()))?;
+        let status = response.status().as_u16();
+        let body = response
+            .text()
+            .await
+            .map_err(|error| TransportError(error.to_string()))?;
+        Ok(HttpReply { status, body })
     }
 }
 

@@ -29,12 +29,15 @@ async function waitUntil(label: string, predicate: () => boolean | Promise<boole
 async function main() {
   fs.rmSync(STORE, { recursive: true, force: true });
   fs.mkdirSync(STORE, { recursive: true });
-  const payloads: Buffer[] = [];
+  const metricPayloads: Buffer[] = [];
   const collector = http.createServer((request, response) => {
     const chunks: Buffer[] = [];
     request.on('data', (chunk) => chunks.push(chunk));
     request.on('end', () => {
-      payloads.push(Buffer.concat(chunks));
+      const body = Buffer.concat(chunks);
+      if (request.url === '/v1/metrics') {
+        metricPayloads.push(body);
+      }
       response.writeHead(200, { 'content-type': 'application/x-protobuf' });
       response.end();
     });
@@ -120,12 +123,12 @@ async function main() {
     await run;
     await waitUntil(
       'stale attempt fenced metric export',
-      () => payloads.some((body) => body.includes(Buffer.from('awaken.dispatch.commits.fenced'))),
+      () => metricPayloads.some((body) => body.includes(Buffer.from('awaken.dispatch.commits.fenced'))),
       20_000,
     );
     await waitUntil(
       'expired-lease recovery metric export',
-      () => payloads.some((body) => body.includes(Buffer.from('awaken.dispatch.runs.recovered'))),
+      () => metricPayloads.some((body) => body.includes(Buffer.from('awaken.dispatch.runs.recovered'))),
       20_000,
     );
     assert.equal(

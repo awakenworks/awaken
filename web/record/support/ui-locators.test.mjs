@@ -3,7 +3,7 @@ import test from "node:test";
 import { chromium, expect } from "@playwright/test";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { ChatMessage } from "@awaken/ui";
+import { ChatMessage } from "@awaken/ui/ai";
 import { policyVerdictAnchor } from "./standalone-course.mjs";
 import { READ_ONLY_INPUT_ACCESS, responseBody } from "./ui-locators.mjs";
 

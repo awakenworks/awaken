@@ -1244,6 +1244,14 @@ fn af_covers_the_deployment_environment_and_agent_families() {
         scoped(get.clone(), "/v1/awaken/agents/execution-evidence"),
         Some(WORKSPACE_READ)
     );
+    assert_eq!(
+        scoped(get.clone(), "/v1/awaken/agents/a1/extensions"),
+        Some(WORKSPACE_READ)
+    );
+    assert_eq!(
+        scoped(Method::PATCH, "/v1/awaken/agents/a1/extensions"),
+        Some(WORKSPACE_WRITE)
+    );
     assert_eq!(scoped(get.clone(), "/v1/agents"), Some(WORKSPACE_READ));
     assert_eq!(scoped(post.clone(), "/v1/agents"), Some(WORKSPACE_WRITE));
     assert_eq!(scoped(get.clone(), "/v1/agents/a1"), Some(WORKSPACE_READ));

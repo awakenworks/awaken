@@ -1,4 +1,4 @@
-import { ChatThinking } from "@awaken/ui";
+import { ChatThinking } from "@awaken/ui/ai";
 import { text as uiText } from "../../i18n";
 import type { SessionEvent } from "../../lib/api/types";
 

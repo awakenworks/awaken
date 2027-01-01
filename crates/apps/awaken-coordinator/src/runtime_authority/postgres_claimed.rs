@@ -16,7 +16,7 @@ use super::{PostgresQueries, bind_postgres_claimed_run_commits};
 /// Bind the original atomic writer to the actual Dispatch and commit owners.
 /// An equal database URL on another process pool is not the same source pair.
 pub fn postgres_claimed_run_commits(
-    dispatch: &awaken_dispatch::PostgresDispatchStore,
+    dispatch: &awaken_dispatch_store::PostgresDispatchStore,
     commit: Arc<PostgresCommitCoordinator>,
 ) -> Result<Arc<dyn ClaimedRunCommit<RunError>>, RuntimeAuthorityError> {
     bind_postgres_claimed_run_commits(dispatch, commit)

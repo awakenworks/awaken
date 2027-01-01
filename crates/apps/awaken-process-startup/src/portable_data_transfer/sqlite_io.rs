@@ -577,7 +577,7 @@ pub(super) async fn import_to_sqlite(
                 .ok_or_else(|| "non-UTF-8 dispatch.db path".to_owned())?
                 .to_owned();
             let dispatch_store =
-                awaken_dispatch::SqliteDispatchStore::open(&dispatch_str, clock.clone())
+                awaken_dispatch_store::SqliteDispatchStore::open(&dispatch_str, clock.clone())
                     .await
                     .map_err(|error| format!("initialize dispatch.db schema: {error}"))?;
             drop(dispatch_store);

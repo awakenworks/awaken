@@ -164,6 +164,161 @@ pub async fn lock_session_for_run_archive(
         .bind(owner).bind(session).fetch_optional(tx).await?.is_some())
 }
 
+/// Lock the Session root row (`FOR KEY SHARE`) and resolve the admitted activity
+/// revision in a single round-trip when `schema_known_installed` is already true.
+/// Returns `Ok(None)` when the Session or replay schema is absent, or
+/// `Ok(Some(admitted_revision))` when locked.
+pub async fn lock_session_and_activity_revision(
+    tx: &mut PgConnection,
+    owner: &str,
+    session: &str,
+    thread: &str,
+    run: &str,
+    activity_epoch: Option<awaken_session_types::SessionRevision>,
+    schema_known_installed: bool,
+) -> Result<Option<Option<awaken_session_types::SessionRevision>>, sqlx::Error> {
+    if !schema_known_installed {
+        let installed: bool =
+            sqlx::query_scalar("SELECT to_regclass('managed_session_revision') IS NOT NULL")
+                .fetch_one(&mut *tx)
+                .await?;
+        if !installed {
+            return Ok(None);
+        }
+    }
+    let epoch_key = activity_epoch.and_then(|rev| i64::try_from(rev.0).ok());
+    let row: Option<(
+        i64,
+        Option<sqlx::types::Json<Vec<awaken_session_contract::SessionRunActivityAdmissionRecord>>>,
+    )> = sqlx::query_as(
+        "SELECT s.revision, \
+                CASE WHEN $3::bigint IS NOT NULL THEN ( \
+                    SELECT managed_session_component_range( \
+                        r.scope_id, r.session_id, r.revision, r.aggregate_json, \
+                        1::smallint, 'run_activities', $3, $3 \
+                    ) \
+                    FROM managed_session_revision r \
+                    WHERE r.scope_id = s.scope_id AND r.session_id = s.session_id \
+                      AND r.revision = $3 \
+                ) END \
+         FROM managed_session s \
+         WHERE s.scope_id = $1 AND s.session_id = $2 FOR KEY SHARE",
+    )
+    .bind(owner)
+    .bind(session)
+    .bind(epoch_key)
+    .fetch_optional(tx)
+    .await?;
+    let Some((_, records)) = row else {
+        return Ok(None);
+    };
+    let admitted = activity_epoch.and_then(|rev| {
+        records
+            .filter(|records| {
+                matches!(&records.0[..], [record]
+                    if record.activity_epoch().get() == rev.0
+                        && record.thread_id().0 == thread
+                        && record.run_id().0 == run)
+            })
+            .map(|_| rev)
+    });
+    Ok(Some(admitted))
+}
+
+/// Request entry for [`lock_sessions_and_activity_revisions_batch`].
+pub struct SessionArchiveLockInput<'a> {
+    pub owner: &'a str,
+    pub session: &'a str,
+    pub thread: &'a str,
+    pub run: &'a str,
+    pub activity_epoch: Option<awaken_session_types::SessionRevision>,
+}
+
+/// Batch variant of [`lock_session_and_activity_revision`]: acquires
+/// `FOR KEY SHARE` locks in deterministic `(scope_id, session_id)` order across
+/// all requested Sessions and resolves each admitted activity revision in a
+/// single SQL round-trip.
+pub async fn lock_sessions_and_activity_revisions_batch(
+    tx: &mut PgConnection,
+    inputs: &[SessionArchiveLockInput<'_>],
+    schema_known_installed: bool,
+) -> Result<Vec<Option<Option<awaken_session_types::SessionRevision>>>, sqlx::Error> {
+    if inputs.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !schema_known_installed {
+        let installed: bool =
+            sqlx::query_scalar("SELECT to_regclass('managed_session_revision') IS NOT NULL")
+                .fetch_one(&mut *tx)
+                .await?;
+        if !installed {
+            return Ok(vec![None; inputs.len()]);
+        }
+    }
+    let owners: Vec<&str> = inputs.iter().map(|i| i.owner).collect();
+    let sessions: Vec<&str> = inputs.iter().map(|i| i.session).collect();
+    let epochs: Vec<Option<i64>> = inputs
+        .iter()
+        .map(|i| i.activity_epoch.and_then(|rev| i64::try_from(rev.0).ok()))
+        .collect();
+    let rows: Vec<(
+        bool,
+        Option<sqlx::types::Json<Vec<awaken_session_contract::SessionRunActivityAdmissionRecord>>>,
+    )> = sqlx::query_as(
+        "WITH locked AS MATERIALIZED ( \
+             SELECT s.scope_id, s.session_id \
+             FROM managed_session s \
+             JOIN ( \
+                 SELECT DISTINCT scope_id, session_id \
+                 FROM UNNEST($1::text[], $2::text[]) AS t(scope_id, session_id) \
+             ) req \
+               ON s.scope_id = req.scope_id AND s.session_id = req.session_id \
+             ORDER BY s.scope_id, s.session_id \
+             FOR KEY SHARE OF s \
+         ) \
+         SELECT \
+             (l.scope_id IS NOT NULL) AS session_locked, \
+             CASE WHEN l.scope_id IS NOT NULL AND inp.epoch IS NOT NULL THEN ( \
+                 SELECT managed_session_component_range( \
+                     r.scope_id, r.session_id, r.revision, r.aggregate_json, \
+                     1::smallint, 'run_activities', inp.epoch, inp.epoch \
+                 ) \
+                 FROM managed_session_revision r \
+                 WHERE r.scope_id = inp.scope_id AND r.session_id = inp.session_id \
+                   AND r.revision = inp.epoch \
+             ) END AS records \
+         FROM UNNEST($1::text[], $2::text[], $3::bigint[]) WITH ORDINALITY \
+              AS inp(scope_id, session_id, epoch, idx) \
+         LEFT JOIN locked l \
+           ON l.scope_id = inp.scope_id AND l.session_id = inp.session_id \
+         ORDER BY inp.idx",
+    )
+    .bind(&owners)
+    .bind(&sessions)
+    .bind(&epochs)
+    .fetch_all(tx)
+    .await?;
+    let mut out = Vec::with_capacity(inputs.len());
+    for (input, (locked, records)) in inputs.iter().zip(rows) {
+        if !locked {
+            out.push(None);
+            continue;
+        }
+        let admitted = input.activity_epoch.and_then(|rev| {
+            records
+                .filter(|records| {
+                    matches!(&records.0[..], [record]
+                        if record.activity_epoch().get() == rev.0
+                            && record.thread_id().0 == input.thread
+                            && record.run_id().0 == input.run)
+                })
+                .map(|_| rev)
+        });
+        out.push(Some(admitted));
+    }
+    Ok(out)
+}
+
 pub(super) async fn delete_run_archives(
     tx: &mut PgConnection,
     owner: &str,

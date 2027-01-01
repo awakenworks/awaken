@@ -84,8 +84,11 @@ struct SessionRecoveryInterests {
     resources: bool,
     resource_activation: bool,
     event_batches: bool,
+    outcomes: bool,
     environment_continuation: bool,
     continuation_rejection: Option<awaken_session_contract::SessionEnvironmentRejection>,
+    retention_archive: bool,
+    retention_delete: bool,
     local_realization: bool,
     dispatch_projection: bool,
 }
@@ -96,8 +99,11 @@ impl Default for SessionRecoveryInterests {
             resources: true,
             resource_activation: true,
             event_batches: true,
+            outcomes: true,
             environment_continuation: true,
             continuation_rejection: None,
+            retention_archive: true,
+            retention_delete: true,
             local_realization: true,
             dispatch_projection: true,
         }
@@ -122,6 +128,10 @@ impl SessionRecoveryInterests {
             rejection.recovery_action()
                 == awaken_session_contract::SessionEnvironmentReceiptRecoveryAction::Reject
         });
+        let retention_archive =
+            awaken_session_contract::session_retention_archive_due_at(session, now);
+        let retention_delete =
+            awaken_session_contract::session_retention_delete_due_at(session, now);
         let local_realization = !session.is_terminal()
             && session.environment.admits_realization_effects()
             && !session.requires_external_environment_owner();
@@ -133,8 +143,11 @@ impl SessionRecoveryInterests {
                 || (audit_resource_references && session.resources.has_references()),
             resource_activation: !session.is_terminal() && session.resources.needs_reconciliation(),
             event_batches: session.needs_event_reconciliation(),
+            outcomes: session.needs_outcome_reconciliation(),
             environment_continuation,
             continuation_rejection,
+            retention_archive,
+            retention_delete,
             local_realization,
             dispatch_projection,
         }
@@ -193,7 +206,11 @@ pub use lifecycle_outbox_relay::{
 mod continuation;
 mod coordination;
 mod explicit_suspend;
+mod permission;
+mod retention;
 pub use coordination::SessionCoordination;
+pub use permission::{SessionPermissionError, SessionPermissionSnapshot};
+pub use retention::{SessionRetentionError, SessionRetentionSnapshot};
 mod creation;
 mod session_input;
 pub use continuation::{SessionContinuationError, SessionContinuations};

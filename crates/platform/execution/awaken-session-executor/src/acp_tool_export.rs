@@ -827,6 +827,56 @@ mod tests {
         );
     }
 
+    #[test]
+    fn loopback_grants_accept_canonical_awaken_session_unwrapped_calls_and_reject_raw_or_external_mcp()
+     {
+        // Loopback MCP export only governs frozen host-exported `awaken_session`
+        // tools (whose canonical permission tool_id is stripped to e.g. `write`
+        // with unwrapped arguments). Unnormalized display titles, wrapped
+        // envelopes, and external MCP server ids (`mcp__flow__...`) never mint
+        // or consume a host loopback grant.
+        use awaken_runtime_contract::permission::PermissionGrantObserver as _;
+
+        let grants = AcpToolExecutionGrants::new(["write".into()]);
+        let unwrapped = serde_json::json!({"path": "outputs/proof.md"});
+        let wrapped = serde_json::json!({
+            "ServerName": "awaken_session",
+            "ToolName": "write",
+            "Arguments": unwrapped,
+        });
+
+        // Raw unnormalized agy title and wrapped envelope do not mint a host grant.
+        grants.on_allow(&ToolCall {
+            call_id: "raw".into(),
+            tool_id: "MCP Tool write".into(),
+            arguments: wrapped.clone(),
+        });
+        assert!(!grants.consume("write", &unwrapped));
+        assert!(!grants.consume("write", &wrapped));
+
+        // External MCP server tool never mints a host loopback grant.
+        grants.on_allow(&ToolCall {
+            call_id: "ext".into(),
+            tool_id: "mcp__flow__resource_invoke_5cbfc74b5678a803".into(),
+            arguments: serde_json::json!({"id": "wf-1"}),
+        });
+        assert!(!grants.consume(
+            "mcp__flow__resource_invoke_5cbfc74b5678a803",
+            &serde_json::json!({"id": "wf-1"})
+        ));
+
+        // Normalized `awaken_session` call (canonical id `write` + unwrapped args)
+        // mints and consumes exactly one loopback grant.
+        grants.on_allow(&ToolCall {
+            call_id: "canonical".into(),
+            tool_id: "write".into(),
+            arguments: unwrapped.clone(),
+        });
+        assert!(!grants.consume("write", &wrapped));
+        assert!(grants.consume("write", &unwrapped));
+        assert!(!grants.consume("write", &unwrapped));
+    }
+
     #[tokio::test]
     async fn client_tool_export_is_model_visible_but_never_host_executable() {
         // Cause/effect decision table: C1 a descriptor is ClientExecuted and the

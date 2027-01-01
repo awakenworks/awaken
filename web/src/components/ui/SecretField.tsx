@@ -2,7 +2,11 @@
 // @formal reason: Secret entry is a plaintext browser boundary; masking is not proof of custody or
 // @formal reason: isolation.
 import { text as uiText, useTranslationUpdates } from "../../i18n";
-import { SecretField as SharedSecretField, type SecretIntent, type SecretMode } from "@awaken/ui";
+import {
+  SecretField as SharedSecretField,
+  type SecretIntent,
+  type SecretMode,
+} from "@awaken/ui/core";
 
 export type { SecretIntent, SecretMode };
 

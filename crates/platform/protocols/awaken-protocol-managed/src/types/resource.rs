@@ -306,6 +306,7 @@ impl SessionResourceMutations {
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct DeletedSessionResource {
     pub id: String,
+    pub session_resource_id: String,
     #[serde(rename = "type")]
     pub kind: &'static str,
 }

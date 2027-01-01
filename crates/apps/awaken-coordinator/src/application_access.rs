@@ -4,8 +4,16 @@
 // @formal reason: application capability; this is product-requirement classification, not a direct
 // @formal reason: formal-proof claim.
 //! Coordinator API for issuing narrow, short-lived application credentials.
+//!
+//! For standard application integrations, create Sessions via official
+//! `POST /v1/sessions` and mint/revoke browser tokens via
+//! `POST` / `DELETE /v1/awaken/sessions/{id}/tokens`. This low-level surface
+//! remains mounted for backwards compatibility (and multi-session token
+//! bindings) and emits RFC 8594 `Deprecation: true` plus
+//! `Link: </v1/awaken/sessions>; rel="successor-version"`.
 
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::sync::Arc;
 
 use awaken_authz_enforce::{ApplicationGrant, ApplicationThreadBinding};
@@ -19,6 +27,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::application_access_store::{ApplicationAccessRepositoryError, ApplicationAccessStore};
 const DEFAULT_TTL_SECONDS: u64 = 300;
+
+/// Optional, opt-in application-access operation permitting browser-side
+/// attachment upload and rollback on `/v1/client/threads/{thread_id}/attachments`.
+/// Intentionally excluded from default operations on client-token issuance.
+pub const THREAD_ATTACHMENTS_UPLOAD_OPERATION: &str = "thread.attachments.upload";
 
 /// Canonical maximum for both legacy-v1 process-local and v2 durable
 /// ApplicationAccess credentials. This value must not decrease until the
@@ -34,6 +47,8 @@ pub struct CreateApplicationToken {
     pub thread_bindings: Vec<CreateApplicationThreadBinding>,
     #[serde(default = "default_ttl")]
     pub expires_in_seconds: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_origin: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -52,6 +67,8 @@ pub struct IssuedApplicationToken {
     pub expires_at: String,
     pub protocols: Vec<String>,
     pub operations: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_origin: Option<String>,
 }
 
 /// Typed failure from the one application-capability issuance use case.
@@ -123,7 +140,7 @@ async fn create(
     RequiredWorkspaceScope(workspace_id): RequiredWorkspaceScope,
     Json(request): Json<CreateApplicationToken>,
 ) -> Response {
-    match issue_application_access(
+    let mut response = match issue_application_access(
         state.store.as_ref(),
         state.sessions.as_ref(),
         &workspace_id,
@@ -139,7 +156,9 @@ async fn create(
             response
         }
         Err(error) => issuance_problem(error),
-    }
+    };
+    mark_deprecated_client_sessions(&mut response);
+    response
 }
 
 /// Issue one application capability after the calling product surface has
@@ -157,10 +176,9 @@ pub async fn issue_application_access(
     request: CreateApplicationToken,
 ) -> Result<IssuedApplicationToken, ApplicationAccessIssuanceError> {
     validate(&request).map_err(ApplicationAccessIssuanceError::Invalid)?;
-    let permits_run = request
-        .operations
-        .iter()
-        .any(|operation| operation == "thread.run");
+    let permits_mutation = request.operations.iter().any(|operation| {
+        operation == "thread.run" || operation == THREAD_ATTACHMENTS_UPLOAD_OPERATION
+    });
     let mut thread_bindings = HashMap::new();
     for requested in &request.thread_bindings {
         let owner = match sessions
@@ -199,7 +217,7 @@ pub async fn issue_application_access(
                 "bound Managed Session baseline is not frozen",
             ));
         };
-        if permits_run && session.is_terminal() {
+        if permits_mutation && session.is_terminal() {
             return Err(ApplicationAccessIssuanceError::Conflict(
                 "bound Managed Session is not runnable",
             ));
@@ -219,6 +237,7 @@ pub async fn issue_application_access(
         protocols: request.protocols.iter().cloned().collect::<HashSet<_>>(),
         operations: request.operations.iter().cloned().collect::<HashSet<_>>(),
         thread_bindings,
+        allowed_origin: request.allowed_origin.clone(),
     };
     let issued = store
         .mint(workspace_id.to_owned(), now_ms, expires_ms, grant)
@@ -239,6 +258,7 @@ pub async fn issue_application_access(
         expires_at,
         protocols: request.protocols,
         operations: request.operations,
+        allowed_origin: request.allowed_origin,
     })
 }
 
@@ -292,12 +312,79 @@ pub(crate) async fn revoke_token(
     }
 }
 
+pub(crate) async fn revoke_token_for_session(
+    store: &ApplicationAccessStore,
+    workspace_id: &str,
+    session_id: &str,
+    id: &str,
+) -> Response {
+    match store
+        .revoke_for_session(
+            workspace_id,
+            session_id,
+            id,
+            awaken_time::WallClockExt::now_ms(store.clock().as_ref()),
+        )
+        .await
+    {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(ApplicationAccessRepositoryError::NotFound) => problem(
+            StatusCode::NOT_FOUND,
+            "Application token not found for this Session",
+        ),
+        Err(ApplicationAccessRepositoryError::Invalid(_)) => problem(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "application token id must be an aat_-prefixed UUIDv7",
+        ),
+        Err(
+            ApplicationAccessRepositoryError::Unavailable(_)
+            | ApplicationAccessRepositoryError::Corrupt(_),
+        ) => problem(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "application access authority unavailable",
+        ),
+    }
+}
+
 async fn revoke(
     State(state): State<ApplicationTokenState>,
     RequiredWorkspaceScope(workspace_id): RequiredWorkspaceScope,
     Path(id): Path<String>,
 ) -> Response {
-    revoke_token(state.store.as_ref(), &workspace_id, &id).await
+    let mut response = revoke_token(state.store.as_ref(), &workspace_id, &id).await;
+    mark_deprecated_client_sessions(&mut response);
+    response
+}
+
+/// Attach RFC 8594 `Deprecation: true` and `Link: <successor>; rel="successor-version"`
+/// headers to responses from deprecated Coordinator routes.
+pub(crate) fn mark_deprecated_with_successor(response: &mut Response, successor_uri: &str) {
+    response.headers_mut().insert(
+        header::HeaderName::from_static("deprecation"),
+        HeaderValue::from_static("true"),
+    );
+    let link = format!("<{successor_uri}>; rel=\"successor-version\"");
+    let link_value = HeaderValue::from_str(&link).unwrap_or_else(|_| {
+        HeaderValue::from_static("</v1/awaken/sessions>; rel=\"successor-version\"")
+    });
+    response.headers_mut().insert(header::LINK, link_value);
+}
+
+pub(crate) fn mark_deprecated_client_sessions(response: &mut Response) {
+    mark_deprecated_with_successor(response, "/v1/awaken/sessions");
+}
+
+/// RFC 3986 unreserved-byte percent-encoding for a single URL path segment.
+pub(crate) fn percent_encode_path_segment(input: &str) -> String {
+    let mut encoded = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            encoded.push(char::from(byte));
+        } else {
+            let _ = write!(&mut encoded, "%{byte:02X}");
+        }
+    }
+    encoded
 }
 
 pub(crate) fn validate(request: &CreateApplicationToken) -> Result<(), &'static str> {
@@ -338,6 +425,7 @@ pub(crate) fn validate(request: &CreateApplicationToken) -> Result<(), &'static 
         protocols,
         operations,
         thread_bindings,
+        allowed_origin: request.allowed_origin.clone(),
     }
     .validate()
 }
@@ -699,6 +787,7 @@ mod tests {
                 managed_session_id: "sesn_1".into(),
             }],
             expires_in_seconds: APPLICATION_ACCESS_MAX_TTL_SECONDS,
+            allowed_origin: Some("https://app.example".into()),
         };
         let request_wire = serde_json::to_vec(&request).unwrap();
         let decoded_request: CreateApplicationToken =
@@ -721,6 +810,7 @@ mod tests {
             expires_at: "2026-08-18T12:00:00Z".into(),
             protocols: vec!["ai-sdk".into()],
             operations: vec!["thread.run".into(), "thread.messages.read".into()],
+            allowed_origin: Some("https://app.example".into()),
         };
         let issued_wire = serde_json::to_vec(&issued).unwrap();
         let decoded_issued = decode_owned::<IssuedApplicationToken>(&issued_wire);
@@ -761,6 +851,7 @@ mod tests {
                 managed_session_id: "sesn_1".into(),
             }],
             expires_in_seconds: DEFAULT_TTL_SECONDS,
+            allowed_origin: None,
         };
 
         let issued = issue_application_access(
@@ -819,6 +910,7 @@ mod tests {
                 managed_session_id: "sesn_1".into(),
             }],
             expires_in_seconds,
+            allowed_origin: None,
         };
 
         assert_eq!(
@@ -1055,6 +1147,7 @@ mod tests {
             operations: vec!["thread.run".into()],
             thread_bindings,
             expires_in_seconds: DEFAULT_TTL_SECONDS,
+            allowed_origin: None,
         };
 
         let maximum = request(
@@ -1303,6 +1396,183 @@ mod tests {
             serde_json::from_slice::<Value>(&malformed_body).unwrap()["detail"],
             "application token id must be an aat_-prefixed UUIDv7",
             "F3"
+        );
+    }
+
+    #[tokio::test]
+    async fn legacy_application_access_routes_emit_rfc_deprecation_headers() {
+        let store = application_access().await;
+        let repository = sessions(vec![(
+            "sesn_dep_1",
+            "workspace-a",
+            frozen_session("sesn_dep_1", "idle"),
+        )]);
+        let created = issue(
+            store.clone(),
+            repository.clone(),
+            issue_body("sesn_dep_1", json!(["thread.run"])),
+        )
+        .await;
+        assert_eq!(created.status(), StatusCode::CREATED);
+        assert_eq!(
+            created.headers().get("deprecation"),
+            Some(&HeaderValue::from_static("true"))
+        );
+        assert_eq!(
+            created.headers().get(header::LINK),
+            Some(&HeaderValue::from_static(
+                "</v1/awaken/sessions>; rel=\"successor-version\""
+            ))
+        );
+        let body: IssuedApplicationToken =
+            serde_json::from_slice(&to_bytes(created.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+
+        let revoked = stamped(router(store.clone(), repository.clone()), "workspace-a")
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/v1/application-access-tokens/{}", body.id))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(revoked.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            revoked.headers().get("deprecation"),
+            Some(&HeaderValue::from_static("true"))
+        );
+        assert_eq!(
+            revoked.headers().get(header::LINK),
+            Some(&HeaderValue::from_static(
+                "</v1/awaken/sessions>; rel=\"successor-version\""
+            ))
+        );
+
+        // Error responses from the legacy route also advertise RFC 8594 deprecation headers.
+        let invalid = issue(store, repository, issue_body("sesn_dep_1", json!([]))).await;
+        assert_eq!(invalid.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            invalid.headers().get("deprecation"),
+            Some(&HeaderValue::from_static("true"))
+        );
+        assert_eq!(
+            invalid.headers().get(header::LINK),
+            Some(&HeaderValue::from_static(
+                "</v1/awaken/sessions>; rel=\"successor-version\""
+            ))
+        );
+    }
+
+    #[test]
+    fn percent_encode_and_deprecation_link_sanitize_adversarial_inputs() {
+        for raw in [
+            "simple_id-1.2~3",
+            "id with spaces",
+            "hdr\r\nX-Injected: yes",
+            "ctl\x00\x1f<>;\"?#/",
+            "中文会话_🚀",
+        ] {
+            let encoded = percent_encode_path_segment(raw);
+            assert!(
+                encoded.bytes().all(|b| {
+                    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'%')
+                }),
+                "unexpected raw byte in `{encoded}`"
+            );
+            let mut resp = StatusCode::OK.into_response();
+            let successor = format!("/v1/awaken/sessions/{encoded}/suspend");
+            mark_deprecated_with_successor(&mut resp, &successor);
+            assert_eq!(
+                resp.headers().get("deprecation"),
+                Some(&HeaderValue::from_static("true"))
+            );
+            let link = resp
+                .headers()
+                .get(header::LINK)
+                .expect("link header")
+                .to_str()
+                .expect("valid ascii header");
+            assert_eq!(link, format!("<{successor}>; rel=\"successor-version\""));
+        }
+    }
+
+    #[tokio::test]
+    async fn thread_attachments_upload_is_opt_in_and_rejected_for_terminal_sessions() {
+        let store = application_access().await;
+        let repository = sessions(vec![
+            (
+                "sesn_live",
+                "workspace-a",
+                frozen_session("sesn_live", "idle"),
+            ),
+            (
+                "sesn_done",
+                "workspace-a",
+                frozen_session("sesn_done", "terminated"),
+            ),
+        ]);
+
+        let issued = issue_application_access(
+            store.as_ref(),
+            repository.as_ref(),
+            "workspace-a",
+            CreateApplicationToken {
+                protocols: vec!["ai-sdk".into()],
+                operations: vec![
+                    "thread.run".into(),
+                    "thread.messages.read".into(),
+                    THREAD_ATTACHMENTS_UPLOAD_OPERATION.into(),
+                ],
+                thread_bindings: vec![CreateApplicationThreadBinding {
+                    external_thread_id: "thread_attach".into(),
+                    managed_session_id: "sesn_live".into(),
+                }],
+                expires_in_seconds: DEFAULT_TTL_SECONDS,
+                allowed_origin: None,
+            },
+        )
+        .await
+        .expect("opt-in attachment operation should mint on live session");
+        assert!(
+            issued
+                .operations
+                .iter()
+                .any(|op| op == THREAD_ATTACHMENTS_UPLOAD_OPERATION)
+        );
+        let identity = store
+            .authenticate(&issued.access_token)
+            .await
+            .expect("minted token must authenticate");
+        assert!(
+            identity
+                .grant
+                .operations
+                .contains(THREAD_ATTACHMENTS_UPLOAD_OPERATION)
+        );
+
+        let terminal_err = issue_application_access(
+            store.as_ref(),
+            repository.as_ref(),
+            "workspace-a",
+            CreateApplicationToken {
+                protocols: vec!["ai-sdk".into()],
+                operations: vec![THREAD_ATTACHMENTS_UPLOAD_OPERATION.into()],
+                thread_bindings: vec![CreateApplicationThreadBinding {
+                    external_thread_id: "thread_done".into(),
+                    managed_session_id: "sesn_done".into(),
+                }],
+                expires_in_seconds: DEFAULT_TTL_SECONDS,
+                allowed_origin: None,
+            },
+        )
+        .await
+        .err()
+        .expect("terminal session must reject attachment upload grants");
+        assert_eq!(
+            terminal_err,
+            ApplicationAccessIssuanceError::Conflict("bound Managed Session is not runnable")
         );
     }
 }

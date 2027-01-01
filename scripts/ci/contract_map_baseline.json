@@ -27,7 +27,8 @@
     "CredentialExtensionConsumer": 1,
     "CredentialMaterialCustodian": 1,
     "ManagedListPriceProvider": 1,
-    "RealizationObserver": 1
+    "RealizationObserver": 1,
+    "SessionConditionalPublication": 1
   },
   "foreign-persistence-port": {
     "FileStore <- awaken-session-executor": 1,
@@ -105,6 +106,9 @@
   "growth_reasons": {
     "contract-crates": {
       "contract crates": "{\"reason\": \"awaken-sync is the depth-0 leaf that owns the lock-poisoning law (docs/design/lock-poisoning.md); contract crates hold locks, so it takes the contract layer\", \"approved_by\": \"architecture plan v5 item V2, user-confirmed 2026-10-31\", \"date\": \"2026-10-31\", \"remove_when\": \"std::sync::nonpoison is stable and the invariant half moves into an existing SDK contract\"}"
+    },
+    "unimplemented-trait": {
+      "SessionConditionalPublication": "{\"reason\":\"SessionConditionalPublication is an embedder-implemented port consumed by awaken-coordinator ExternalAgentPersistence and implemented by awaken-cloud-object-engine after removing closed S3 runtime SPI from open awaken\",\"approved_by\":\"user-decision-2026-12-25\",\"date\":\"2026-12-25\",\"remove_when\":\"embedder conditional session publication is no longer supported\"}"
     },
     "foreign-persistence-port": {
       "SandboxCheckpointStore <- awaken-session-realization": "R extraction onto main822: move existing SandboxCheckpointStore byte-custody use into the canonical resource component; Host still names its existing assembly/provider method arguments. Record that exact usage instead of claiming debt removal. Incoming main MemoryExecutionContent and narrow Memory roles are preserved; the former MemoryRepository trait/usage records stay deleted, with no compatibility route."

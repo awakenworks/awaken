@@ -158,7 +158,7 @@ pub(crate) fn aggregate_from_snapshot(
 }
 
 /// One root-CAS retry bound shared by commands and binding receipts.
-pub(crate) const ROOT_CAS_ATTEMPTS: usize = 3;
+pub(crate) const ROOT_CAS_ATTEMPTS: usize = 6;
 
 /// The one Session-root mutation component. Use-case services share the
 /// original Repository and Clock; this component does not create a store,
@@ -794,6 +794,41 @@ impl SessionRootCommit for SessionMutations {
     }
 }
 
+/// Classify a conditional realization failure when an Object Engine backend
+/// returned `Unavailable` (mapped from `SessionRepositoryError::NotApplied`).
+///
+/// Decision table (unit tests in `mutation::admission_cause_tests`):
+/// | Rule | Result | Condition | `validate_publication_condition` | Final outcome |
+/// | R1 | `Ok(v)` | any | not called | `Ok(v)` |
+/// | R2 | `Err(Unavailable)` | `None` | not called | `Err(Unavailable)` (503) |
+/// | R3 | `Err(Unavailable)` | `Some(c)` | `Ok(false)` (cancelled/expired/superseded) | `Err(StaleOwnership)` (409) |
+/// | R4 | `Err(Unavailable)` | `Some(c)` | `Ok(true)` (transient CAS contention) | `Err(Unavailable)` (503) |
+/// | R5 | `Err(Unavailable)` | `Some(c)` | `Err(_)` (backend unreachable) | `Err(Unavailable)` (503) |
+/// | R6 | `Err(other)` | any | not called | `Err(other)` |
+async fn classify_conditional_realization_failure<T>(
+    conditional_publication: Option<&dyn awaken_session_contract::SessionConditionalPublication>,
+    session: &awaken_session_types::SessionId,
+    condition: Option<&awaken_session_types::SessionPublicationCondition>,
+    result: Result<T, SessionRealizationControlFailure>,
+) -> Result<T, SessionRealizationControlFailure> {
+    match result {
+        Err(SessionRealizationControlFailure::Unavailable(detail)) => {
+            if let (Some(publication), Some(condition)) = (conditional_publication, condition)
+                && matches!(
+                    publication
+                        .validate_publication_condition(session, condition, None)
+                        .await,
+                    Ok(false)
+                )
+            {
+                return Err(SessionRealizationControlFailure::StaleOwnership);
+            }
+            Err(SessionRealizationControlFailure::Unavailable(detail))
+        }
+        other => other,
+    }
+}
+
 // Object publication conditions select the same Root CAS at the application boundary.
 impl crate::SessionRealizations {
     /// Adapt the object claim observation to the shared final Root gate.
@@ -813,8 +848,16 @@ impl crate::SessionRealizations {
             Some(gate) => gate,
             None => self.mutations.as_ref(),
         };
-        self.begin_session_realization_with_commit(command, commit)
-            .await
+        let result = self
+            .begin_session_realization_with_commit(command, commit)
+            .await;
+        classify_conditional_realization_failure(
+            self.mutations.conditional_publication.as_deref(),
+            &session,
+            condition,
+            result,
+        )
+        .await
     }
 
     pub(crate) async fn renew_with_publication_condition(
@@ -831,11 +874,15 @@ impl crate::SessionRealizations {
             session: &session,
             condition,
         };
-        SessionRealizationLeaseReceipt::issued_at(
+        let lease = classify_conditional_realization_failure(
+            self.mutations.conditional_publication.as_deref(),
+            &session,
+            Some(condition),
             self.renew_session_realization_with_commit(command, &commit)
-                .await?,
-            self.clock.now_ms(),
+                .await,
         )
+        .await?;
+        SessionRealizationLeaseReceipt::issued_at(lease, self.clock.now_ms())
     }
 }
 
@@ -895,6 +942,128 @@ mod admission_cause_tests {
                 (run.kind, run.code, run.message),
                 (expected.kind, expected.code, expected.message),
                 "R2 neutral projection"
+            );
+        }
+    }
+
+    struct StubConditionalPublication {
+        outcome: Result<bool, awaken_session_contract::SessionRepositoryError>,
+    }
+
+    #[async_trait::async_trait]
+    impl awaken_session_contract::SessionConditionalPublication for StubConditionalPublication {
+        async fn commit_conditionally(
+            &self,
+            _: &str,
+            _: awaken_session_contract::SessionMutation,
+            _: &awaken_session_types::SessionPublicationCondition,
+        ) -> Result<
+            awaken_session_contract::SessionMutationResult,
+            awaken_session_contract::SessionRepositoryError,
+        > {
+            unreachable!("decision-table stub only exercises validate_publication_condition")
+        }
+
+        async fn validate_publication_condition(
+            &self,
+            _: &awaken_session_types::SessionId,
+            _: &awaken_session_types::SessionPublicationCondition,
+            _: Option<awaken_session_types::SessionRevision>,
+        ) -> Result<bool, awaken_session_contract::SessionRepositoryError> {
+            self.outcome.clone()
+        }
+    }
+
+    #[tokio::test]
+    async fn conditional_realization_failure_classification_decision_table() {
+        let sid = awaken_session_types::SessionId::from("sesn_cond_fence");
+        let cond = awaken_session_types::SessionPublicationCondition::new("cond-token".into())
+            .expect("valid condition");
+        let fenced_pub = StubConditionalPublication { outcome: Ok(false) };
+        let live_pub = StubConditionalPublication { outcome: Ok(true) };
+        let down_pub = StubConditionalPublication {
+            outcome: Err(
+                awaken_session_contract::SessionRepositoryError::AuthorityUnavailable(
+                    "s3 down".into(),
+                ),
+            ),
+        };
+
+        // R1: Ok passes through unchanged
+        assert_eq!(
+            classify_conditional_realization_failure(Some(&fenced_pub), &sid, Some(&cond), Ok(42))
+                .await,
+            Ok(42),
+            "R1"
+        );
+        // R2: Unavailable without condition stays Unavailable (503)
+        assert_eq!(
+            classify_conditional_realization_failure::<()>(
+                Some(&fenced_pub),
+                &sid,
+                None,
+                Err(Control::Unavailable("busy".into())),
+            )
+            .await,
+            Err(Control::Unavailable("busy".into())),
+            "R2"
+        );
+        // R3: Unavailable + fenced condition (Ok(false)) -> StaleOwnership (409)
+        assert_eq!(
+            classify_conditional_realization_failure::<()>(
+                Some(&fenced_pub),
+                &sid,
+                Some(&cond),
+                Err(Control::Unavailable(
+                    "Session publication condition fenced".into()
+                )),
+            )
+            .await,
+            Err(Control::StaleOwnership),
+            "R3"
+        );
+        // R4: Unavailable + still-live condition (Ok(true)) -> stays Unavailable (503)
+        assert_eq!(
+            classify_conditional_realization_failure::<()>(
+                Some(&live_pub),
+                &sid,
+                Some(&cond),
+                Err(Control::Unavailable("contention".into())),
+            )
+            .await,
+            Err(Control::Unavailable("contention".into())),
+            "R4"
+        );
+        // R5: Unavailable + unreachable condition store -> stays Unavailable (503)
+        assert_eq!(
+            classify_conditional_realization_failure::<()>(
+                Some(&down_pub),
+                &sid,
+                Some(&cond),
+                Err(Control::Unavailable("s3 timeout".into())),
+            )
+            .await,
+            Err(Control::Unavailable("s3 timeout".into())),
+            "R5"
+        );
+        // R6: Other error variants pass through unchanged
+        for other in [
+            Control::Conflict,
+            Control::NotFound,
+            Control::Terminal,
+            Control::Invalid("bad".into()),
+            Control::Internal("bug".into()),
+        ] {
+            assert_eq!(
+                classify_conditional_realization_failure::<()>(
+                    Some(&fenced_pub),
+                    &sid,
+                    Some(&cond),
+                    Err(other.clone()),
+                )
+                .await,
+                Err(other),
+                "R6"
             );
         }
     }

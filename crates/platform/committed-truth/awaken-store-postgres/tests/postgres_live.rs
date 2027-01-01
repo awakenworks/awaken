@@ -2781,3 +2781,336 @@ async fn borrowed_recovery_late_query_failure_never_returns_a_partial_snapshot()
     assert_eq!(recovered.messages[0].id.0, "retained");
     pool.close().await;
 }
+
+fn batch_operation(
+    thread: &str,
+    run: &str,
+    ordinal_and_version: (u64, u64),
+    disposition: RunDisposition,
+    messages: Vec<Message>,
+    state: Vec<StateCommand>,
+    events: Vec<Draft>,
+) -> CommitOperation {
+    let (ordinal, expected_thread_version) = ordinal_and_version;
+    let commit = ThreadCommit::assemble(
+        ThreadId(thread.to_owned()),
+        disposition,
+        true,
+        messages,
+        state,
+        events,
+    );
+    let payload_hash = commit_payload_hash(&commit).expect("hash commit");
+    CommitOperation {
+        operation_id: CommitOperationId {
+            run_id: RunId(run.to_owned()),
+            ordinal,
+        },
+        expected_thread_version,
+        payload_hash,
+        commit,
+    }
+}
+
+#[tokio::test]
+async fn batch_commit_allocates_dense_sequences_across_mixed_awaiting_and_clear_items() {
+    use awaken_store_postgres::BatchCommitItem;
+
+    let Some(pool) = schema_pool("t_pg_batch_commit_dense_mixed").await else {
+        return;
+    };
+    let store = PostgresCommitCoordinator::with_pool(pool.clone())
+        .await
+        .expect("store");
+
+    let mut items = Vec::with_capacity(16);
+    for idx in 0..16_usize {
+        let thread = format!("batch-thread-{idx:02}");
+        let run = format!("batch-run-{idx:02}");
+        let disposition = match idx % 3 {
+            0 => RunDisposition::awaiting(ticket(&run, &thread)),
+            1 => running(&run),
+            _ => ended(&run),
+        };
+        let state = vec![StateCommand::set(
+            Scope::Thread,
+            MergePolicy::Disjoint,
+            format!("k-{idx}"),
+            serde_json::json!(idx),
+        )];
+        let op = batch_operation(
+            &thread,
+            &run,
+            (0, 0),
+            disposition,
+            vec![message(&format!("m-{idx}"), &format!("hello-{idx}"))],
+            state,
+            vec![Draft {
+                kind: EventKind::RunStateChanged,
+                payload: serde_json::json!({ "idx": idx }),
+            }],
+        );
+        items.push(BatchCommitItem {
+            operation: op,
+            archive: None,
+        });
+    }
+
+    let tx = pool.begin().await.expect("begin batch 1");
+    let receipts = store
+        .commit_operations_batch_in_transaction(tx, items)
+        .await
+        .expect("batch 1 commit");
+    assert_eq!(receipts.len(), 16);
+    for (idx, result) in receipts.into_iter().enumerate() {
+        let receipt = result.expect("healthy batch item");
+        assert!(!receipt.duplicate);
+        assert_eq!(receipt.commit_sequence, u64::try_from(idx + 1).unwrap());
+        assert_eq!(receipt.thread_version, 1);
+    }
+
+    // Verify waiting table contains exactly the awaiting runs (idx % 3 == 0).
+    let waiting_runs: Vec<String> =
+        sqlx::query_scalar("SELECT run_id FROM runtime_waiting ORDER BY run_id")
+            .fetch_all(&pool)
+            .await
+            .expect("waiting rows");
+    let expected_waiting: Vec<String> = (0..16_usize)
+        .filter(|idx| idx % 3 == 0)
+        .map(|idx| format!("batch-run-{idx:02}"))
+        .collect();
+    assert_eq!(waiting_runs, expected_waiting);
+
+    // Follow-up batch resolves every awaiting run to Ended (clearing runtime_waiting)
+    // and verifies contiguous dense sequences 17..=22.
+    let mut resolve_items = Vec::new();
+    for idx in (0..16_usize).filter(|idx| idx % 3 == 0) {
+        let thread = format!("batch-thread-{idx:02}");
+        let run = format!("batch-run-{idx:02}");
+        let op = batch_operation(
+            &thread,
+            &run,
+            (1, 1),
+            ended(&run),
+            vec![message(&format!("m-end-{idx}"), "resolved")],
+            Vec::new(),
+            Vec::new(),
+        );
+        resolve_items.push(BatchCommitItem {
+            operation: op,
+            archive: None,
+        });
+    }
+    let tx2 = pool.begin().await.expect("begin batch 2");
+    let resolved = store
+        .commit_operations_batch_in_transaction(tx2, resolve_items)
+        .await
+        .expect("batch 2 commit");
+    for (offset, result) in resolved.into_iter().enumerate() {
+        let receipt = result.expect("resolved awaiting item");
+        assert_eq!(receipt.commit_sequence, 17 + u64::try_from(offset).unwrap());
+        assert_eq!(receipt.thread_version, 2);
+    }
+
+    let remaining_waiting: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM runtime_waiting")
+        .fetch_one(&pool)
+        .await
+        .expect("waiting count");
+    assert_eq!(remaining_waiting, 0, "all resolved awaiting runs cleared");
+
+    let all_seqs: Vec<i64> =
+        sqlx::query_scalar("SELECT sequence FROM runtime_commit ORDER BY sequence")
+            .fetch_all(&pool)
+            .await
+            .expect("sequences");
+    let expected_seqs: Vec<i64> = (1..=22).collect();
+    assert_eq!(
+        all_seqs, expected_seqs,
+        "strictly dense global commit order"
+    );
+
+    let snap = store
+        .recovery_snapshot(
+            &ThreadId("batch-thread-00".into()),
+            &RunId("batch-run-00".into()),
+        )
+        .await
+        .expect("recover thread 0");
+    assert_eq!(snap.messages.len(), 2);
+    assert_eq!(snap.messages[0].id.0, "m-0");
+    assert_eq!(snap.messages[1].id.0, "m-end-0");
+    assert_eq!(snap.state.len(), 1);
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn batch_commit_isolates_duplicate_conflict_and_post_terminal_items_without_poisoning_peers()
+{
+    use awaken_agent_contract::thread::commit::operation::CommitOperationAdmissionError;
+    use awaken_store_postgres::{BatchCommitItem, PostgresCommitFailure};
+
+    let Some(pool) = schema_pool("t_pg_batch_commit_isolation").await else {
+        return;
+    };
+    let store = PostgresCommitCoordinator::with_pool(pool.clone())
+        .await
+        .expect("store");
+
+    // Seed 3 preconditions:
+    // 1. t-dup / r-dup ordinal 0 (Running) -> exact duplicate replay in batch.
+    // 2. t-cas / r-cas ordinal 0 (Running) -> version conflict when expected_thread_version=0.
+    // 3. t-term / r-term ordinal 0 (Ended) -> post-terminal rejection on ordinal 1.
+    let dup_op = batch_operation(
+        "t-dup",
+        "r-dup",
+        (0, 0),
+        running("r-dup"),
+        vec![message("m-dup", "dup")],
+        Vec::new(),
+        Vec::new(),
+    );
+    let dup_first = store
+        .commit_operation(dup_op.clone())
+        .await
+        .expect("seed dup");
+    assert_eq!(dup_first.commit_sequence, 1);
+
+    let cas_seed = batch_operation(
+        "t-cas",
+        "r-cas",
+        (0, 0),
+        running("r-cas"),
+        vec![message("m-cas-0", "cas0")],
+        Vec::new(),
+        Vec::new(),
+    );
+    assert_eq!(
+        store
+            .commit_operation(cas_seed)
+            .await
+            .expect("seed cas")
+            .commit_sequence,
+        2
+    );
+
+    let term_seed = batch_operation(
+        "t-term",
+        "r-term",
+        (0, 0),
+        ended("r-term"),
+        vec![message("m-term-0", "done")],
+        Vec::new(),
+        Vec::new(),
+    );
+    assert_eq!(
+        store
+            .commit_operation(term_seed)
+            .await
+            .expect("seed term")
+            .commit_sequence,
+        3
+    );
+
+    let batch = vec![
+        BatchCommitItem {
+            operation: batch_operation(
+                "t-healthy-a",
+                "r-healthy-a",
+                (0, 0),
+                ended("r-healthy-a"),
+                vec![message("m-a", "a")],
+                Vec::new(),
+                Vec::new(),
+            ),
+            archive: None,
+        },
+        BatchCommitItem {
+            operation: dup_op,
+            archive: None,
+        },
+        BatchCommitItem {
+            operation: batch_operation(
+                "t-cas",
+                "r-cas",
+                (1, 0), // stale expected_thread_version (actual is 1)
+                running("r-cas"),
+                vec![message("m-cas-1", "stale")],
+                Vec::new(),
+                Vec::new(),
+            ),
+            archive: None,
+        },
+        BatchCommitItem {
+            operation: batch_operation(
+                "t-term",
+                "r-term",
+                (1, 1),
+                ended("r-term"), // r-term is already terminal
+                vec![message("m-term-1", "late")],
+                Vec::new(),
+                Vec::new(),
+            ),
+            archive: None,
+        },
+        BatchCommitItem {
+            operation: batch_operation(
+                "t-healthy-b",
+                "r-healthy-b",
+                (0, 0),
+                ended("r-healthy-b"),
+                vec![message("m-b", "b")],
+                Vec::new(),
+                Vec::new(),
+            ),
+            archive: None,
+        },
+    ];
+
+    let tx = pool.begin().await.expect("begin mixed batch");
+    let outcomes = store
+        .commit_operations_batch_in_transaction(tx, batch)
+        .await
+        .expect("mixed batch must commit healthy peers");
+    assert_eq!(outcomes.len(), 5);
+
+    let r0 = outcomes[0].as_ref().expect("healthy-a succeeds");
+    assert!(!r0.duplicate);
+    assert_eq!(r0.commit_sequence, 4);
+
+    let r1 = outcomes[1].as_ref().expect("duplicate replays cleanly");
+    assert!(r1.duplicate);
+    assert_eq!(r1.commit_sequence, 1);
+
+    assert!(
+        matches!(
+            outcomes[2],
+            Err(PostgresCommitFailure::Admission(
+                CommitOperationAdmissionError::ThreadVersionConflict { .. }
+            ))
+        ),
+        "CAS conflict isolated to item 2"
+    );
+
+    assert!(
+        matches!(outcomes[3], Err(PostgresCommitFailure::Rejected(_))),
+        "post-terminal rejection isolated to item 3"
+    );
+
+    let r4 = outcomes[4]
+        .as_ref()
+        .expect("healthy-b succeeds without gap");
+    assert!(!r4.duplicate);
+    assert_eq!(r4.commit_sequence, 5);
+
+    let seqs: Vec<i64> =
+        sqlx::query_scalar("SELECT sequence FROM runtime_commit ORDER BY sequence")
+            .fetch_all(&pool)
+            .await
+            .expect("seqs");
+    assert_eq!(
+        seqs,
+        vec![1, 2, 3, 4, 5],
+        "zero sequence gaps despite filtered items"
+    );
+    pool.close().await;
+}

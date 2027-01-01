@@ -73,20 +73,35 @@ enum ImageCheckDisposition {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum JobPodSnapshotDisposition {
     Pending,
+    RecreateStaleJob,
+    TimedOut,
     Verify,
     InvalidCardinality,
 }
 
+// Allow ~1s (4 × 250ms) of transient GET-Job / LIST-Pods skew before treating
+// a `Succeeded` Job incarnation with zero Pods as stale (e.g. Pod GC'd or
+// reaped while the Job remains within its 1h TTL) and recreating it cleanly.
+const STALE_PODLESS_JOB_POLL_THRESHOLD: u32 = 4;
+
 fn job_pod_snapshot_disposition(
     same_incarnation: bool,
     exact_pod_count: usize,
+    consecutive_podless_polls: u32,
+    deadline_passed: bool,
 ) -> JobPodSnapshotDisposition {
-    if !same_incarnation || exact_pod_count == 0 {
-        JobPodSnapshotDisposition::Pending
-    } else if exact_pod_count == 1 {
+    if same_incarnation && exact_pod_count == 1 {
         JobPodSnapshotDisposition::Verify
-    } else {
+    } else if same_incarnation && exact_pod_count > 1 {
         JobPodSnapshotDisposition::InvalidCardinality
+    } else if deadline_passed {
+        JobPodSnapshotDisposition::TimedOut
+    } else if !same_incarnation {
+        JobPodSnapshotDisposition::Pending
+    } else if consecutive_podless_polls >= STALE_PODLESS_JOB_POLL_THRESHOLD {
+        JobPodSnapshotDisposition::RecreateStaleJob
+    } else {
+        JobPodSnapshotDisposition::Pending
     }
 }
 
@@ -553,11 +568,20 @@ impl K8sPackageImageProvisioner {
         })
         .await?;
         let deadline = awaken_time::mono::MonoDeadline::after(image_check_client_timeout());
+        let mut podless_job_uid: Option<String> = None;
+        let mut consecutive_podless_polls: u32 = 0;
         loop {
             let observed = awaken_worker_fleet_kubernetes::get_optional(&jobs, &name).await?;
             let status = match image_check_observation(observed.clone()) {
                 ImageCheckObservation::Present(status) => status,
                 ImageCheckObservation::Missing => {
+                    podless_job_uid = None;
+                    consecutive_podless_polls = 0;
+                    if deadline.has_passed() {
+                        return Err(backend(format!(
+                            "Kubernetes image check `{name}` timed out"
+                        )));
+                    }
                     // Image checks deliberately use a deterministic name so concurrent
                     // callers share the kubelet pull. A peer can observe the terminal
                     // Job and delete it between this caller's polls. Recreate that
@@ -618,9 +642,23 @@ impl K8sPackageImageProvisioner {
                     );
                     let refreshed =
                         awaken_worker_fleet_kubernetes::get_optional(&jobs, &name).await?;
+                    let same_incarnation = same_job_incarnation(observed_job, refreshed.as_ref());
+                    if same_incarnation && exact_pod_count == 0 {
+                        if podless_job_uid.as_deref() == observed_job.metadata.uid.as_deref() {
+                            consecutive_podless_polls = consecutive_podless_polls.saturating_add(1);
+                        } else {
+                            podless_job_uid = observed_job.metadata.uid.clone();
+                            consecutive_podless_polls = 1;
+                        }
+                    } else {
+                        podless_job_uid = None;
+                        consecutive_podless_polls = 0;
+                    }
                     match job_pod_snapshot_disposition(
-                        same_job_incarnation(observed_job, refreshed.as_ref()),
+                        same_incarnation,
                         exact_pod_count,
+                        consecutive_podless_polls,
+                        deadline.has_passed(),
                     ) {
                         JobPodSnapshotDisposition::Pending => {
                             // GET Job and LIST Pods are not one Kubernetes snapshot.
@@ -629,6 +667,23 @@ impl K8sPackageImageProvisioner {
                             // permanent failure; observe the current incarnation.
                             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
                             continue;
+                        }
+                        JobPodSnapshotDisposition::RecreateStaleJob => {
+                            // The same `Succeeded` Job incarnation persisted with
+                            // zero Pods (e.g., kubelet GC or Pod reaping while the
+                            // Job stays within its 1h TTL). Delete this exact UID/RV
+                            // incarnation and recreate cleanly on the next poll.
+                            delete_exact_job(&jobs, observed_job).await?;
+                            podless_job_uid = None;
+                            consecutive_podless_polls = 0;
+                            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                            continue;
+                        }
+                        JobPodSnapshotDisposition::TimedOut => {
+                            delete_exact_job(&jobs, observed_job).await?;
+                            return Err(backend(format!(
+                                "Kubernetes image check `{name}` timed out"
+                            )));
                         }
                         JobPodSnapshotDisposition::Verify => {}
                         JobPodSnapshotDisposition::InvalidCardinality => {
@@ -848,31 +903,60 @@ mod tests {
 
     #[test]
     fn job_pod_snapshot_decision_table_retries_incoherent_reads() {
-        /* Causes: C1 Job incarnation changes between GET and re-GET; C2 the
-         * same Job has zero exact Pods during controller creation or TTL
-         * deletion; C3 it has one exact Pod; C4 it has multiple exact Pods.
-         * Effects: E1 retry without success/failure; E2 verify the exact pair;
-         * E3 reject ambiguous evidence. Rules R1=C1=>E1; R2=!C1+C2=>E1;
-         * R3=!C1+C3=>E2; R4=!C1+C4=>E3. */
+        /* Causes: C1 deadline_passed; C2 same_incarnation; C3 exact_pod_count
+         * (0, 1, >=2); C4 consecutive_podless_polls >= STALE_PODLESS_JOB_POLL_THRESHOLD.
+         * Effects: E1 Pending (transient retry); E2 RecreateStaleJob (fenced
+         * delete + recreate); E3 TimedOut (bounded deadline); E4 Verify;
+         * E5 InvalidCardinality. */
         assert_eq!(
-            job_pod_snapshot_disposition(false, 1),
+            job_pod_snapshot_disposition(false, 1, 0, false),
             JobPodSnapshotDisposition::Pending,
-            "R1"
+            "R1: transient incarnation skew"
         );
         assert_eq!(
-            job_pod_snapshot_disposition(true, 0),
+            job_pod_snapshot_disposition(true, 0, 1, false),
             JobPodSnapshotDisposition::Pending,
-            "R2"
+            "R2a: brief pod-less skew below threshold"
         );
         assert_eq!(
-            job_pod_snapshot_disposition(true, 1),
+            job_pod_snapshot_disposition(
+                true,
+                0,
+                super::STALE_PODLESS_JOB_POLL_THRESHOLD - 1,
+                false
+            ),
+            JobPodSnapshotDisposition::Pending,
+            "R2b: max transient boundary"
+        );
+        assert_eq!(
+            job_pod_snapshot_disposition(true, 0, super::STALE_PODLESS_JOB_POLL_THRESHOLD, false),
+            JobPodSnapshotDisposition::RecreateStaleJob,
+            "R2c: stale pod-less Job triggers fenced recreation"
+        );
+        assert_eq!(
+            job_pod_snapshot_disposition(false, 0, 0, true),
+            JobPodSnapshotDisposition::TimedOut,
+            "R3a: incarnation churn past deadline times out"
+        );
+        assert_eq!(
+            job_pod_snapshot_disposition(true, 0, 1, true),
+            JobPodSnapshotDisposition::TimedOut,
+            "R3b: pod-less Job past deadline times out"
+        );
+        assert_eq!(
+            job_pod_snapshot_disposition(true, 1, 0, false),
             JobPodSnapshotDisposition::Verify,
-            "R3"
+            "R4a: exact 1-Pod match verifies"
         );
         assert_eq!(
-            job_pod_snapshot_disposition(true, 2),
+            job_pod_snapshot_disposition(true, 1, 0, true),
+            JobPodSnapshotDisposition::Verify,
+            "R4b: exact 1-Pod match on final tick still verifies"
+        );
+        assert_eq!(
+            job_pod_snapshot_disposition(true, 2, 0, false),
             JobPodSnapshotDisposition::InvalidCardinality,
-            "R4"
+            "R5: multiple exact Pods rejected"
         );
     }
 
@@ -2045,6 +2129,527 @@ mod tests {
                 test_builder().with_registry_push_secret(invalid).is_err(),
                 "E4 {invalid:?}"
             );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn resolve_image_identity_recreates_podless_succeeded_job_instead_of_livelocking() {
+        // Cause/effect (FMECA #4a):
+        // C1 existing deterministic image-check Job A is Complete (succeeded=1)
+        //    but its Pod was already reaped (exact_pod_count=0);
+        // C2 same incarnation persists past STALE_PODLESS_JOB_POLL_THRESHOLD;
+        // C3 replacement Job B runs and completes with 1 verified Pod.
+        // Effects: E1 provisioner issues UID+RV-fenced DELETE on Job A;
+        // E2 provisioner creates Job B; E3 returns immutable digest without livelock.
+        struct State {
+            current_job: Option<Job>,
+            current_pods: Vec<Pod>,
+            deletes: Vec<serde_json::Value>,
+            creates: usize,
+        }
+        let image = "registry.local:5000/environments:test";
+        let digest = format!("registry.local:5000/environments@sha256:{}", "a".repeat(64));
+        let probe_client = kube::Client::new(
+            tower::service_fn(|_req: http::Request<Body>| async {
+                Ok::<_, std::io::Error>(http::Response::new(Body::empty()))
+            }),
+            "default",
+        );
+        let template_provisioner = K8sPackageImageProvisioner::new(
+            probe_client,
+            "awaken-system",
+            "registry.local:5000/environments",
+            Vec::new(),
+            true,
+        )
+        .unwrap();
+        let (name, desired) = template_provisioner.image_check_job(image, None).unwrap();
+
+        let mut job_a = desired.clone();
+        job_a.metadata.uid = Some("job-a".into());
+        job_a.metadata.resource_version = Some("7".into());
+        job_a.status = Some(k8s_openapi::api::batch::v1::JobStatus {
+            succeeded: Some(1),
+            ..Default::default()
+        });
+
+        let mut job_b = desired.clone();
+        job_b.metadata.uid = Some("job-b".into());
+        job_b.metadata.resource_version = Some("8".into());
+        job_b.status = Some(k8s_openapi::api::batch::v1::JobStatus {
+            succeeded: Some(1),
+            ..Default::default()
+        });
+
+        let mut pod_b = owned_pod("job-b");
+        pod_b.metadata.name = Some(format!("{name}-pod-b"));
+        pod_b.status = Some(k8s_openapi::api::core::v1::PodStatus {
+            container_statuses: Some(vec![k8s_openapi::api::core::v1::ContainerStatus {
+                name: "verify".into(),
+                image_id: format!("docker-pullable://{digest}"),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        });
+
+        let state = Arc::new(Mutex::new(State {
+            current_job: Some(job_a.clone()),
+            current_pods: Vec::new(),
+            deletes: Vec::new(),
+            creates: 0,
+        }));
+        let job_path = format!("/apis/batch/v1/namespaces/awaken-system/jobs/{name}");
+        let service = tower::service_fn({
+            let state = state.clone();
+            let job_b = job_b.clone();
+            let pod_b = pod_b.clone();
+            let job_path = job_path.clone();
+            move |request: http::Request<Body>| {
+                let state = state.clone();
+                let job_b = job_b.clone();
+                let pod_b = pod_b.clone();
+                let job_path = job_path.clone();
+                async move {
+                    let method = request.method().clone();
+                    let path = request.uri().path().to_owned();
+                    let (code, value) = if method == http::Method::POST
+                        && path == "/apis/batch/v1/namespaces/awaken-system/jobs"
+                    {
+                        let mut st = state.lock().unwrap();
+                        st.creates += 1;
+                        if let Some(existing) = st.current_job.clone() {
+                            (
+                                409,
+                                serde_json::json!({
+                                    "apiVersion": "v1", "kind": "Status", "code": 409,
+                                    "status": "Failure", "reason": "AlreadyExists",
+                                    "message": existing.metadata.name.unwrap_or_default()
+                                }),
+                            )
+                        } else {
+                            st.current_job = Some(job_b.clone());
+                            st.current_pods = vec![pod_b.clone()];
+                            (201, serde_json::to_value(job_b).unwrap())
+                        }
+                    } else if method == http::Method::GET && path == job_path {
+                        let st = state.lock().unwrap();
+                        match st.current_job.clone() {
+                            Some(job) => (200, serde_json::to_value(job).unwrap()),
+                            None => (
+                                404,
+                                serde_json::json!({
+                                    "apiVersion": "v1", "kind": "Status", "code": 404,
+                                    "status": "Failure", "reason": "NotFound"
+                                }),
+                            ),
+                        }
+                    } else if method == http::Method::GET
+                        && path == "/api/v1/namespaces/awaken-system/pods"
+                    {
+                        let st = state.lock().unwrap();
+                        (
+                            200,
+                            serde_json::json!({
+                                "apiVersion": "v1",
+                                "kind": "PodList",
+                                "metadata": {},
+                                "items": st.current_pods
+                            }),
+                        )
+                    } else if method == http::Method::DELETE && path == job_path {
+                        let body = request.into_body().collect_bytes().await.unwrap();
+                        let options: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                        let mut st = state.lock().unwrap();
+                        st.deletes.push(options.clone());
+                        let matches_precond = st.current_job.as_ref().is_some_and(|cur| {
+                            cur.metadata.uid.as_deref() == options["preconditions"]["uid"].as_str()
+                                && cur.metadata.resource_version.as_deref()
+                                    == options["preconditions"]["resourceVersion"].as_str()
+                        });
+                        if matches_precond {
+                            st.current_job = None;
+                            (
+                                200,
+                                serde_json::json!({
+                                    "apiVersion": "v1", "kind": "Status", "code": 200,
+                                    "status": "Success"
+                                }),
+                            )
+                        } else {
+                            (
+                                409,
+                                serde_json::json!({
+                                    "apiVersion": "v1", "kind": "Status", "code": 409,
+                                    "status": "Failure", "reason": "Conflict"
+                                }),
+                            )
+                        }
+                    } else {
+                        panic!("unexpected K8s request: {method} {path}");
+                    };
+                    Ok::<_, std::io::Error>(
+                        http::Response::builder()
+                            .status(code)
+                            .body(Body::from(serde_json::to_vec(&value).unwrap()))
+                            .unwrap(),
+                    )
+                }
+            }
+        });
+        let client = kube::Client::new(service, "default");
+        let provisioner = K8sPackageImageProvisioner::new(
+            client,
+            "awaken-system",
+            "registry.local:5000/environments",
+            Vec::new(),
+            true,
+        )
+        .unwrap();
+
+        let resolved = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            provisioner.resolve_image_identity(image, None),
+        )
+        .await
+        .expect("E3: pod-less completed Job must self-heal well before timeout (no livelock)")
+        .expect("E3: replacement Job resolves image identity");
+        assert_eq!(resolved.as_deref(), Some(digest.as_str()));
+        let st = state.lock().unwrap();
+        assert_eq!(
+            st.deletes.len(),
+            1,
+            "E1: exactly one fenced DELETE of Job A"
+        );
+        assert_eq!(st.deletes[0]["preconditions"]["uid"], "job-a", "E1");
+        assert_eq!(st.deletes[0]["preconditions"]["resourceVersion"], "7", "E1");
+        assert_eq!(st.creates, 2, "E2: initial 409 create + fresh Job B create");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn resolve_image_identity_enforces_deadline_when_completed_job_stays_podless() {
+        // Cause/effect (FMECA #4a deadline bound):
+        // Even if every completed Job keeps losing its Pod, resolve_image_identity
+        // MUST terminate with a timeout error once `image_check_client_timeout()`
+        // elapses rather than spinning in an unbounded 250ms loop.
+        let image = "registry.local:5000/environments:test-timeout";
+        let probe_client = kube::Client::new(
+            tower::service_fn(|_req: http::Request<Body>| async {
+                Ok::<_, std::io::Error>(http::Response::new(Body::empty()))
+            }),
+            "default",
+        );
+        let template_provisioner = K8sPackageImageProvisioner::new(
+            probe_client,
+            "awaken-system",
+            "registry.local:5000/environments",
+            Vec::new(),
+            true,
+        )
+        .unwrap();
+        let (name, desired) = template_provisioner.image_check_job(image, None).unwrap();
+        let mut job = desired.clone();
+        job.metadata.uid = Some("job-podless".into());
+        job.metadata.resource_version = Some("11".into());
+        job.status = Some(k8s_openapi::api::batch::v1::JobStatus {
+            succeeded: Some(1),
+            ..Default::default()
+        });
+        let job_path = format!("/apis/batch/v1/namespaces/awaken-system/jobs/{name}");
+        let service = tower::service_fn({
+            let job = job.clone();
+            let job_path = job_path.clone();
+            move |request: http::Request<Body>| {
+                let job = job.clone();
+                let job_path = job_path.clone();
+                async move {
+                    let method = request.method().clone();
+                    let path = request.uri().path().to_owned();
+                    let (code, value) = if method == http::Method::POST {
+                        (201, serde_json::to_value(job).unwrap())
+                    } else if method == http::Method::GET && path == job_path {
+                        (200, serde_json::to_value(job).unwrap())
+                    } else if method == http::Method::GET
+                        && path == "/api/v1/namespaces/awaken-system/pods"
+                    {
+                        (
+                            200,
+                            serde_json::json!({
+                                "apiVersion": "v1",
+                                "kind": "PodList",
+                                "metadata": {},
+                                "items": []
+                            }),
+                        )
+                    } else if method == http::Method::DELETE && path == job_path {
+                        (
+                            200,
+                            serde_json::json!({
+                                "apiVersion": "v1", "kind": "Status", "code": 200,
+                                "status": "Success"
+                            }),
+                        )
+                    } else {
+                        panic!("unexpected K8s request: {method} {path}");
+                    };
+                    Ok::<_, std::io::Error>(
+                        http::Response::builder()
+                            .status(code)
+                            .body(Body::from(serde_json::to_vec(&value).unwrap()))
+                            .unwrap(),
+                    )
+                }
+            }
+        });
+        let client = kube::Client::new(service, "default");
+        let provisioner = K8sPackageImageProvisioner::new(
+            client,
+            "awaken-system",
+            "registry.local:5000/environments",
+            Vec::new(),
+            true,
+        )
+        .unwrap();
+
+        let err = tokio::time::timeout(
+            image_check_client_timeout() + std::time::Duration::from_secs(30),
+            provisioner.resolve_image_identity(image, None),
+        )
+        .await
+        .expect("deadline must terminate resolve_image_identity instead of livelocking")
+        .expect_err("persistent pod-less Job past deadline must fail with timeout");
+        assert!(
+            err.to_string().contains("timed out"),
+            "expected timeout error, got: {err}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn resolve_image_identity_fault_matrix_never_livelocks_or_emits_unfenced_delete() {
+        // Amplification matrix over K8s image-check fault modes:
+        //   - pod_reaped_after_polls: Pod disappears mid-poll or from poll 0
+        //   - delete_returns_409: peer already replaced Job before our DELETE
+        //   - duplicate_pods: >1 exact Pod for one incarnation -> InvalidCardinality
+        //   - terminal_pull_fail: ErrImagePull -> Ok(None) + fenced DELETE
+        // Invariants across ALL scenarios:
+        //   I1: ALWAYS terminates well within deadline + 30s (zero livelock)
+        //   I2: EVERY DELETE carries both non-empty preconditions.uid & resourceVersion
+        //   I3: Never returns a digest when duplicate_pods or terminal_pull_fail is active
+        #[derive(Clone, Copy, Debug)]
+        enum FaultCase {
+            PodReapedAtStartThenHeals,
+            PodReapedWithDelete409PeerRace,
+            DuplicatePodCardinality,
+            TerminalImagePullFailure,
+        }
+        let digest = format!("registry.local:5000/environments@sha256:{}", "b".repeat(64));
+        for case in [
+            FaultCase::PodReapedAtStartThenHeals,
+            FaultCase::PodReapedWithDelete409PeerRace,
+            FaultCase::DuplicatePodCardinality,
+            FaultCase::TerminalImagePullFailure,
+        ] {
+            let image = "registry.local:5000/environments:amp-matrix";
+            let probe_client = kube::Client::new(
+                tower::service_fn(|_req: http::Request<Body>| async {
+                    Ok::<_, std::io::Error>(http::Response::new(Body::empty()))
+                }),
+                "default",
+            );
+            let template = K8sPackageImageProvisioner::new(
+                probe_client,
+                "awaken-system",
+                "registry.local:5000/environments",
+                Vec::new(),
+                true,
+            )
+            .unwrap();
+            let (name, desired) = template.image_check_job(image, None).unwrap();
+
+            let mut job_a = desired.clone();
+            job_a.metadata.uid = Some("amp-job-a".into());
+            job_a.metadata.resource_version = Some("10".into());
+            job_a.status = Some(k8s_openapi::api::batch::v1::JobStatus {
+                succeeded: Some(if matches!(case, FaultCase::TerminalImagePullFailure) {
+                    0
+                } else {
+                    1
+                }),
+                ..Default::default()
+            });
+            let mut job_b = desired.clone();
+            job_b.metadata.uid = Some("amp-job-b".into());
+            job_b.metadata.resource_version = Some("11".into());
+            job_b.status = Some(k8s_openapi::api::batch::v1::JobStatus {
+                succeeded: Some(1),
+                ..Default::default()
+            });
+            let mut pod_b = owned_pod("amp-job-b");
+            pod_b.metadata.name = Some(format!("{name}-b"));
+            pod_b.status = Some(k8s_openapi::api::core::v1::PodStatus {
+                container_statuses: Some(vec![k8s_openapi::api::core::v1::ContainerStatus {
+                    name: "verify".into(),
+                    image_id: format!("docker-pullable://{digest}"),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            });
+            let mut pull_fail_pod = owned_pod("amp-job-a");
+            pull_fail_pod.metadata.name = Some(format!("{name}-pullfail"));
+            pull_fail_pod.status = Some(k8s_openapi::api::core::v1::PodStatus {
+                container_statuses: Some(vec![k8s_openapi::api::core::v1::ContainerStatus {
+                    name: "verify".into(),
+                    state: Some(k8s_openapi::api::core::v1::ContainerState {
+                        waiting: Some(k8s_openapi::api::core::v1::ContainerStateWaiting {
+                            reason: Some("ImagePullBackOff".into()),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            });
+
+            struct MatrixState {
+                current_job: Option<Job>,
+                current_pods: Vec<Pod>,
+                deletes: Vec<serde_json::Value>,
+            }
+            let initial_pods = match case {
+                FaultCase::PodReapedAtStartThenHeals
+                | FaultCase::PodReapedWithDelete409PeerRace => Vec::new(),
+                FaultCase::DuplicatePodCardinality => {
+                    vec![owned_pod("amp-job-a"), owned_pod("amp-job-a")]
+                }
+                FaultCase::TerminalImagePullFailure => vec![pull_fail_pod],
+            };
+            let st = Arc::new(Mutex::new(MatrixState {
+                current_job: Some(job_a),
+                current_pods: initial_pods,
+                deletes: Vec::new(),
+            }));
+            let job_path = format!("/apis/batch/v1/namespaces/awaken-system/jobs/{name}");
+            let service = tower::service_fn({
+                let st = st.clone();
+                let job_b = job_b.clone();
+                let pod_b = pod_b.clone();
+                let job_path = job_path.clone();
+                move |req: http::Request<Body>| {
+                    let st = st.clone();
+                    let job_b = job_b.clone();
+                    let pod_b = pod_b.clone();
+                    let job_path = job_path.clone();
+                    async move {
+                        let method = req.method().clone();
+                        let path = req.uri().path().to_owned();
+                        let (code, val) = if method == http::Method::POST {
+                            let mut s = st.lock().unwrap();
+                            if s.current_job.is_some() {
+                                (
+                                    409,
+                                    serde_json::json!({"apiVersion":"v1","kind":"Status","code":409,"status":"Failure","reason":"AlreadyExists"}),
+                                )
+                            } else {
+                                s.current_job = Some(job_b.clone());
+                                s.current_pods = vec![pod_b.clone()];
+                                (201, serde_json::to_value(job_b).unwrap())
+                            }
+                        } else if method == http::Method::GET && path == job_path {
+                            let s = st.lock().unwrap();
+                            match s.current_job.clone() {
+                                Some(j) => (200, serde_json::to_value(j).unwrap()),
+                                None => (
+                                    404,
+                                    serde_json::json!({"apiVersion":"v1","kind":"Status","code":404,"status":"Failure","reason":"NotFound"}),
+                                ),
+                            }
+                        } else if method == http::Method::GET
+                            && path == "/api/v1/namespaces/awaken-system/pods"
+                        {
+                            let s = st.lock().unwrap();
+                            (
+                                200,
+                                serde_json::json!({"apiVersion":"v1","kind":"PodList","metadata":{},"items":s.current_pods}),
+                            )
+                        } else if method == http::Method::DELETE && path == job_path {
+                            let body = req.into_body().collect_bytes().await.unwrap();
+                            let opts: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                            let mut s = st.lock().unwrap();
+                            s.deletes.push(opts);
+                            if matches!(case, FaultCase::PodReapedWithDelete409PeerRace) {
+                                // Peer already replaced Job A with healthy Job B!
+                                s.current_job = Some(job_b.clone());
+                                s.current_pods = vec![pod_b.clone()];
+                                (
+                                    409,
+                                    serde_json::json!({"apiVersion":"v1","kind":"Status","code":409,"status":"Failure","reason":"Conflict"}),
+                                )
+                            } else {
+                                s.current_job = None;
+                                (
+                                    200,
+                                    serde_json::json!({"apiVersion":"v1","kind":"Status","code":200,"status":"Success"}),
+                                )
+                            }
+                        } else {
+                            panic!("unexpected K8s request: {method} {path}");
+                        };
+                        Ok::<_, std::io::Error>(
+                            http::Response::builder()
+                                .status(code)
+                                .body(Body::from(serde_json::to_vec(&val).unwrap()))
+                                .unwrap(),
+                        )
+                    }
+                }
+            });
+            let provisioner = K8sPackageImageProvisioner::new(
+                kube::Client::new(service, "default"),
+                "awaken-system",
+                "registry.local:5000/environments",
+                Vec::new(),
+                true,
+            )
+            .unwrap();
+            let outcome = tokio::time::timeout(
+                std::time::Duration::from_secs(15),
+                provisioner.resolve_image_identity(image, None),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("I1 livelock in case {case:?}"));
+
+            // I2: every DELETE emitted must be UID+RV fenced!
+            for del in &st.lock().unwrap().deletes {
+                assert!(
+                    del["preconditions"]["uid"]
+                        .as_str()
+                        .is_some_and(|s| !s.is_empty()),
+                    "I2 unfenced DELETE uid in {case:?}"
+                );
+                assert!(
+                    del["preconditions"]["resourceVersion"]
+                        .as_str()
+                        .is_some_and(|s| !s.is_empty()),
+                    "I2 unfenced DELETE rv in {case:?}"
+                );
+            }
+            match case {
+                FaultCase::PodReapedAtStartThenHeals
+                | FaultCase::PodReapedWithDelete409PeerRace => {
+                    assert_eq!(outcome.unwrap().as_deref(), Some(digest.as_str()));
+                }
+                FaultCase::DuplicatePodCardinality => {
+                    assert!(
+                        outcome
+                            .unwrap_err()
+                            .to_string()
+                            .contains("multiple Pods for one Job incarnation")
+                    );
+                }
+                FaultCase::TerminalImagePullFailure => {
+                    assert_eq!(outcome.unwrap(), None);
+                }
+            }
         }
     }
 }

@@ -1649,6 +1649,7 @@ async fn environment_crud_and_work_lifecycle() {
         .await
         .expect(StatusCode::OK);
     assert_eq!(del["type"], "environment_deleted");
+    assert_eq!(del["environment_id"], del["id"]);
 }
 
 #[tokio::test]

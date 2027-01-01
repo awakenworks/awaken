@@ -148,6 +148,10 @@ elif name == 'python3':
                 args = checks[0]["args"]
                 actual = [args[i+1] for i, value in enumerate(args) if value == "--lcov-path"]
                 self.assertEqual(actual, [str(directory/name) for name in names])
+                self.assertEqual(args[args.index("--minimum") + 1], "0.90")
+                self.assertEqual(args[args.index("--warn-below") + 1], "0.95")
+                self.assertEqual(args[args.index("--warn-unreachable-fraction") + 1], "0.12")
+                self.assertEqual(args[args.index("--maximum-unreachable-fraction") + 1], "0.15")
         for case, expected in [("export-fails-empty", 37),
                                ("export-fails-partial", 37), ("export-empty", 1)]:
             with self.subTest(case=case):

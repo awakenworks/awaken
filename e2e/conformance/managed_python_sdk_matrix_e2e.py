@@ -219,15 +219,18 @@ def exercise_session(base_url: str, stream_event_names: list[str]) -> None:
             with client.beta.sessions.events.stream(session.id) as stream:
                 streamed = list(stream)
             streamed_types = [event.type for event in streamed]
-            managed_streaming = {"agent.message", "session.status_idle"}.issubset(
-                stream_event_names
+            managed_streaming = (
+                {"agent.message", "session.status_idle"}.issubset(stream_event_names)
+                or stream_event_names == ["error", "ping"]
             )
             # Capability decision table: C1=the exact wheel's reviewed parser
-            # dispatches both Managed event names; C2=Awaken replays canonical
-            # named frames. C1+C2 => typed message+idle. !C1+C2 => the first
-            # official Managed release intentionally filters those frames and
-            # yields none. This records the upstream 0.92 boundary instead of
-            # misdiagnosing it as a server replay failure or hanging forever.
+            # dispatches Managed event names (either explicit allow-list in
+            # 0.100–1.x or open SSE dispatch skipping only ping/error in 2.x);
+            # C2=Awaken replays canonical named frames. C1+C2 => typed
+            # message+idle. !C1+C2 => the first official Managed release (0.92)
+            # intentionally filters those frames and yields none. This records
+            # the upstream 0.92 boundary instead of misdiagnosing it as a
+            # server replay failure or hanging forever.
             if managed_streaming:
                 assert "agent.message" in streamed_types
                 assert "session.status_idle" in streamed_types
@@ -321,7 +324,7 @@ def main() -> None:
     args = parser.parse_args()
     assert anthropic.__version__ == args.version
     evidence, anchor = extracted_evidence(args.version)
-    transport = importlib.import_module("httpx2" if args.version.startswith("1.") else "httpx")
+    transport = importlib.import_module("httpx" if args.version.startswith("0.") else "httpx2")
     request_witnesses = exercise_declared_request_witnesses(
         anthropic,
         transport,

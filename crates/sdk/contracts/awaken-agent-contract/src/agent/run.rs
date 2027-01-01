@@ -80,7 +80,16 @@ pub enum Failure {
     /// the provider error's stable snake_case classification (for example
     /// `rate_limited`, `context_overflow`, `unauthorized`), so a host can
     /// categorize a fault the loop could not handle without parsing `message`.
-    Inference { code: String, message: String },
+    Inference {
+        code: String,
+        message: String,
+        /// Optional provider-supplied recovery wait in seconds (for example
+        /// from an HTTP `Retry-After` header or a structured quota reset
+        /// banner). Omitted on the wire when absent so existing payloads stay
+        /// byte-compatible.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retry_after_secs: Option<u64>,
+    },
     /// A plugin contributed beyond its declared capability bound.
     CapabilityBound,
     /// A staged state batch held an exclusive-key conflict.
@@ -110,6 +119,16 @@ impl Failure {
             }
         }
     }
+
+    /// Structured provider-supplied retry/reset wait in seconds, when known.
+    pub fn retry_after_secs(&self) -> Option<u64> {
+        match self {
+            Failure::Inference {
+                retry_after_secs, ..
+            } => *retry_after_secs,
+            Failure::CapabilityBound | Failure::StateConflict => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -129,6 +148,7 @@ mod tests {
             Failure::Inference {
                 code: "rate_limited".into(),
                 message: "429".into(),
+                retry_after_secs: Some(30),
             }
             .code(),
             "rate_limited"
@@ -143,6 +163,7 @@ mod tests {
             Failure::Inference {
                 code: "unauthorized".into(),
                 message: "bad api key".into(),
+                retry_after_secs: None,
             }
             .message(),
             "bad api key"
@@ -157,6 +178,37 @@ mod tests {
                 .message()
                 .contains("exclusive-key conflict")
         );
+    }
+
+    #[test]
+    fn failure_retry_after_secs_round_trips_and_stays_backward_compatible() {
+        let with_hint = Failure::Inference {
+            code: "usage_limit".into(),
+            message: "quota reached".into(),
+            retry_after_secs: Some(263_784),
+        };
+        assert_eq!(with_hint.retry_after_secs(), Some(263_784));
+        let json = serde_json::to_string(&with_hint).unwrap();
+        assert!(json.contains("\"retry_after_secs\":263784"));
+        let decoded: Failure = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, with_hint);
+
+        let without_hint = Failure::Inference {
+            code: "rate_limited".into(),
+            message: "429".into(),
+            retry_after_secs: None,
+        };
+        assert_eq!(without_hint.retry_after_secs(), None);
+        let json_none = serde_json::to_string(&without_hint).unwrap();
+        assert!(!json_none.contains("retry_after_secs"));
+
+        // Legacy wire payload without `retry_after_secs` must deserialize cleanly.
+        let legacy: Failure =
+            serde_json::from_str(r#"{"Inference":{"code":"rate_limited","message":"429"}}"#)
+                .unwrap();
+        assert_eq!(legacy, without_hint);
+        assert_eq!(Failure::CapabilityBound.retry_after_secs(), None);
+        assert_eq!(Failure::StateConflict.retry_after_secs(), None);
     }
 
     #[test]
@@ -187,6 +239,7 @@ mod tests {
             RunState::Ended(EndCause::Error(Failure::Inference {
                 code: "fault".into(),
                 message: "fault".into(),
+                retry_after_secs: None,
             })),
             RunState::Ended(EndCause::Error(Failure::CapabilityBound)),
             RunState::Ended(EndCause::Error(Failure::StateConflict)),
@@ -271,6 +324,7 @@ mod exhaustive {
             Failure::Inference {
                 code: String::new(),
                 message: String::new(),
+                retry_after_secs: None,
             },
             Failure::CapabilityBound,
             Failure::StateConflict,

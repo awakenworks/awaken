@@ -170,9 +170,8 @@ async fn commit_time_survives_reopen_and_legacy_time_stays_unknown() {
     // T1 new append -> persisted observation survives cold replay; T2 a legacy
     // line without metadata -> unknown, never reopen time; T3 mixed old/new
     // prefix -> exactly one observation, unchanged facts and dense cursors.
-    let dir = std::env::temp_dir().join(format!("awaken-fs-time-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().to_path_buf();
     let legacy = ended("legacy", "old", "legacy");
     std::fs::write(
         dir.join("commits.ndjson"),
@@ -206,5 +205,4 @@ async fn commit_time_survives_reopen_and_legacy_time_stays_unknown() {
     assert!(old.commit_timestamps.is_empty(), "T2");
     assert_eq!(old.messages[0].text_content(), "legacy");
     drop(store);
-    std::fs::remove_dir_all(dir).unwrap();
 }

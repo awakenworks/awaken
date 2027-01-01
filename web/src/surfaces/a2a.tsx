@@ -3,7 +3,7 @@
 // @formal reason: stay external.
 import { text as uiText, useTranslationUpdates } from "../i18n";
 import ApiProblemNotice from "../components/app/ApiProblemNotice";
-import { Button, Card } from "@awaken/ui";
+import { Button, Card } from "@awaken/ui/core";
 import { useMutation } from "@tanstack/react-query";
 import { api } from "../lib/api/client";
 

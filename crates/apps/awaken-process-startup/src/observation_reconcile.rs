@@ -49,13 +49,39 @@ impl WorkerObservationReconcileGate {
             move |cancel| async move {
                 let mut interval = tokio::time::interval(period);
                 interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                let mut error_tracker = PendingErrorLogTracker::default();
                 loop {
                     tokio::select! {
                         () = cancel.cancelled() => break,
                         _ = interval.tick() => {}
                     }
-                    if let Err(error) = self.reconcile(reconciler.as_ref()).await {
-                        eprintln!("Worker observation reconciliation remains pending: {error}");
+                    match self.reconcile(reconciler.as_ref()).await {
+                        Ok(_) => {
+                            if let Some(suppressed_repeats) = error_tracker.record_success() {
+                                tracing::info!(
+                                    suppressed_repeats,
+                                    "Worker observation reconciliation recovered"
+                                );
+                            }
+                        }
+                        Err(error) => match error_tracker.record_error(&error) {
+                            PendingErrorLogAction::Warn {
+                                previous_suppressed,
+                            } => {
+                                tracing::warn!(
+                                    error = %error,
+                                    previous_suppressed,
+                                    "Worker observation reconciliation remains pending"
+                                );
+                            }
+                            PendingErrorLogAction::DebugRepeat { repeat_count } => {
+                                tracing::debug!(
+                                    error = %error,
+                                    repeat_count,
+                                    "Worker observation reconciliation still pending (unchanged error)"
+                                );
+                            }
+                        },
                     }
                 }
                 Ok(())
@@ -79,6 +105,40 @@ impl WorkerObservationReconcileGate {
         let result = reconciler.reconcile_all().await;
         publication_fence.complete(fingerprint, result.is_ok());
         result
+    }
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct PendingErrorLogTracker {
+    last_error: Option<String>,
+    suppressed_repeats: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PendingErrorLogAction {
+    Warn { previous_suppressed: u64 },
+    DebugRepeat { repeat_count: u64 },
+}
+
+impl PendingErrorLogTracker {
+    pub(crate) fn record_error(&mut self, error: &str) -> PendingErrorLogAction {
+        if self.last_error.as_deref() == Some(error) {
+            self.suppressed_repeats = self.suppressed_repeats.saturating_add(1);
+            PendingErrorLogAction::DebugRepeat {
+                repeat_count: self.suppressed_repeats,
+            }
+        } else {
+            let previous_suppressed = std::mem::take(&mut self.suppressed_repeats);
+            self.last_error = Some(error.to_owned());
+            PendingErrorLogAction::Warn {
+                previous_suppressed,
+            }
+        }
+    }
+
+    pub(crate) fn record_success(&mut self) -> Option<u64> {
+        self.last_error.take()?;
+        Some(std::mem::take(&mut self.suppressed_repeats))
     }
 }
 
@@ -323,5 +383,37 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(reverted, unchanged, "unchanged evidence still coalesces");
+    }
+
+    #[test]
+    fn pending_error_log_tracker_deduplicates_identical_repeats_and_reports_recovery() {
+        let mut tracker = PendingErrorLogTracker::default();
+        assert_eq!(tracker.record_success(), None);
+        assert_eq!(
+            tracker.record_error("coordinator unavailable"),
+            PendingErrorLogAction::Warn {
+                previous_suppressed: 0
+            }
+        );
+        assert_eq!(
+            tracker.record_error("coordinator unavailable"),
+            PendingErrorLogAction::DebugRepeat { repeat_count: 1 }
+        );
+        assert_eq!(
+            tracker.record_error("coordinator unavailable"),
+            PendingErrorLogAction::DebugRepeat { repeat_count: 2 }
+        );
+        assert_eq!(
+            tracker.record_error("auth rejected"),
+            PendingErrorLogAction::Warn {
+                previous_suppressed: 2
+            }
+        );
+        assert_eq!(
+            tracker.record_error("auth rejected"),
+            PendingErrorLogAction::DebugRepeat { repeat_count: 1 }
+        );
+        assert_eq!(tracker.record_success(), Some(1));
+        assert_eq!(tracker.record_success(), None);
     }
 }

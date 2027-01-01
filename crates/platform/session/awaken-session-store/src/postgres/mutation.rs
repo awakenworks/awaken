@@ -6,9 +6,10 @@
 use super::{
     PostgresManagedSessionRepository, PostgresPredecessor, Row, SessionCommandReceiptKind,
     SessionMutation, SessionMutationPayload, SessionMutationResult, SessionRepositoryError,
-    SessionRevision, aggregate_str, corrupt, db_revision, event_admissions,
-    insert_session_revision, lifecycle_str, receipt_kind_value, replay, storage,
-    validate_current_mutation, write_not_committed,
+    SessionRevision, aggregate_str, corrupt, db_revision, environment_phase_str, event_admissions,
+    insert_session_revision, is_lease_renewal_idempotency_key, lease_renewal_idempotency_prefix,
+    lifecycle_str, receipt_kind_value, replay, storage, validate_current_mutation,
+    write_not_committed,
 };
 
 pub struct PostgresObservedSessionMutation {
@@ -35,12 +36,9 @@ impl From<SessionMutation> for PostgresObservedSessionMutation {
 }
 
 pub(super) fn root_lock_error(error: sqlx::Error) -> SessionRepositoryError {
-    if error
-        .as_database_error()
-        .is_some_and(|database| database.code().as_deref() == Some("40001"))
-    {
-        // PostgreSQL rejected the snapshot at the lock, before this
-        // mutation staged any writes.
+    if awaken_sql_storage::is_pg_retryable_tx_error(&error) {
+        // PostgreSQL rejected the snapshot or aborted a deadlock at the lock,
+        // before this mutation staged any writes.
         return SessionRepositoryError::NotApplied(error.to_string());
     }
     storage(error)
@@ -212,6 +210,7 @@ impl PostgresManagedSessionRepository {
                 replacement.revision = next;
                 let old_revision = db_revision(current_revision)?;
                 let next_revision = db_revision(next)?;
+                let phase = environment_phase_str(replacement.environment.step().phase());
                 let write = if compact {
                     let (document, fields, added) = awaken_session_contract::session_storage_patch(
                         &durable_current,
@@ -220,7 +219,7 @@ impl PostgresManagedSessionRepository {
                     .map_err(corrupt)?;
                     sqlx::query(
                         "UPDATE managed_session SET aggregate_json = managed_session_pack($1, $3, $2, $6, $7),
-                            revision = $3 WHERE session_id = $1 AND scope_id = $4 AND revision = $5",
+                            revision = $3, environment_phase = $8 WHERE session_id = $1 AND scope_id = $4 AND revision = $5",
                     )
                     .bind(replacement.session_id.as_str())
                     .bind(document)
@@ -229,12 +228,14 @@ impl PostgresManagedSessionRepository {
                     .bind(old_revision)
                     .bind(fields)
                     .bind(added)
+                    .bind(phase)
                     .execute(&mut *connection)
                     .await
                 } else {
                     sqlx::query(
                         "UPDATE managed_session SET
-                    aggregate_json = managed_session_write_document($1, $3, $2), revision = $3
+                    aggregate_json = managed_session_write_document($1, $3, $2), revision = $3,
+                    environment_phase = $6
                  WHERE session_id = $1 AND scope_id = $4 AND revision = $5",
                     )
                     .bind(replacement.session_id.as_str())
@@ -242,6 +243,7 @@ impl PostgresManagedSessionRepository {
                     .bind(next_revision)
                     .bind(owner_scope)
                     .bind(old_revision)
+                    .bind(phase)
                     .execute(&mut *connection)
                     .await
                 };
@@ -267,6 +269,15 @@ impl PostgresManagedSessionRepository {
                 if affected != 1 {
                     return Ok((SessionMutationResult::Conflict { current_revision }, false));
                 }
+                sqlx::query(
+                    "DELETE FROM managed_session_idempotency \
+                     WHERE session_id = $1 AND starts_with(idempotency_key, $2)",
+                )
+                .bind(&session_id)
+                .bind(lease_renewal_idempotency_prefix(&session_id))
+                .execute(&mut *connection)
+                .await
+                .map_err(storage)?;
                 replay::delete_run_archives(&mut *connection, owner_scope, &session_id).await?;
                 sqlx::query(
                     "INSERT INTO managed_session_tombstone
@@ -284,6 +295,52 @@ impl PostgresManagedSessionRepository {
                 .map_err(storage)?;
             }
             SessionMutationPayload::EventNoOp { .. } => {}
+        }
+        let superseded_lease_revisions: Vec<i64> =
+            if is_lease_renewal_idempotency_key(&mutation.idempotency.key, &session_id) {
+                sqlx::query_scalar(
+                    "DELETE FROM managed_session_idempotency \
+                     WHERE session_id = $1 AND starts_with(idempotency_key, $2) \
+                     RETURNING committed_revision",
+                )
+                .bind(&session_id)
+                .bind(lease_renewal_idempotency_prefix(&session_id))
+                .fetch_all(&mut *connection)
+                .await
+                .map_err(storage)?
+            } else {
+                Vec::new()
+            };
+        let revision_prune_plan = LeaseRevisionPrunePlan::from_commit(
+            is_lease_renewal_idempotency_key(&mutation.idempotency.key, &session_id),
+            compact,
+            next,
+            &superseded_lease_revisions,
+        );
+        if let LeaseRevisionPrunePlan::PruneSuperseded {
+            keep_current_revision,
+            candidate_revisions,
+        } = revision_prune_plan
+        {
+            sqlx::query(
+                "DELETE FROM managed_session_revision r \
+                 WHERE r.scope_id = $1 AND r.session_id = $2 \
+                   AND r.revision = ANY($3) \
+                   AND r.revision <> $4 \
+                   AND NOT EXISTS ( \
+                       SELECT 1 FROM managed_session_replay_point rp \
+                       WHERE rp.scope_id = r.scope_id \
+                         AND rp.session_id = r.session_id \
+                         AND rp.revision = r.revision \
+                   )",
+            )
+            .bind(owner_scope)
+            .bind(&session_id)
+            .bind(&candidate_revisions)
+            .bind(db_revision(keep_current_revision)?)
+            .execute(&mut *connection)
+            .await
+            .map_err(storage)?;
         }
         sqlx::query(
             "INSERT INTO managed_session_idempotency
@@ -322,5 +379,86 @@ impl PostgresManagedSessionRepository {
     }
 }
 
+/// Compile-time exhaustive plan coupling lease-renewal idempotency pruning with
+/// `managed_session_revision` pruning so superseded lease-renewal snapshots can
+/// never accumulate unboundedly while strictly preserving the current head
+/// revision (and replay points in SQL).
+#[must_use]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum LeaseRevisionPrunePlan {
+    NoOp,
+    PruneSuperseded {
+        keep_current_revision: SessionRevision,
+        candidate_revisions: Vec<i64>,
+    },
+}
+
+impl LeaseRevisionPrunePlan {
+    pub(crate) fn from_commit(
+        is_lease_renewal: bool,
+        compact_storage: bool,
+        current_revision: SessionRevision,
+        superseded_revisions: &[i64],
+    ) -> Self {
+        if !is_lease_renewal || compact_storage {
+            return Self::NoOp;
+        }
+        let current_i64 = i64::try_from(current_revision.0).ok();
+        let candidate_revisions: Vec<i64> = superseded_revisions
+            .iter()
+            .copied()
+            .filter(|rev| *rev > 0 && Some(*rev) != current_i64)
+            .collect();
+        if candidate_revisions.is_empty() {
+            Self::NoOp
+        } else {
+            Self::PruneSuperseded {
+                keep_current_revision: current_revision,
+                candidate_revisions,
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod lease_prune_plan_tests {
+    use super::LeaseRevisionPrunePlan;
+    use awaken_session_types::SessionRevision;
+
+    #[test]
+    fn lease_revision_prune_plan_decision_table_covers_all_axes() {
+        // Cause-Effect Decision Table:
+        // C1=is_lease_renewal, C2=compact_storage, C3=has_valid_non_head_candidates.
+        // R1: !C1 || C2 => NoOp.
+        // R2: C1 && !C2 && !C3 (empty, <=0, or only head) => NoOp.
+        // R3: C1 && !C2 && C3 => PruneSuperseded strictly excluding head and <=0.
+        for is_lease in [false, true] {
+            for compact in [false, true] {
+                let plan = LeaseRevisionPrunePlan::from_commit(
+                    is_lease,
+                    compact,
+                    SessionRevision(10),
+                    &[-1, 0, 5, 8, 10],
+                );
+                if !is_lease || compact {
+                    assert_eq!(plan, LeaseRevisionPrunePlan::NoOp);
+                } else {
+                    assert_eq!(
+                        plan,
+                        LeaseRevisionPrunePlan::PruneSuperseded {
+                            keep_current_revision: SessionRevision(10),
+                            candidate_revisions: vec![5, 8],
+                        }
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            LeaseRevisionPrunePlan::from_commit(true, false, SessionRevision(10), &[0, -5, 10]),
+            LeaseRevisionPrunePlan::NoOp
+        );
+    }
+}

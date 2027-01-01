@@ -373,3 +373,65 @@ test('a paused text reply streams its head, waits, then streams the rest', { tim
     assert.ok(wire.includes('message_stop'), 'P3 the stream ends normally');
   } finally { await upstream.close(); }
 });
+
+test('gitRepo AWK_RESOURCE_MISSION parses multi-block cached Anthropic system arrays', async () => {
+  // Regression for Anthropic prompt caching: when multiple Role::System messages
+  // are serialized as separate `{ type: "text", text }` blocks (with cache_control),
+  // systemText() must separate blocks with LF so singleFileReference JSON and
+  // line-anchored AWK_* fields never concatenate across block boundaries.
+  const upstream = await startFakeAnthropic('fixture-key', { behavior: 'gitRepo' });
+  const client = new Anthropic({ baseURL: upstream.url, apiKey: 'fixture-key', maxRetries: 0 }); // awaken-allow(secret): -- synthetic loopback fixture
+  try {
+    const fileRef = JSON.stringify({
+      file_id: 'file-1',
+      binding_id: 'binding-1',
+      path: '../uploads/brief.txt',
+    });
+    const reply = await client.messages.create({
+      model: 'fixture-model',
+      max_tokens: 128,
+      system: [
+        { type: 'text', text: 'Follow the resource mission exactly.' },
+        { type: 'text', text: `Read-only file reference (JSON data): ${fileRef}` },
+        {
+          type: 'text',
+          text: 'Persistent memory store `mem` is mounted read/write at `../memory`.\nAWK_WORKSPACE=.\nAWK_MEMORY=../memory\nAWK_OUTPUTS=../outputs',
+        },
+        {
+          type: 'text',
+          text: 'A git repository is checked out at `repo` (read/write).',
+          cache_control: { type: 'ephemeral' },
+        },
+      ],
+      messages: [{
+        role: 'user',
+        content: 'AWK_RESOURCE_MISSION\nAWK_RESULT=result-default\nAWK_ATTEMPT=attempt-1\nAWK_TOOL_CWD=.',
+      }],
+    });
+    assert.equal(reply.stop_reason, 'tool_use');
+    assert.equal(reply.content.length, 1);
+    assert.equal(reply.content[0].type, 'tool_use');
+    assert.equal(reply.content[0].name, 'bash');
+    assert.match(reply.content[0].input.command, /file='\.\.\/uploads\/brief\.txt'/u);
+    assert.match(reply.content[0].input.command, /outputs='\.\.\/outputs'/u);
+  } finally { await upstream.close(); }
+});
+
+test('delegating fixture matches current ADVISOR_REQUEST prompt', async () => {
+  const upstream = await startFakeAnthropic('fixture-key', { behavior: 'delegating' });
+  const client = new Anthropic({ baseURL: upstream.url, apiKey: 'fixture-key', maxRetries: 0 }); // awaken-allow(secret): -- synthetic loopback fixture
+  try {
+    for (const prompt of [
+      "Provide concise, actionable advice for the primary agent's immediate unresolved decision.",
+      'Provide your advice for the primary agent now.',
+    ]) {
+      const reply = await client.messages.create({
+        model: 'fixture-model',
+        max_tokens: 128,
+        messages: [{ role: 'user', content: prompt }],
+      });
+      assert.equal(reply.content[0].type, 'text');
+      assert.match(reply.content[0].text, /independent advisor advice/u);
+    }
+  } finally { await upstream.close(); }
+});

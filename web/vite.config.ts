@@ -1,4 +1,4 @@
-import { brandAppearancePlugin, brandFaviconPlugin } from "@awaken/ui/brand/vite";
+import { assertNoCircularChunksPlugin, brandAppearancePlugin, brandFaviconPlugin, classifyAwakenUiChunk } from "@awaken/ui/brand/vite";
 import react from "@vitejs/plugin-react";
 import { defineConfig, type Plugin } from "vite";
 import { createSurfaceReload } from "./src/lib/surface-reload";
@@ -64,6 +64,7 @@ export default defineConfig({
     react(),
     brandFaviconPlugin("agents"),
     brandAppearancePlugin("agents", { legacyStorageKeys: ["awaken.console.theme"] }),
+    assertNoCircularChunksPlugin(),
     consoleEntryRecovery,
   ],
   build: {
@@ -75,10 +76,10 @@ export default defineConfig({
       output: {
         manualChunks(id) {
           if (!id.includes("node_modules")) return undefined;
+          const uiChunk = classifyAwakenUiChunk(id, { reactPackages: ["react-router"] });
+          if (uiChunk) return uiChunk;
           if (id.includes("/@tanstack/")) return "query-vendor";
-          if (id.includes("/react-router/")) return "router-vendor";
           if (id.includes("/@ai-sdk/") || id.includes("/ai/")) return "assistant-vendor";
-          if (id.includes("/react/") || id.includes("/react-dom/") || id.includes("/scheduler/")) return "react-vendor";
           return undefined;
         },
       },

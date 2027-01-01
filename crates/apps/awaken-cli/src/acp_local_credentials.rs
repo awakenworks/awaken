@@ -300,13 +300,19 @@ fn worker_inference(
 
 fn configured_worker_builder(
     upstream: impl Into<String>,
+    in_process_transport: Option<
+        Arc<dyn awaken_worker_transport_security::InProcessWorkerTransport>,
+    >,
     deployment: &awaken_process_startup::config::ResolvedDeployment,
     credentials: awaken_credential_materializer::PinnedCredentialMaterializer,
     clock: Arc<dyn awaken_time::WallClock>,
     inference: Arc<dyn awaken_inference_endpoint::InferenceExecutorMaterializer>,
 ) -> Result<awaken_worker::WorkerNodeBuilder, String> {
     let worker = &deployment.worker;
-    let upstream = configured_worker_upstream(upstream, deployment, clock.clone())?;
+    let mut upstream = configured_worker_upstream(upstream, deployment, clock.clone())?;
+    if let Some(in_process) = in_process_transport {
+        upstream = upstream.with_in_process_transport(in_process);
+    }
     let mut manifest = worker
         .build_digest
         .clone()
@@ -415,7 +421,7 @@ impl PreparedLocalAcp {
             clock.clone(),
         );
         let inference = worker_inference(&credentials, None);
-        configured_worker_builder(upstream, deployment, credentials, clock, inference)?
+        configured_worker_builder(upstream, None, deployment, credentials, clock, inference)?
             .with_worker_local_credential_resolver(resolver.clone())
             .with_acp_capability_observation_source(resolver)
             .without_admin_surface()
@@ -524,10 +530,16 @@ impl PreparedLocalWorker {
             clock.clone(),
         );
         let inference = worker_inference(&credentials, self.inference_override.clone());
-        let mut builder =
-            configured_worker_builder(upstream, deployment, credentials, clock, inference)?
-                .with_admin_tools(self.process.admin_tools.clone())
-                .without_admin_surface();
+        let mut builder = configured_worker_builder(
+            upstream,
+            self.process.in_process_transport.clone(),
+            deployment,
+            credentials,
+            clock,
+            inference,
+        )?
+        .with_admin_tools(self.process.admin_tools.clone())
+        .without_admin_surface();
         if let Some(exclusivity) = self.instance_exclusivity.get() {
             let incarnation_id = exclusivity.next_incarnation_id()?;
             builder = builder
@@ -536,6 +548,9 @@ impl PreparedLocalWorker {
         }
         if let Some(providers) = &self.process.web_search_providers {
             builder = builder.with_web_search_provider_registry(providers.clone());
+        }
+        if let Some(auto_perm) = &self.process.auto_permission_resolver {
+            builder = builder.with_auto_permission_evaluator_resolver(auto_perm.clone());
         }
         if let Some(resolver) = &self.resolver {
             builder = builder

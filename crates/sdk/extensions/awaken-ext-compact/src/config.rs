@@ -39,6 +39,10 @@ pub struct CompactConfig {
     /// that shapes *what* the summary keeps (the frozen window shapes *when* it fires).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub instructions: Option<String>,
+    /// Optional zero-LLM-token micro-compaction of bulky stale tool results
+    /// before triggering expensive full LLM summarization.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub micro_compact: Option<crate::micro_compact::MicroCompactConfig>,
 }
 
 impl Default for CompactConfig {
@@ -50,6 +54,7 @@ impl Default for CompactConfig {
             max_tokens: None,
             prefetch_ratio: 0.75,
             instructions: None,
+            micro_compact: None,
         }
     }
 }
@@ -76,6 +81,7 @@ impl<'de> Deserialize<'de> for CompactConfig {
             max_tokens: Option<u32>,
             prefetch_ratio: f64,
             instructions: Option<String>,
+            micro_compact: Option<crate::micro_compact::MicroCompactConfig>,
         }
 
         impl Default for Shadow {
@@ -88,6 +94,7 @@ impl<'de> Deserialize<'de> for CompactConfig {
                     max_tokens: d.max_tokens,
                     prefetch_ratio: d.prefetch_ratio,
                     instructions: d.instructions,
+                    micro_compact: d.micro_compact,
                 }
             }
         }
@@ -120,6 +127,7 @@ impl<'de> Deserialize<'de> for CompactConfig {
             max_tokens: s.max_tokens,
             prefetch_ratio: s.prefetch_ratio,
             instructions: s.instructions,
+            micro_compact: s.micro_compact,
         })
     }
 }
@@ -185,6 +193,21 @@ pub fn config_schema() -> serde_json::Value {
                 "type": ["string", "null"], "format": "textarea",
                 "title": "Compaction instructions",
                 "description": "Compaction prompt: what the summary should preserve. Blank uses the built-in default."
+            },
+            "micro_compact": {
+                "type": ["object", "null"],
+                "title": "Micro-compaction",
+                "description": "Optional zero-LLM-token pruning of bulky stale tool results in request view before triggering full LLM compaction.",
+                "properties": {
+                    "enabled": { "type": "boolean", "default": true },
+                    "trigger_ratio": { "type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1, "default": 0.55 },
+                    "keep_recent_tool_results": { "type": "integer", "minimum": 0, "default": 4 },
+                    "min_result_chars": { "type": "integer", "minimum": 128, "default": 2000 },
+                    "preview_chars": { "type": "integer", "minimum": 0, "maximum": 2048, "default": 240 },
+                    "preserve_errors": { "type": "boolean", "default": true },
+                    "exempt_tools": { "type": "array", "items": { "type": "string" } }
+                },
+                "additionalProperties": false
             }
         },
         "additionalProperties": false

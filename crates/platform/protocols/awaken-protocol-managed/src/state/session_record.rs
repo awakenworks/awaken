@@ -534,6 +534,11 @@ impl SessionRecord {
                 evaluation,
                 ..
             }
+            | OutboundKind::AgentCustomToolUse {
+                evaluated_permission,
+                evaluation,
+                ..
+            }
             | OutboundKind::AgentMcpToolUse {
                 evaluated_permission,
                 evaluation,

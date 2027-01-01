@@ -1,5 +1,5 @@
 import { text as uiText, useTranslationUpdates } from "../../i18n";
-import { Dialog } from "@awaken/ui";
+import { Dialog } from "@awaken/ui/core";
 import type { ReactNode } from "react";
 
 /** Awaken always-open API adapter over the shared focus-managed dialog. */

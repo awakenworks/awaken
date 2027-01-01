@@ -140,11 +140,6 @@ const NS: &str = "runtime";
 /// A SQLite-backed [`Coordinator`] plus the read ports it serves.
 pub struct SqliteCommitCoordinator {
     pool: EmbeddedPool,
-    /// Dedicated read-only pool for file-backed stores so synchronous
-    /// `CommittedThreadView` cold reads never block behind `self.pool`'s
-    /// single writer connection or an unpolled `after_release` task on a
-    /// `current_thread` runtime.
-    read_pool: Option<EmbeddedPool>,
     is_in_memory: bool,
     projection: InvariantLock<Projection>,
     /// Serializes commits so the fence is assigned without a race and the
@@ -156,25 +151,7 @@ impl SqliteCommitCoordinator {
     /// Open (or create) a database file, apply the commit migrations, and
     /// hydrate the projection.
     pub async fn open(path: &str) -> Result<Self, StoreError> {
-        let is_in_memory = path.is_empty() || path == ":memory:";
-        let mut store = Self::open_location(EmbeddedSqlite::file(path), is_in_memory).await?;
-        if !is_in_memory {
-            match EmbeddedSqlite::read_only(path).open().await {
-                Ok(read_pool) => {
-                    // `EmbeddedSqlite::open` queries `DatabaseIdentity` on the
-                    // newly opened read pool; settle its `after_release` hook
-                    // before returning so an immediate synchronous cold read on
-                    // a `current_thread` runtime sees an idle connection.
-                    settle_pool_release(&read_pool).await;
-                    store.read_pool = Some(read_pool);
-                }
-                Err(err) => {
-                    store.pool.close().await;
-                    return Err(StoreError::Open(err.to_string()));
-                }
-            }
-        }
-        Ok(store)
+        Self::open_location(EmbeddedSqlite::file(path), false).await
     }
 
     /// Open a private in-memory database for tests and scenario fixtures.
@@ -248,28 +225,26 @@ impl SqliteCommitCoordinator {
         .map_err(|err| StoreError::Migrate(err.to_string()))?;
 
         let projection = hydrate(&pool).await.map_err(StoreError::Hydrate)?;
+
         let store = Self {
             pool,
-            read_pool: None,
             is_in_memory,
             projection: InvariantLock::new(projection),
             write_lock: tokio::sync::Mutex::new(()),
         };
-        store.settle_connection_release().await;
+        store.settle_in_memory_release().await;
         Ok(store)
     }
 
-    /// Pool used for synchronous `CommittedThreadView` cold reads.
-    fn history_read_pool(&self) -> &EmbeddedPool {
-        self.read_pool.as_ref().unwrap_or(&self.pool)
-    }
-
-    /// Yield briefly until sqlx's spawned `after_release` hook returns the
-    /// single pool connection to the idle queue so an immediate synchronous
+    /// On private `:memory:` databases (single-connection pool with no separate
+    /// WAL read pool), wait deterministically until sqlx's spawned `after_release`
+    /// hook returns the connection to the idle queue so an immediate synchronous
     /// `CommittedThreadView` cold read on a `current_thread` runtime never
-    /// blocks waiting for a release task queued on the same thread.
-    async fn settle_connection_release(&self) {
-        let _ = self.is_in_memory;
+    /// blocks waiting for a release task on the same thread.
+    async fn settle_in_memory_release(&self) {
+        if !self.is_in_memory {
+            return;
+        }
         settle_pool_release(&self.pool).await;
     }
 
@@ -277,15 +252,23 @@ impl SqliteCommitCoordinator {
     /// file. Dropping the store also closes it, but in the background; a
     /// caller that next inspects or rewrites the file closes it first.
     pub async fn close(&self) {
-        if let Some(read_pool) = &self.read_pool {
-            read_pool.close().await;
-        }
         self.pool.close().await;
     }
 
     /// Number of commits applied so far (the durable fence).
     pub fn commit_count(&self) -> u64 {
         self.projection.lock().map(|p| p.sequence).unwrap_or(0)
+    }
+
+    /// Whether this SQLite commit store holds any durable history for `thread_id`.
+    pub fn has_thread(&self, thread_id: &ThreadId) -> bool {
+        self.projection
+            .lock()
+            .map(|p| {
+                p.thread_versions.contains_key(thread_id)
+                    || p.latest_by_thread.contains_key(thread_id)
+            })
+            .unwrap_or(false)
     }
 
     /// Number of threads currently held in the bounded history LRU cache.
@@ -317,18 +300,21 @@ impl SqliteCommitCoordinator {
             }
             Err(_) => return Vec::new(),
         };
-        let (messages, state) =
-            match block_on_sqlite_read(load_thread_history(self.history_read_pool(), thread_id)) {
-                Ok(loaded) => loaded,
-                Err(error) => {
-                    tracing::error!(
-                        thread_id = %thread_id.0,
-                        %error,
-                        "failed to load committed thread messages from SQLite"
-                    );
-                    return Vec::new();
-                }
-            };
+        let (messages, state) = match block_on_sqlite_read(load_thread_history(
+            &self.pool,
+            self.is_in_memory,
+            thread_id,
+        )) {
+            Ok(loaded) => loaded,
+            Err(error) => {
+                tracing::error!(
+                    thread_id = %thread_id.0,
+                    %error,
+                    "failed to load committed thread messages from SQLite"
+                );
+                return Vec::new();
+            }
+        };
         if let Ok(mut p) = self.projection.lock()
             && p.sequence == seq_before
         {
@@ -351,18 +337,21 @@ impl SqliteCommitCoordinator {
             }
             Err(_) => return Vec::new(),
         };
-        let (messages, state) =
-            match block_on_sqlite_read(load_thread_history(self.history_read_pool(), thread_id)) {
-                Ok(loaded) => loaded,
-                Err(error) => {
-                    tracing::error!(
-                        thread_id = %thread_id.0,
-                        %error,
-                        "failed to load committed thread state from SQLite"
-                    );
-                    return Vec::new();
-                }
-            };
+        let (messages, state) = match block_on_sqlite_read(load_thread_history(
+            &self.pool,
+            self.is_in_memory,
+            thread_id,
+        )) {
+            Ok(loaded) => loaded,
+            Err(error) => {
+                tracing::error!(
+                    thread_id = %thread_id.0,
+                    %error,
+                    "failed to load committed thread state from SQLite"
+                );
+                return Vec::new();
+            }
+        };
         if let Ok(mut p) = self.projection.lock()
             && p.sequence == seq_before
         {
@@ -391,7 +380,7 @@ impl CommitCoordinator for SqliteCommitCoordinator {
         // a race, matching SQLite's single-writer model.
         let _writing = self.write_lock.lock().await;
         let write_result = write_commit(&self.pool, &commit).await;
-        self.settle_connection_release().await;
+        self.settle_in_memory_release().await;
         let next = write_result?;
         let mut projection = lock(&self.projection)?;
         advance_projection(&mut projection, commit, next)?;
@@ -408,7 +397,7 @@ impl OperationCoordinator for SqliteCommitCoordinator {
             .map_err(|error| Error::Rejected(error.to_string()))?;
         let _writing = self.write_lock.lock().await;
         let write_result = write_operation(&self.pool, &operation).await;
-        self.settle_connection_release().await;
+        self.settle_in_memory_release().await;
         let outcome = write_result?;
         match outcome {
             OperationWrite::Duplicate(receipt) => Ok(receipt),
@@ -693,7 +682,7 @@ async fn read_recovery_snapshot(
     thread_id: ThreadId,
     claimed_run_id: RunId,
 ) -> Result<RunRecoverySnapshot, RecoveryError> {
-    let mut tx = pool.begin().await.map_err(recovery_reject)?;
+    let mut tx = pool.begin_read().await.map_err(recovery_reject)?;
     let store_cursor: i64 =
         sqlx::query_scalar("SELECT COALESCE(MAX(sequence), 0) FROM runtime_commit")
             .fetch_one(&mut *tx)
@@ -941,33 +930,71 @@ async fn write_operation(
     let operation_ordinal = i64::try_from(operation.operation_id.ordinal).map_err(|_| {
         Error::Rejected("commit operation ordinal exceeds backend range".to_string())
     })?;
+    use sqlx::Row as _;
+    struct WriteOpSnapshot {
+        receipt_thread_id: Option<String>,
+        receipt_payload_hash: Option<String>,
+        receipt_commit_sequence: Option<i64>,
+        receipt_thread_version: Option<i64>,
+        current_version: i64,
+        current_ordinal: i64,
+        existing_phase: Option<String>,
+        current_sequence: i64,
+    }
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.map_err(reject)?;
-    let existing = sqlx::query_as::<_, (String, String, i64, i64)>(
-        "SELECT thread_id, payload_hash, commit_sequence, thread_version \
-         FROM runtime_commit_receipt \
-         WHERE operation_run_id = ?1 AND operation_ordinal = ?2",
+    let row = sqlx::query(
+        "SELECT \
+             r.thread_id AS receipt_thread_id, \
+             r.payload_hash AS receipt_payload_hash, \
+             r.commit_sequence AS receipt_commit_sequence, \
+             r.thread_version AS receipt_thread_version, \
+             COALESCE( \
+                 (SELECT version FROM runtime_thread_version WHERE thread_id = ?3), \
+                 (SELECT COUNT(*) FROM runtime_commit WHERE thread_id = ?3) \
+             ) AS current_version, \
+             (SELECT COUNT(*) FROM runtime_commit WHERE run_id = ?1) AS current_ordinal, \
+             (SELECT phase FROM runtime_run_record WHERE run_id = ?1) AS existing_phase, \
+             (SELECT COALESCE(MAX(sequence), 0) FROM runtime_commit) AS current_sequence \
+         FROM (SELECT 1) _ \
+         LEFT JOIN runtime_commit_receipt r \
+           ON r.operation_run_id = ?1 AND r.operation_ordinal = ?2",
     )
     .bind(&operation.operation_id.run_id.0)
     .bind(operation_ordinal)
-    .fetch_optional(&mut *tx)
+    .bind(&operation.commit.thread_id.0)
+    .fetch_one(&mut *tx)
     .await
     .map_err(reject)?;
-    let existing = existing
-        .map(
-            |(thread_id, payload_hash, commit_sequence, thread_version)| {
-                Ok((
-                    ThreadId(thread_id),
-                    CommitReceipt {
-                        operation_id: operation.operation_id.clone(),
-                        commit_sequence: decode_authority(commit_sequence)?,
-                        thread_version: decode_authority(thread_version)?,
-                        payload_hash: CommitPayloadHash(payload_hash),
-                        duplicate: false,
-                    },
-                ))
-            },
-        )
-        .transpose()?;
+    let snapshot = WriteOpSnapshot {
+        receipt_thread_id: row.try_get("receipt_thread_id").map_err(reject)?,
+        receipt_payload_hash: row.try_get("receipt_payload_hash").map_err(reject)?,
+        receipt_commit_sequence: row.try_get("receipt_commit_sequence").map_err(reject)?,
+        receipt_thread_version: row.try_get("receipt_thread_version").map_err(reject)?,
+        current_version: row.try_get("current_version").map_err(reject)?,
+        current_ordinal: row.try_get("current_ordinal").map_err(reject)?,
+        existing_phase: row.try_get("existing_phase").map_err(reject)?,
+        current_sequence: row.try_get("current_sequence").map_err(reject)?,
+    };
+    let existing = match (
+        snapshot.receipt_thread_id,
+        snapshot.receipt_payload_hash,
+        snapshot.receipt_commit_sequence,
+        snapshot.receipt_thread_version,
+    ) {
+        (Some(thread_id), Some(payload_hash), Some(commit_sequence), Some(thread_version)) => {
+            Some((
+                ThreadId(thread_id),
+                CommitReceipt {
+                    operation_id: operation.operation_id.clone(),
+                    commit_sequence: decode_authority(commit_sequence)?,
+                    thread_version: decode_authority(thread_version)?,
+                    payload_hash: CommitPayloadHash(payload_hash),
+                    duplicate: false,
+                },
+            ))
+        }
+        _ => None,
+    };
     if let Some(receipt) = replay_commit_operation_receipt(
         operation,
         existing
@@ -981,38 +1008,39 @@ async fn write_operation(
 
     require_commit_operation_payload_hash(operation)
         .map_err(|error| Error::Rejected(error.to_string()))?;
-    ensure_thread_version(&mut tx, &operation.commit.thread_id).await?;
-    let current_version: i64 =
-        sqlx::query_scalar("SELECT version FROM runtime_thread_version WHERE thread_id = ?1")
-            .bind(&operation.commit.thread_id.0)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(reject)?;
-    let current_version = decode_authority(current_version)?;
-    let current_ordinal: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM runtime_commit WHERE run_id = ?1")
-            .bind(&operation.operation_id.run_id.0)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(reject)?;
-    let current_ordinal = decode_authority(current_ordinal)?;
+    let current_version = decode_authority(snapshot.current_version)?;
+    let current_ordinal = decode_authority(snapshot.current_ordinal)?;
     let thread_version = admit_commit_operation_append(operation, current_version, current_ordinal)
         .map_err(|error| Error::Rejected(error.to_string()))?;
-    validate_transition_tx(&mut tx, &operation.commit).await?;
-    let current_sequence: i64 =
-        sqlx::query_scalar("SELECT COALESCE(MAX(sequence), 0) FROM runtime_commit")
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(reject)?;
-    let next = increment_authority(decode_authority(current_sequence)?)?;
+    let existing_state = snapshot
+        .existing_phase
+        .as_deref()
+        .map(serde_json::from_str::<RunState>)
+        .transpose()
+        .map_err(|error| {
+            Error::Rejected(format!(
+                "decode committed run {} state before transition: {error}",
+                operation.commit.run_id().0
+            ))
+        })?;
+    if existing_state.is_some_and(|state| !state.permits(&operation.commit.run_state())) {
+        return Err(Error::Rejected(format!(
+            "run {} is already terminal; refusing post-terminal commit",
+            operation.commit.run_id().0
+        )));
+    }
+    let next = increment_authority(decode_authority(snapshot.current_sequence)?)?;
     write_commit_rows(&mut tx, next, &operation.commit).await?;
-    sqlx::query("UPDATE runtime_thread_version SET version = ?2 WHERE thread_id = ?1")
-        .bind(&operation.commit.thread_id.0)
-        // SQLite INTEGER is signed: a version beyond i64 is refused, never wrapped.
-        .bind(i64::try_from(thread_version).map_err(|error| Error::Rejected(error.to_string()))?)
-        .execute(&mut *tx)
-        .await
-        .map_err(reject)?;
+    sqlx::query(
+        "INSERT INTO runtime_thread_version (thread_id, version) VALUES (?1, ?2) \
+         ON CONFLICT(thread_id) DO UPDATE SET version = excluded.version",
+    )
+    .bind(&operation.commit.thread_id.0)
+    // SQLite INTEGER is signed: a version beyond i64 is refused, never wrapped.
+    .bind(i64::try_from(thread_version).map_err(|error| Error::Rejected(error.to_string()))?)
+    .execute(&mut *tx)
+    .await
+    .map_err(reject)?;
     sqlx::query(
         "INSERT INTO runtime_commit_receipt \
          (operation_run_id, operation_ordinal, thread_id, payload_hash, \
@@ -1223,11 +1251,6 @@ fn advance_projection(
     Ok(())
 }
 
-/// Rebuild the lightweight metadata projection from the committed log in SQLite.
-///
-/// Deliberately does NOT load `runtime_message`, `runtime_state_command`, or
-/// `runtime_event`: message & state histories are fetched on demand into a
-/// bounded per-thread LRU cache and events are queried directly from SQLite.
 pub(crate) async fn settle_pool_release(pool: &EmbeddedPool) {
     for _ in 0..5_000 {
         if pool.sqlx().num_idle() > 0 || pool.sqlx().size() == 0 || pool.sqlx().is_closed() {
@@ -1240,13 +1263,24 @@ pub(crate) async fn settle_pool_release(pool: &EmbeddedPool) {
         // Sleep on a blocking pool thread so a paused Tokio clock never
         // advances while the current-thread runtime stays free to poll sqlx's
         // spawned `after_release` task waiting on the sqlx-sqlite worker.
-        let _ = tokio::task::spawn_blocking(|| {
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        })
+        let _ = tokio::task::spawn_blocking(
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "runs on dedicated spawn_blocking thread to avoid advancing paused Tokio clocks"
+            )]
+            || {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            },
+        )
         .await;
     }
 }
 
+/// Rebuild the lightweight metadata projection from the committed log in SQLite.
+///
+/// Deliberately does NOT load `runtime_message`, `runtime_state_command`, or
+/// `runtime_event`: message & state histories are fetched on demand into a
+/// bounded per-thread LRU cache and events are queried directly from SQLite.
 async fn hydrate(pool: &EmbeddedPool) -> Result<Projection, String> {
     let mut conn = pool.acquire().await.map_err(|error| error.to_string())?;
     let sequence: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(sequence), 0) FROM runtime_commit")

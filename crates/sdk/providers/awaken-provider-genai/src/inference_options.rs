@@ -7,9 +7,16 @@
 use crate::AdapterKind;
 use awaken_agent_contract::agent::message::Role;
 use awaken_runtime_contract::UnspecifiedReasoning;
-use awaken_runtime_contract::agent_bindings::{InferenceSpeed, ReasoningEffort};
-use awaken_runtime_contract::llm::{ChatRequest, Error, Result};
-use genai::chat::{ChatOptions, ReasoningEffort as GenaiReasoningEffort};
+use awaken_runtime_contract::agent_bindings::{
+    InferenceSpeed, PromptCacheControl, ReasoningEffort, ResponseFormat,
+};
+use awaken_runtime_contract::llm::{
+    ChatRequest, Error, InferenceCallControls, Result, current_inference_call_controls,
+};
+use genai::chat::{
+    CacheControl, ChatOptions, ChatResponseFormat, JsonSpec,
+    ReasoningEffort as GenaiReasoningEffort,
+};
 
 const FINAL_STEP_SYSTEM_PREFIX: &str = "This is the final inference step.";
 
@@ -21,14 +28,53 @@ fn is_final_step_request(request: &ChatRequest) -> bool {
         })
 }
 
+pub(crate) fn to_genai_cache_control(policy: PromptCacheControl) -> Option<CacheControl> {
+    match policy {
+        PromptCacheControl::Disabled => None,
+        PromptCacheControl::Auto => Some(CacheControl::Ephemeral),
+        PromptCacheControl::ExtendedTtl => Some(CacheControl::Ephemeral1h),
+    }
+}
+
+/// Resolve the effective call controls by merging scoped task-local controls
+/// with an executor-level default prompt-cache policy.
+pub(crate) fn effective_call_controls(
+    default_prompt_cache: Option<PromptCacheControl>,
+) -> InferenceCallControls {
+    let mut controls = current_inference_call_controls();
+    if controls.prompt_cache.is_none() {
+        controls.prompt_cache = default_prompt_cache;
+    }
+    controls
+}
+
 /// Materialize typed snapshot/request controls into one provider call. A control
 /// the adapter cannot faithfully express is rejected before network I/O.
+#[cfg(test)]
 pub(crate) fn materialize(
     request: &ChatRequest,
     _streaming: bool,
     unspecified_reasoning: UnspecifiedReasoning,
     adapter: Option<AdapterKind>,
     provider_kind: Option<&str>,
+) -> Result<ChatOptions> {
+    materialize_with_controls(
+        request,
+        _streaming,
+        unspecified_reasoning,
+        adapter,
+        provider_kind,
+        &current_inference_call_controls(),
+    )
+}
+
+pub(crate) fn materialize_with_controls(
+    request: &ChatRequest,
+    _streaming: bool,
+    unspecified_reasoning: UnspecifiedReasoning,
+    adapter: Option<AdapterKind>,
+    provider_kind: Option<&str>,
+    controls: &InferenceCallControls,
 ) -> Result<ChatOptions> {
     if request.inference.speed == Some(InferenceSpeed::Fast) {
         return Err(Error::InvalidRequest(
@@ -41,6 +87,32 @@ pub(crate) fn materialize(
         )));
     }
     let mut options = ChatOptions::default();
+    if let Some(response_format) = &controls.response_format {
+        response_format.validate().map_err(Error::InvalidRequest)?;
+        match response_format {
+            ResponseFormat::Text => {}
+            ResponseFormat::JsonObject => {
+                options = options.with_response_format(ChatResponseFormat::JsonMode);
+            }
+            ResponseFormat::JsonSchema {
+                name,
+                description,
+                schema,
+                ..
+            } => {
+                let mut spec = JsonSpec::new(name.clone(), schema.clone());
+                if let Some(desc) = description.as_ref().filter(|d| !d.trim().is_empty()) {
+                    spec = spec.with_description(desc.clone());
+                }
+                options = options.with_response_format(ChatResponseFormat::JsonSpec(spec));
+            }
+        }
+    }
+    if let Some(policy) = controls.prompt_cache
+        && let Some(cache_control) = to_genai_cache_control(policy)
+    {
+        options = options.with_cache_control(cache_control);
+    }
     let mut extra = serde_json::Map::new();
     if let Some(effort) = request.inference.effort {
         options = options.with_reasoning_effort(match effort {
@@ -341,5 +413,112 @@ mod tests {
                 .extra_body,
             Some(serde_json::json!({ "tool_choice": "none" }))
         );
+    }
+
+    #[test]
+    fn response_format_and_prompt_cache_decision_table_validates_and_projects() {
+        use awaken_runtime_contract::agent_bindings::{PromptCacheControl, ResponseFormat};
+        use awaken_runtime_contract::llm::InferenceCallControls;
+        use genai::chat::{CacheControl, ChatResponseFormat};
+
+        let req = controlled_request(Default::default());
+
+        // R1: Text -> response_format stays None
+        let text_opts = super::materialize_with_controls(
+            &req,
+            false,
+            UnspecifiedReasoning::ProviderDefault,
+            None,
+            None,
+            &InferenceCallControls::default().with_response_format(ResponseFormat::Text),
+        )
+        .unwrap();
+        assert!(text_opts.response_format.is_none());
+
+        // R2: JsonObject -> ChatResponseFormat::JsonMode
+        let json_obj = super::materialize_with_controls(
+            &req,
+            false,
+            UnspecifiedReasoning::ProviderDefault,
+            None,
+            None,
+            &InferenceCallControls::default().with_response_format(ResponseFormat::JsonObject),
+        )
+        .unwrap();
+        assert!(matches!(
+            json_obj.response_format,
+            Some(ChatResponseFormat::JsonMode)
+        ));
+
+        // R3: Valid JsonSchema -> ChatResponseFormat::JsonSpec
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": { "ok": { "type": "boolean" } },
+            "required": ["ok"]
+        });
+        let json_schema = super::materialize_with_controls(
+            &req,
+            false,
+            UnspecifiedReasoning::ProviderDefault,
+            None,
+            None,
+            &InferenceCallControls::default()
+                .with_response_format(ResponseFormat::JsonSchema {
+                    name: "decision".into(),
+                    description: Some("Structured decision".into()),
+                    schema: schema.clone(),
+                    strict: true,
+                })
+                .with_prompt_cache(PromptCacheControl::ExtendedTtl),
+        )
+        .unwrap();
+        match json_schema.response_format {
+            Some(ChatResponseFormat::JsonSpec(spec)) => {
+                assert_eq!(spec.name, "decision");
+                assert_eq!(spec.description.as_deref(), Some("Structured decision"));
+                assert_eq!(spec.schema, schema);
+            }
+            other => panic!("expected JsonSpec, got {other:?}"),
+        }
+        assert_eq!(json_schema.cache_control, Some(CacheControl::Ephemeral1h));
+
+        // R4: Invalid JsonSchema (empty name or non-object schema) fails closed before I/O
+        let empty_name = super::materialize_with_controls(
+            &req,
+            false,
+            UnspecifiedReasoning::ProviderDefault,
+            None,
+            None,
+            &InferenceCallControls::default().with_response_format(ResponseFormat::json_schema(
+                "   ",
+                serde_json::json!({"type": "object"}),
+            )),
+        )
+        .unwrap_err();
+        assert_eq!(empty_name.code(), "invalid_request");
+
+        let non_object = super::materialize_with_controls(
+            &req,
+            false,
+            UnspecifiedReasoning::ProviderDefault,
+            None,
+            None,
+            &InferenceCallControls::default()
+                .with_response_format(ResponseFormat::json_schema("bad", serde_json::json!(42))),
+        )
+        .unwrap_err();
+        assert_eq!(non_object.code(), "invalid_request");
+
+        // R5: PromptCacheControl::Disabled emits no cache_control
+        let disabled = super::materialize_with_controls(
+            &req,
+            false,
+            UnspecifiedReasoning::ProviderDefault,
+            None,
+            None,
+            &InferenceCallControls::default().with_prompt_cache(PromptCacheControl::Disabled),
+        )
+        .unwrap();
+        assert!(disabled.cache_control.is_none());
     }
 }

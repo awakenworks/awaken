@@ -56,7 +56,42 @@ pub enum ModelSelection {
     Pinned(ModelBinding),
 }
 
+/// Whether Managed Agents wire projection can render an authored
+/// [`ModelSelection`] directly or must substitute the frozen publication
+/// snapshot to produce a canonical public model ID.
+///
+/// Keeping this classification on [`ModelSelection`] with an exhaustive `match`
+/// guarantees at compile time that any newly added selection variant forces an
+/// explicit projection policy decision instead of falling through a wildcard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManagedProjectionPolicy {
+    /// Authored selection is directly representable on the Managed wire API.
+    Direct,
+    /// Authored selection carries unresolved or internal coordinates (`Auto`,
+    /// `Profile`, or a catalog `Target` pinned to an internal
+    /// `protocol_endpoint_id`) and must project from its frozen publication.
+    RequiresPublication,
+}
+
 impl ModelSelection {
+    /// Exhaustive compile-time projection policy for Managed wire surfaces.
+    #[must_use]
+    pub fn managed_projection_policy(&self) -> ManagedProjectionPolicy {
+        match self {
+            Self::Auto | Self::Profile { .. } => ManagedProjectionPolicy::RequiresPublication,
+            Self::Target { target, .. } => {
+                if target.protocol_endpoint_id.is_some() {
+                    ManagedProjectionPolicy::RequiresPublication
+                } else {
+                    ManagedProjectionPolicy::Direct
+                }
+            }
+            Self::BackendDefault { .. } | Self::BackendExact { .. } | Self::Pinned(_) => {
+                ManagedProjectionPolicy::Direct
+            }
+        }
+    }
+
     /// The authored executor coordinate when one is already explicit.
     ///
     /// Auto/profile selections are native until publication resolves their
@@ -427,5 +462,112 @@ impl schemars::JsonSchema for ModelSelection {
 
     fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
         ModelSelectionWire::json_schema(generator)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::render_managed_model_id;
+
+    #[test]
+    fn managed_projection_policy_covers_every_variant_consistently_with_wire_codec() {
+        // Exhaustive variant matrix:
+        // - Auto, Profile, Target(protocol_endpoint_id=Some) => RequiresPublication
+        // - Target(protocol_endpoint_id=None), BackendDefault, BackendExact, Pinned => Direct
+        let cases = [
+            (
+                "auto",
+                ModelSelection::Auto,
+                ManagedProjectionPolicy::RequiresPublication,
+                false,
+            ),
+            (
+                "profile",
+                ModelSelection::Profile {
+                    profile_id: "default".into(),
+                },
+                ManagedProjectionPolicy::RequiresPublication,
+                true, // Profile has a fallback syntax in codec, yet published projection prefers frozen resolution
+            ),
+            (
+                "target_with_internal_protocol_endpoint",
+                ModelSelection::Target {
+                    target: ModelTarget {
+                        model_id: "deepseek-chat".into(),
+                        provider_id: Some("anthropic".into()),
+                        api_dialect: Some("anthropic_messages".into()),
+                        protocol_endpoint_id: Some("workspace:1:ws:anthropic.messages".into()),
+                        endpoint_name: None,
+                    },
+                    backend_ref: "genai".into(),
+                    configuration: AcpSessionConfiguration::default(),
+                },
+                ManagedProjectionPolicy::RequiresPublication,
+                false,
+            ),
+            (
+                "target_without_internal_protocol_endpoint",
+                ModelSelection::Target {
+                    target: ModelTarget {
+                        model_id: "deepseek-chat".into(),
+                        provider_id: Some("anthropic".into()),
+                        api_dialect: Some("anthropic_messages".into()),
+                        protocol_endpoint_id: None,
+                        endpoint_name: Some("ep-primary".into()),
+                    },
+                    backend_ref: "genai".into(),
+                    configuration: AcpSessionConfiguration::default(),
+                },
+                ManagedProjectionPolicy::Direct,
+                true,
+            ),
+            (
+                "backend_default",
+                ModelSelection::try_backend_default(
+                    "acp:claude",
+                    AcpSessionConfiguration::default(),
+                )
+                .unwrap(),
+                ManagedProjectionPolicy::Direct,
+                true,
+            ),
+            (
+                "backend_exact",
+                ModelSelection::try_backend_exact(
+                    "acp:claude",
+                    "claude-sonnet-4-6",
+                    AcpSessionConfiguration::default(),
+                )
+                .unwrap(),
+                ManagedProjectionPolicy::Direct,
+                true,
+            ),
+            (
+                "pinned",
+                ModelSelection::pinned("default", "claude-sonnet-4-6", "genai").unwrap(),
+                ManagedProjectionPolicy::Direct,
+                true,
+            ),
+        ];
+
+        for (label, selection, expected_policy, expected_direct_render_ok) in cases {
+            assert_eq!(
+                selection.managed_projection_policy(),
+                expected_policy,
+                "policy mismatch for {label}"
+            );
+            assert_eq!(
+                render_managed_model_id(&selection).is_ok(),
+                expected_direct_render_ok,
+                "wire render agreement mismatch for {label}"
+            );
+            if expected_policy == ManagedProjectionPolicy::Direct {
+                assert!(
+                    render_managed_model_id(&selection).is_ok(),
+                    "every Direct policy variant must render cleanly on the wire ({label})"
+                );
+            }
+        }
     }
 }

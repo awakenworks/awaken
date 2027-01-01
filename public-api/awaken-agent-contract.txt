@@ -430,10 +430,12 @@ pub awaken_agent_contract::agent::run::Failure::CapabilityBound
 pub awaken_agent_contract::agent::run::Failure::Inference
 pub awaken_agent_contract::agent::run::Failure::Inference::code: alloc::string::String
 pub awaken_agent_contract::agent::run::Failure::Inference::message: alloc::string::String
+pub awaken_agent_contract::agent::run::Failure::Inference::retry_after_secs: core::option::Option<u64>
 pub awaken_agent_contract::agent::run::Failure::StateConflict
 impl awaken_agent_contract::agent::run::Failure
 pub fn awaken_agent_contract::agent::run::Failure::code(&self) -> &str
 pub fn awaken_agent_contract::agent::run::Failure::message(&self) -> alloc::string::String
+pub fn awaken_agent_contract::agent::run::Failure::retry_after_secs(&self) -> core::option::Option<u64>
 pub enum awaken_agent_contract::agent::run::RunState
 pub awaken_agent_contract::agent::run::RunState::Awaiting
 pub awaken_agent_contract::agent::run::RunState::Ended(awaken_agent_contract::agent::run::EndCause)

@@ -1,6 +1,6 @@
 // @formal surface requirement=resource.skills.version_pinning
 // @formal reason: A projection of a committed conversation candidate; only the existing Skill API publishes immutable versions.
-import { Button, Card, InlineNotice, SelectField } from "@awaken/ui";
+import { Button, Card, InlineNotice, SelectField } from "@awaken/ui/core";
 import { useState } from "react";
 import { Link } from "react-router";
 import { text as uiText, useTranslationUpdates } from "../../i18n";

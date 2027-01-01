@@ -1,6 +1,6 @@
 [package]
 name = "awaken-observability"
-version.workspace = true
+version = "2.0.0"
 edition.workspace = true
 license.workspace = true
 description = "Structured tracing and observability helpers for Awaken SDK crates."
@@ -28,15 +28,21 @@ separation = "publish"
 
 [dependencies]
 awaken-sync.workspace = true
+awaken-time.workspace = true
 serde_json = { workspace = true }
 axum = { workspace = true }
 futures = "0.3"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "registry", "json"] }
 tracing-opentelemetry = "0.33"
-opentelemetry = { version = "0.32", features = ["metrics"] }
-opentelemetry_sdk = { version = "0.32", features = ["rt-tokio", "metrics", "experimental_trace_batch_span_processor_with_async_runtime", "experimental_metrics_periodicreader_with_async_runtime"] }
-opentelemetry-otlp = { version = "0.32", default-features = false, features = ["http-proto", "reqwest-client", "metrics"] }
+opentelemetry = { version = "0.32", features = ["metrics", "logs"] }
+opentelemetry_sdk = { version = "0.32", features = ["rt-tokio", "metrics", "logs", "experimental_trace_batch_span_processor_with_async_runtime", "experimental_metrics_periodicreader_with_async_runtime", "experimental_logs_batch_log_processor_with_async_runtime"] }
+opentelemetry-otlp = { version = "0.32", default-features = false, features = ["http-proto", "reqwest-client", "metrics", "logs"] }
+opentelemetry-proto = { version = "0.32", default-features = false, features = ["gen-tonic-messages", "metrics", "logs"] }
+prost = "0.14"
+flate2 = "1"
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
+awaken-outbound-http = { workspace = true }
 # The OSS OpenTelemetry→Prometheus bridge, so a role's admin `/metrics` scrape
 # surface exposes OTel instruments (not hand-formatted text). `prometheus` is the
 # registry + text encoder opentelemetry-prometheus writes through.
@@ -45,6 +51,9 @@ prometheus = { version = "0.14", default-features = false }
 awaken-runtime-contract = { workspace = true }
 # The free-text PII patterns of `PiiRedactor`.
 regex = "1"
+
+[target.'cfg(all(unix, not(kani)))'.dependencies]
+pprof = { version = "0.15", default-features = false }
 
 [dev-dependencies]
 # Repo-standard helpers for driving an assembled axum `Router` through its

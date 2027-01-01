@@ -2,6 +2,22 @@
 
 Notable changes to `awaken-runtime-contract`. Versions follow the [SDK versioning policy](../../../../docs/design/sdk-versioning.md); the first entry is compared with the SDK baseline `50b3f3e22d` (`1.0.0`).
 
+## [2.0.0] - Unreleased
+
+### Breaking
+
+- Added `ProviderServerTool::WebFetch` variant and `ToolDescriptor::defer_loading` field for deferred tool loading and web-fetch routing.
+
+### Added
+
+- `permission_evaluation` module for model-backed `auto` permission evaluation.
+
+## [1.1.0] - Unreleased
+
+### Added
+
+- `permission_evaluation` module defining tenant/session `auto` permission evaluation configuration, CMA trust-boundary `AutoEvaluationContext`, `AutoEvaluationReport`, and `PermissionCapabilityView`.
+
 ## [1.0.1] - 2026-12-27
 
 - Align workspace version for the Awaken 1.0.1 patch release (no public API changes).

@@ -14,6 +14,7 @@ use async_trait::async_trait;
 mod client;
 #[cfg(feature = "kubernetes")]
 mod kubernetes;
+mod web_fetch;
 
 #[cfg(feature = "kubernetes")]
 pub use kubernetes::{
@@ -25,6 +26,11 @@ pub use client::{
     InternalHttpClient, JsonRequest, TransportDeadline, TransportError,
     internal_http_client_builder, normalize_http_base_url, rustls_client_builder,
     target_is_loopback,
+};
+pub use web_fetch::{
+    DEFAULT_MAX_WEB_FETCH_BYTES, DEFAULT_MAX_WEB_FETCH_REDIRECTS, DEFAULT_WEB_FETCH_ACCEPT,
+    DEFAULT_WEB_FETCH_TIMEOUT, DEFAULT_WEB_FETCH_USER_AGENT, GuardedWebFetcher, WebFetchLimits,
+    WebFetchResponse, WebFetchTransportError,
 };
 
 #[cfg(feature = "blocking")]
@@ -117,10 +123,26 @@ fn is_global_v6(v6: &Ipv6Addr) -> bool {
     if let Some(mapped) = v6.to_ipv4_mapped() {
         return is_global_v4(&mapped);
     }
-    let segment = v6.segments()[0];
+    let segments = v6.segments();
+    // Deprecated IPv4-compatible IPv6 (`::a.b.c.d`, RFC 4291) can bypass naive
+    // v6 checks on dual-stack resolvers; treat all non-loopback/non-unspecified
+    // entries via `is_global_v4` (and reject private embedded IPv4).
+    if matches!(segments, [0, 0, 0, 0, 0, 0, hi, lo] if !(hi == 0 && lo <= 1)) {
+        let embedded = Ipv4Addr::from(((u32::from(segments[6])) << 16) | u32::from(segments[7]));
+        return is_global_v4(&embedded);
+    }
+    // RFC 6052 well-known NAT64 prefix `64:ff9b::/96` translates directly to
+    // the embedded IPv4 destination (e.g. `64:ff9b::169.254.169.254`).
+    if matches!(segments, [0x0064, 0xff9b, 0, 0, 0, 0, _, _]) {
+        let embedded = Ipv4Addr::from(((u32::from(segments[6])) << 16) | u32::from(segments[7]));
+        return is_global_v4(&embedded);
+    }
+    let segment = segments[0];
     let unique_local = (segment & 0xfe00) == 0xfc00;
     let link_local = (segment & 0xffc0) == 0xfe80;
-    let documentation = matches!(v6.segments(), [0x2001, 0x0db8, ..] | [0x3fff, ..]);
+    let local_nat64 = matches!(segments, [0x0064, 0xff9b, 0x0001, ..]);
+    let teredo = matches!(segments, [0x2001, 0x0000, ..]);
+    let documentation = matches!(segments, [0x2001, 0x0db8, ..] | [0x3fff, ..]);
     let six_to_four = segment == 0x2002;
     let segment_routing = segment == 0x5f00;
     !(v6.is_loopback()
@@ -128,6 +150,8 @@ fn is_global_v6(v6: &Ipv6Addr) -> bool {
         || v6.is_multicast()
         || unique_local
         || link_local
+        || local_nat64
+        || teredo
         || documentation
         || six_to_four
         || segment_routing)
@@ -196,8 +220,12 @@ impl GuardedHttpSender {
         let addresses = resolve_global(&host, port).await?;
         install_rustls_crypto_provider();
         reqwest::Client::builder()
+            .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(client::DEFAULT_CONNECT_TIMEOUT)
             .timeout(self.timeout)
+            .pool_idle_timeout(Duration::from_secs(60))
+            .tcp_keepalive(Duration::from_secs(30))
             .resolve_to_addrs(&host, &addresses)
             .build()
             .map_err(|error| error.to_string())
@@ -211,11 +239,15 @@ async fn resolve_global(host: &str, port: u16) -> Result<Vec<SocketAddr>, String
         }
         return Ok(vec![SocketAddr::new(ip, port)]);
     }
-    let safe = tokio::net::lookup_host((host, port))
-        .await
-        .map_err(|error| error.to_string())?
-        .filter(|address| ip_is_global(&address.ip()))
-        .collect::<Vec<_>>();
+    let safe = tokio::time::timeout(
+        client::DEFAULT_CONNECT_TIMEOUT,
+        tokio::net::lookup_host((host, port)),
+    )
+    .await
+    .map_err(|_| format!("DNS lookup timed out for {host}:{port}"))?
+    .map_err(|error| error.to_string())?
+    .filter(|address| ip_is_global(&address.ip()))
+    .collect::<Vec<_>>();
     if safe.is_empty() {
         Err(format!(
             "endpoint {host} resolves only to private/loopback addresses"
@@ -283,6 +315,20 @@ mod tests {
             "https://api.example.com:8443/hook",
             "https://[2606:4700:4700::1111]/hook",
             "https://user:pass@hooks.example.com/ingest",
+            // Positive boundary cases killing SSRF predicate mutants (&& vs ||,
+            // shift/mask operators, protocol-assignment exceptions):
+            "https://1.1.1.1/public",
+            "https://1.64.0.1/public-second-octet-64",
+            "https://1.18.0.1/public-second-octet-18",
+            "https://100.0.0.1/below-cgnat",
+            "https://100.128.0.1/above-cgnat",
+            "https://192.0.0.9/pcp-anycast-allowed",
+            "https://192.0.0.10/pcp-anycast-allowed",
+            "https://192.1.0.1/public-192",
+            "https://192.0.1.1/public-192-0-1",
+            "https://198.20.0.1/above-benchmarking",
+            "https://[::1.1.1.1]/v4-compat-public",
+            "https://[64:ff9b::1.1.1.1]/nat64-public",
         ] {
             assert_eq!(validate_endpoint_url(url), Ok(()), "{url}");
         }
@@ -301,13 +347,36 @@ mod tests {
             "https://169.254.169.254/latest/meta-data",
             "https://10.0.0.5/internal",
             "https://[::1]/x",
+            "https://[::]/v6-unspecified",
+            "https://[ff02::1]/v6-multicast",
+            "https://[2002::1]/v6-6to4",
+            "https://[5f00::1]/v6-srv6",
             "https://[fd00::1]/x",
             "https://[::ffff:127.0.0.1]/x",
             "https://service.localhost/x",
+            "https://0.0.0.0/v4-unspecified",
             "https://0.1.2.3/x",
+            "https://192.0.0.1/protocol-assignments",
+            "https://192.0.2.1/v4-documentation",
             "https://198.18.0.1/x",
+            "https://198.19.0.1/benchmarking-upper",
+            "https://224.0.0.1/v4-multicast",
+            "https://240.0.0.1/v4-reserved",
+            "https://255.255.255.255/v4-broadcast",
             "https://[2001:db8::1]/x",
             "https://public.example.com@127.0.0.1/steal",
+            // Non-LLM F10 adversarial SSRF IPv4/IPv6 bypass vectors:
+            "https://100.64.0.1/cgnat",
+            "https://100.127.255.254/cgnat-upper",
+            "https://[fc00::1]/ula",
+            "https://[fe80::1]/link-local",
+            "https://[::ffff:169.254.169.254]/v4-mapped-imds",
+            "https://[::127.0.0.1]/v4-compat-loopback",
+            "https://[::169.254.169.254]/v4-compat-imds",
+            "https://[64:ff9b::127.0.0.1]/nat64-loopback",
+            "https://[64:ff9b::169.254.169.254]/nat64-imds",
+            "https://[64:ff9b:1::1]/local-nat64",
+            "https://[2001:0::1]/teredo",
         ] {
             assert_eq!(
                 validate_endpoint_url(url),

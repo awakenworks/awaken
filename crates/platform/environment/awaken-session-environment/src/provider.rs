@@ -177,6 +177,24 @@ impl SandboxEnvironmentProvider {
         }
     }
 
+    pub fn namespace_with_warm_pool(
+        base: impl Into<std::path::PathBuf>,
+        inherit: bool,
+        hand_factory: Arc<dyn HandExecutorFactory>,
+        hand_bin: impl Into<String>,
+        hand_idle_after: std::time::Duration,
+        warm_pool: Arc<awaken_sandbox_local::WarmNamespacePool>,
+    ) -> Self {
+        Self::Namespace {
+            provider: NamespaceProvider::new(base)
+                .with_agent_stderr(inherit)
+                .with_warm_pool(warm_pool),
+            hand_factory,
+            hand_bin: hand_bin.into(),
+            hand_idle_after,
+        }
+    }
+
     // Every argument is one independently configured part of the one container
     // Session provider the startup composition installs.
     #[allow(clippy::too_many_arguments)]

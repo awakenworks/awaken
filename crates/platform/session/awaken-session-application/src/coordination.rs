@@ -366,6 +366,27 @@ impl SessionCoordination {
         Ok((snapshot, state, observation))
     }
 
+    pub(crate) async fn coordinated_threads(
+        &self,
+        session_id: &awaken_session_types::SessionId,
+    ) -> Result<Vec<awaken_session_execution_contract::CoordinatedThreadLink>, RunError> {
+        self.coordination_reads
+            .coordinated_threads(session_id, None)
+            .await
+    }
+
+    pub(crate) async fn interrupt_owned_child_thread(
+        &self,
+        session_id: &awaken_session_types::SessionId,
+        child_thread_id: &ThreadId,
+    ) -> Result<(), RunError> {
+        self.validate_coordinated_thread(session_id, child_thread_id)
+            .await?;
+        self.coordination
+            .interrupt_session_thread(session_id, child_thread_id)
+            .await
+    }
+
     async fn validate_coordinated_thread(
         &self,
         session_id: &awaken_session_types::SessionId,
@@ -697,6 +718,43 @@ impl SessionCoordination {
                     ))
                 }
             },
+            live,
+            after_message_id,
+            observer,
+            crate::run_observation::IN_FLIGHT_RECONCILIATION_INTERVAL,
+        )
+        .await
+    }
+
+    /// Reattach a reconnecting observer to an in-flight Run on one coordinated
+    /// child Thread belonging to `access.session_id()`.
+    pub(crate) async fn observe_in_flight_owned_child_thread_run(
+        &self,
+        access: &crate::SessionAccess,
+        child_thread_id: &str,
+        after_message_id: Option<&str>,
+        observer: std::sync::Arc<awaken_runtime_contract::runs::EventForwardingSink>,
+    ) -> Result<Option<crate::run_observation::ObservedRun>, RunError> {
+        let session_id = access.session_id().clone();
+        let live = self
+            .coordination
+            .subscribe_session_thread_live(&session_id, child_thread_id)
+            .await?;
+        let thread_reads = self.thread_reads.clone();
+        let read_session = session_id.clone();
+        let read_child = child_thread_id.to_owned();
+        crate::run_observation::observe_in_flight(
+            move || {
+                let thread_reads = thread_reads.clone();
+                let session_id = read_session.clone();
+                let child = read_child.clone();
+                async move {
+                    thread_reads
+                        .session_thread_recovery_snapshot(&session_id, &child)
+                        .await
+                }
+            },
+            || async { Ok(None) },
             live,
             after_message_id,
             observer,
@@ -1329,8 +1387,9 @@ impl SessionAgentCoordination for SessionCoordination {
             // retains the boundary and Session remains Running for exact retry.
             self.reconcile_coordination_boundary_usage(current, &command.source_thread_id)
                 .await?;
-            if !retained_user_event {
-                self.lifecycle
+            let needs_wake = if !retained_user_event {
+                let settled = self
+                    .lifecycle
                     .settle_activity_observed(
                         &command.session_id,
                         command.session_activity_epoch,
@@ -1339,8 +1398,18 @@ impl SessionAgentCoordination for SessionCoordination {
                     )
                     .await
                     .map_err(crate::SessionActivityError::run_error)?;
+                crate::recovery::backoff::session_hot_path_needs_recovery_wake(
+                    true,
+                    settled.needs_event_reconciliation(),
+                    settled.needs_outcome_reconciliation(),
+                    settled.needs_resource_reconciliation(),
+                )
+            } else {
+                true
+            };
+            if needs_wake {
+                self.lifecycle.request_reconciliation();
             }
-            self.lifecycle.request_reconciliation();
             return Ok(());
         }
 
@@ -1420,7 +1489,8 @@ impl SessionAgentCoordination for SessionCoordination {
                 "committed Agent boundary is not yet visible in the lifecycle feed",
             )
         })?;
-        self.lifecycle
+        let settled = match self
+            .lifecycle
             .settle_user_event_dispatch_observed(
                 &command.session_id,
                 command.session_activity_epoch,
@@ -1432,8 +1502,24 @@ impl SessionAgentCoordination for SessionCoordination {
                 Some(&snapshot),
             )
             .await
-            .map_err(crate::SessionActivityError::run_error)?;
-        self.lifecycle.request_reconciliation();
+        {
+            Ok(settled) => settled,
+            Err(error) => {
+                // Dispatch has already committed `Applied`; wake the lifecycle
+                // supervisor immediately so `observe_user_run` can complete the
+                // idempotent root settlement if the Worker's retry hits Fenced.
+                self.lifecycle.request_reconciliation();
+                return Err(crate::SessionActivityError::run_error(error));
+            }
+        };
+        if crate::recovery::backoff::session_hot_path_needs_recovery_wake(
+            true,
+            settled.needs_event_reconciliation(),
+            settled.needs_outcome_reconciliation(),
+            settled.needs_resource_reconciliation(),
+        ) {
+            self.lifecycle.request_reconciliation();
+        }
         Ok(())
     }
 

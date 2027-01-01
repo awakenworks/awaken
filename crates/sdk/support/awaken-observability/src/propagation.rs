@@ -89,6 +89,7 @@ pub(crate) mod test_support {
         pub(crate) trace_id: String,
         pub(crate) span_id: String,
         pub(crate) parent_span_id: Option<String>,
+        pub(crate) is_error: bool,
         pub(crate) attributes: HashMap<String, String>,
     }
 
@@ -118,6 +119,7 @@ pub(crate) mod test_support {
                     ),
                     parent_span_id: (parent != SpanId::INVALID)
                         .then(|| format!("{:016x}", u64::from_be_bytes(parent.to_bytes()))),
+                    is_error: matches!(span.status, opentelemetry::trace::Status::Error { .. }),
                     attributes: span
                         .attributes
                         .iter()

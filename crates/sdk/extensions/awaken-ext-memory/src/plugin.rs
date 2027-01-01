@@ -512,10 +512,8 @@ mod config_tests {
 
     #[test]
     fn disabled_recall_keeps_the_plugin_present_but_contributes_no_authority() {
-        let root = std::env::temp_dir().join(format!(
-            "awaken-disabled-memory-plugin-{}",
-            std::process::id()
-        ));
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_path_buf();
         let plugin = MemoryPlugin::new(MemoryDir::new(root), RecallBounds::default());
         let contributions = plugin
             .resolve_configured(Some(&serde_json::json!({

@@ -70,16 +70,31 @@ fn invalid_absence() -> kube::Error {
     kube::Error::Service(std::io::Error::other("invalid Kubernetes absence response: a complete Failure/NotFound Status must agree with HTTP 404").into())
 }
 
+/// Default Kubernetes control-plane API call timeouts (connect/read/write).
+/// Kube's built-in 295s read/write default stalls Worker/Coordinator reconciliation
+/// for ~5 minutes on a wedged API connection; explicit caller overrides are preserved.
+const KUBE_IMPLICIT_READ_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(295);
+const DEFAULT_K8S_CONTROL_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const DEFAULT_K8S_CONTROL_READ_WRITE_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(75);
+
 fn control_config(mut config: kube::Config) -> kube::Config {
     // Each side-effect retry must return through the runtime's current-authority
     // checks. Kube's middleware cannot replay a write under an expired claim.
     config.default_retry = false;
-    config
-        .read_timeout
-        .get_or_insert(std::time::Duration::from_secs(295));
-    config
-        .write_timeout
-        .get_or_insert(std::time::Duration::from_secs(295));
+    if config.connect_timeout.is_none() {
+        config.connect_timeout = Some(DEFAULT_K8S_CONTROL_CONNECT_TIMEOUT);
+    }
+    if config.read_timeout.is_none()
+        || config.read_timeout == Some(KUBE_IMPLICIT_READ_WRITE_TIMEOUT)
+    {
+        config.read_timeout = Some(DEFAULT_K8S_CONTROL_READ_WRITE_TIMEOUT);
+    }
+    if config.write_timeout.is_none()
+        || config.write_timeout == Some(KUBE_IMPLICIT_READ_WRITE_TIMEOUT)
+    {
+        config.write_timeout = Some(DEFAULT_K8S_CONTROL_READ_WRITE_TIMEOUT);
+    }
     config
 }
 

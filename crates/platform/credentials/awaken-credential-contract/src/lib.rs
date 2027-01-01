@@ -35,7 +35,7 @@
 //! `awaken-dispatch`, `awaken-dispatch-contract`, `awaken-dispatch-erasure`,
 //! `awaken-dispatch-execution`, `awaken-dispatch-http`, `awaken-dispatch-testkit`,
 //! `awaken-environment-application`, `awaken-execution-composition`, `awaken-inference-endpoint`,
-//! `awaken-process-startup`, `awaken-protocol-managed`, `awaken-protocol-managed-testkit`,
+//! `awaken-process-startup`, `awaken-protocol-llm-gateway`, `awaken-protocol-managed`, `awaken-protocol-managed-testkit`,
 //! `awaken-run-executor-acp`, `awaken-scenario-host`, `awaken-session-application`,
 //! `awaken-session-configuration-contract`, `awaken-session-contract`,
 //! `awaken-session-environment-contract`, `awaken-session-executor`, `awaken-session-mcp`,
@@ -121,6 +121,8 @@ pub use http_basic::{HTTP_BASIC_MATERIAL_TYPE, http_basic_material};
 mod descriptor;
 pub use descriptor::*;
 mod custody;
+mod delegated_inference;
+pub use delegated_inference::DelegatedInferenceAccess;
 mod execution_binding;
 pub use execution_binding::{CredentialExecutionAuthority, CredentialExecutionBinding};
 #[cfg(test)]

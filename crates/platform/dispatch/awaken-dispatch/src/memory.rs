@@ -98,10 +98,11 @@ use integrity::{
     claim_generation_admits, dead_letter_expired_lease, refuse_untrustworthy_expired_leases,
 };
 use selection::{retry_deadline_is_due, runnable, select_where, thread_has_claim_blocking_peer};
+pub use store::SessionDispatchState;
 #[cfg(any(test, feature = "test-support"))]
-pub use store::MemoryDispatchStore;
+pub type MemoryDispatchStore = SessionDispatchState;
 #[cfg(not(any(test, feature = "test-support")))]
-pub(crate) use store::MemoryDispatchStore;
+pub(crate) type MemoryDispatchStore = SessionDispatchState;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct Row {
@@ -623,6 +624,8 @@ fn claim_exact_with_mode(
         session_activity_admission_required: mode == ExactClaimMode::ReservationRecovery,
         sandbox,
         assignment,
+        initial_recovery_snapshot: None,
+        initial_session_directive: None,
     };
     if let Some(previous) = previous_lease {
         let previous = RunClaim::from(&previous);
@@ -943,6 +946,14 @@ impl awaken_dispatch_contract::DispatchCommitAuthority for MemoryDispatchStore {
                     epoch: row.lease_epoch,
                 })
         }))
+    }
+
+    async fn observe_commit_epoch(
+        &self,
+        claim: &RunClaim,
+    ) -> Result<Option<awaken_dispatch_contract::CommitEpochObservation>, DispatchError> {
+        let state = lock(&self.state)?;
+        guarded_claim_row(&state, claim, DispatchState::Leased)
     }
 
     async fn lock_commit_epoch(

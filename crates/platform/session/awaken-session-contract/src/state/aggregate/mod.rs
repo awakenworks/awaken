@@ -205,6 +205,38 @@ impl SessionAggregate {
     pub fn events(&mut self) -> SessionEventsOperations<'_> {
         SessionEventsOperations { aggregate: self }
     }
+
+    /// Apply a validated per-Session retention override on any live (non-terminal)
+    /// Session. Refuses terminal Sessions without mutating state.
+    pub fn apply_retention_policy_patch(
+        &mut self,
+        patch: &SessionRetentionPolicyPatch,
+    ) -> Result<Option<SessionRetentionPolicy>, SessionRetentionPolicyError> {
+        if self.state.is_terminal() {
+            return Err(SessionRetentionPolicyError::Terminal);
+        }
+        let next = patch.apply_to(self.state.retention_policy.as_ref())?;
+        self.state.retention_policy = next.clone();
+        Ok(next)
+    }
+
+    /// Replace per-Session narrowing permission checks on any live (non-terminal)
+    /// Session. Refuses terminal Sessions without mutating state.
+    pub fn apply_permission_configuration(
+        &mut self,
+        config: awaken_runtime_contract::permission_evaluation::SessionPermissionConfiguration,
+    ) -> Result<
+        Option<awaken_runtime_contract::permission_evaluation::SessionPermissionConfiguration>,
+        crate::state::SessionPermissionUpdateError,
+    > {
+        if self.state.is_terminal() {
+            return Err(crate::state::SessionPermissionUpdateError::Terminal);
+        }
+        config.validate()?;
+        let normalized = config.normalized();
+        self.state.permission_configuration = normalized.clone();
+        Ok(normalized)
+    }
 }
 
 /// Borrowed activity command capability; no mutable snapshot escape.

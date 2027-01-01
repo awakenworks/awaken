@@ -33,6 +33,15 @@ struct AggregateEnvelope<'a> {
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
+struct BorrowedAggregateEnvelope<'a> {
+    #[serde(borrow)]
+    format: std::borrow::Cow<'a, str>,
+    #[serde(borrow)]
+    aggregate: &'a serde_json::value::RawValue,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct OwnedAggregateEnvelope {
     format: String,
     aggregate: serde_json::Value,
@@ -74,6 +83,19 @@ fn verify_aggregate(session: &PersistedSession) -> Result<(), serde_json::Error>
 }
 
 fn decode_aggregate(data: &str) -> Result<PersistedSession, serde_json::Error> {
+    // Hot path: parse the envelope once via borrowed `RawValue` without
+    // building intermediate `serde_json::Value` DOM trees. Unsupported format
+    // names still fail closed BEFORE interpreting the `aggregate` payload.
+    if let Ok(envelope) = serde_json::from_str::<BorrowedAggregateEnvelope<'_>>(data) {
+        if envelope.format != CURRENT_AGGREGATE_FORMAT {
+            return Err(invalid(format!(
+                "unsupported managed Session aggregate format `{}`",
+                envelope.format
+            )));
+        }
+        return serde_json::from_str(envelope.aggregate.get());
+    }
+
     let mut value: serde_json::Value = serde_json::from_str(data)?;
     if value.get("format").is_some() || value.get("aggregate").is_some() {
         let envelope: OwnedAggregateEnvelope = serde_json::from_value(value)?;

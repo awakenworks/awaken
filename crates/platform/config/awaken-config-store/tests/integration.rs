@@ -777,10 +777,9 @@ async fn legacy_publication_inherits_its_durable_configuration_scope() {
 async fn config_and_runtime_tables_coexist_in_one_database() {
     use awaken_store_sqlite::SqliteCommitCoordinator;
 
-    let path =
-        std::env::temp_dir().join(format!("awaken_config_coexist_{}.db", std::process::id()));
+    let temp = tempfile::tempdir().expect("coexist temp dir");
+    let path = temp.path().join("coexist.db");
     let path = path.to_str().unwrap().to_string();
-    let _ = std::fs::remove_file(&path);
 
     // Both components migrate into the same file under their own namespaces.
     let config = SqliteConfigStore::open(&path).await.expect("config store");
@@ -816,7 +815,6 @@ async fn config_and_runtime_tables_coexist_in_one_database() {
     }
 
     conn.close().await;
-    let _ = std::fs::remove_file(&path);
 }
 
 // --- CEG 03 / B7 (StoredPublication::published) ------------------------------
@@ -1604,10 +1602,9 @@ fn publication_state_round_trips_through_serde_for_every_variant() {
 async fn reopening_the_same_file_reruns_migrations_idempotently_and_keeps_data() {
     // Opening a store runs the migration bundle; the ledger makes a second open a
     // no-op (no error) and the previously written config survives the reopen.
-    let path =
-        std::env::temp_dir().join(format!("awaken_config_migidem_{}.db", std::process::id()));
+    let temp = tempfile::tempdir().expect("migration idempotency temp dir");
+    let path = temp.path().join("migidem.db");
     let path = path.to_str().unwrap().to_string();
-    let _ = std::fs::remove_file(&path);
 
     {
         let store = SqliteConfigStore::open(&path).await.expect("first open");
@@ -1624,8 +1621,6 @@ async fn reopening_the_same_file_reruns_migrations_idempotently_and_keeps_data()
         .expect("get")
         .expect("row survives reopen");
     assert_eq!(got.instructions, "keep-me");
-
-    let _ = std::fs::remove_file(&path);
 }
 
 #[path = "support/personal_selection.rs"]

@@ -111,6 +111,10 @@ export function traceSpans(log: SessionEvent[]): TraceSpan[] {
     "session.status_running": "Execution started", "session.status_rescheduled": "Waiting to resume",
     "session.status_terminated": "Stopped", "session.deleted": "Deleted",
     "session.thread_created": "Child run created", "session.usage": "Usage reported",
+    "agent.thread_context_compacted": "Context compacted",
+    "span.outcome_evaluation_start": "Outcome evaluation started",
+    "span.outcome_evaluation_ongoing": "Outcome evaluation in progress",
+    "span.outcome_evaluation_end": "Outcome evaluation finished",
   };
   return log.map((ev, i) => {
     const kind = spanKind(ev.type);

@@ -120,11 +120,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772
         with:
           toolchain: 1.96.0
-          components: clippy,rustfmt
-      - name: Install sccache
+          components: clippy,rustfmt,llvm-tools-preview
+      - name: Install sccache, cargo-nextest, and cargo-llvm-cov
         uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2
         with:
-          tool: sccache
+          tool: sccache,cargo-nextest,cargo-llvm-cov
       - name: Configure fast linker (clang + lld)
         shell: bash
         run: |
@@ -176,6 +176,16 @@ jobs:
           echo "PR base unavailable; running quick Rust checks across workspace"
           AWAKEN_RUST_GATE_PLAN=$'scope=whole\nreason=PR base unavailable; every quick step runs' \
             scripts/ci/check-rust.sh --quick
+      - name: Run PR-scoped changed Rust line coverage
+        shell: bash
+        run: |
+          pr_base="$(git merge-base HEAD "origin/${{ github.base_ref }}" 2>/dev/null || git rev-parse "${{ github.event.pull_request.base.sha }}^{commit}" 2>/dev/null || true)"
+          if [ -n "$pr_base" ]; then
+            AWAKEN_COVERAGE_BASE="$pr_base" \
+              scripts/ci/rust-changed-coverage.sh --quick
+          else
+            echo "PR base unavailable; skipping PR-scoped changed Rust line coverage"
+          fi
       - name: Publish PR Fast summary
         if: always() && env.GITHUB_STEP_SUMMARY != ''
         shell: bash

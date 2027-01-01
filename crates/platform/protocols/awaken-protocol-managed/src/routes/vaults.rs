@@ -562,6 +562,7 @@ async fn delete_vault(
         .await
         .map_err(command_error)?;
     Ok(Json(DeletedVault {
+        vault_id: id.clone(),
         id,
         object_type: "vault_deleted",
     }))
@@ -839,6 +840,7 @@ async fn delete_credential(
         .await
         .map_err(command_error)?;
     Ok(Json(DeletedCredential {
+        vault_credential_id: id.clone(),
         id,
         object_type: "vault_credential_deleted",
     }))

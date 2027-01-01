@@ -33,10 +33,10 @@ mod session;
 mod worker_profile;
 pub use adapter_policy::AcpAdapterPolicy;
 pub use auth_guide::{
-    AcpBackendDescriptor, AuthArtifactHint, AuthSetupGuide, AuthSetupMode, AuthSetupStep,
-    DeploymentScope, McpWireToolNameStyle, ReasoningEffortChannel, StaticAuthArtifactHint,
-    StaticAuthSetupGuide, StaticAuthSetupStep, StaticUnattendedPermissionPolicy,
-    UnattendedPermissionPolicy,
+    AcpBackendDescriptor, AcpToolRestrictionCapability, AuthArtifactHint, AuthSetupGuide,
+    AuthSetupMode, AuthSetupStep, DeploymentScope, McpWireToolNameStyle, ReasoningEffortChannel,
+    StaticAuthArtifactHint, StaticAuthSetupGuide, StaticAuthSetupStep,
+    StaticUnattendedPermissionPolicy, UnattendedPermissionPolicy,
 };
 pub use executable::{AcpExecutableIdentity, AcpExecutableSource, AcpSessionBinding};
 pub use host_observation::{AcpDetectionState, AcpHostObservation, AcpLocalCredentialBinding};
@@ -404,9 +404,18 @@ pub struct AcpPublicationCapability {
     pub model_api_dialects: Vec<String>,
     pub model_selection: AcpModelSelectionSupport,
     pub model_delivery_credential_environments: Option<Vec<String>>,
+    #[serde(default)]
+    pub tool_restriction: AcpToolRestrictionCapability,
 }
 
 impl AcpPublicationCapability {
+    /// Whether this ACP backend supports injecting an external Awaken-managed
+    /// Provider LLM route (as opposed to backend-owned CLI login only).
+    #[must_use]
+    pub fn supports_external_llm(&self) -> bool {
+        !self.model_api_dialects.is_empty() && self.model_delivery_credential_environments.is_some()
+    }
+
     /// Compile an authored credential environment hint through the adapter's
     /// published allowlist. Absence always means provider-adapter delivery.
     pub fn credential_usage(
@@ -840,6 +849,7 @@ mod tests {
             model_api_dialects: vec!["anthropic_messages".into()],
             model_selection: AcpModelSelectionSupport::DefaultAndExact,
             model_delivery_credential_environments: Some(vec!["TEST_API_KEY".into()]),
+            tool_restriction: AcpToolRestrictionCapability::Opaque,
         };
         assert_eq!(
             capability.credential_usage(None).unwrap(),

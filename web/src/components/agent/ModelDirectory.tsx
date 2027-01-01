@@ -1,6 +1,6 @@
 // @formal surface requirement=model.routing.exact_binding
 // @formal reason: The directory preserves server-owned source coordinates without authoring readiness.
-import { Button, InlineNotice } from "@awaken/ui";
+import { Button, InlineNotice } from "@awaken/ui/core";
 import { useId, useMemo, useState } from "react";
 import { text as uiText, useTranslationUpdates } from "../../i18n";
 import type { AgentConfig, ExecutableModelOption, ProviderCatalog } from "../../lib/api/types";

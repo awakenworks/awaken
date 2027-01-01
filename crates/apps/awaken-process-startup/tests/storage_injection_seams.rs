@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use async_trait::async_trait;
 use awaken_captured_content_store::InMemoryCapturedContentStore;
-use awaken_coordinator::{AgentObjectStorageConfig, ExternalAgentPersistence};
+use awaken_coordinator::ExternalAgentPersistence;
 use awaken_dispatch_erasure::{AnyCoordinatorDispatch, ReferenceAuthority};
 use awaken_process_startup::config::{ResolvedDeployment, local_test_deployment_at};
 use awaken_process_startup::{
@@ -339,7 +339,7 @@ async fn external_agent_persistence_and_captured_content_overrides_wire_end_to_e
 async fn startup_rejects_conflicting_agent_persistence_and_worker_directory_overrides() {
     let root = tempfile::tempdir().unwrap();
     let ext_dir = tempfile::tempdir().unwrap();
-    let mut deployment = local_deployment(root.path().to_path_buf());
+    let deployment = local_deployment(root.path().to_path_buf());
     let key = [9_u8; 32];
     migrate_deployment_schema(&deployment, Some(&key))
         .await
@@ -353,37 +353,7 @@ async fn startup_rejects_conflicting_agent_persistence_and_worker_directory_over
     );
     let clock = awaken_time::system_clock();
 
-    // Case 1: external_agent_persistence + agent_object_storage -> rejected.
-    deployment.agent_object_storage = Some(AgentObjectStorageConfig {
-        bucket: "test-bucket".into(),
-        prefix: "test".into(),
-        region: Some("us-east-1".into()),
-        endpoint: Some("http://127.0.0.1:9000".into()),
-        allow_http: true,
-        default_scope: "ws-1".into(),
-    });
-    let external =
-        ExternalAgentPersistence::new(sessions.clone(), reference_runtime(clock.clone()));
-    let err1 = match prepare_all_in_one_process_with_services(
-        &deployment,
-        &key,
-        ManagedServiceAdapters::default(),
-        CoordinatorServiceAdapters::default().with_external_agent_persistence(external),
-    )
-    .await
-    {
-        Ok(_) => panic!(
-            "Case 1 must reject conflicting external_agent_persistence and agent_object_storage"
-        ),
-        Err(error) => error,
-    };
-    assert!(
-        err1.contains("select at most one of external_agent_persistence"),
-        "unexpected Case 1 error: {err1}"
-    );
-    deployment.agent_object_storage = None;
-
-    // Case 2: worker_directory supplied on BOTH ExternalAgentPersistence and CoordinatorServiceAdapters -> rejected.
+    // Case 1: worker_directory supplied on BOTH ExternalAgentPersistence and CoordinatorServiceAdapters -> rejected.
     let worker_dir_a: Arc<dyn WorkerDirectory> = Arc::new(MemoryWorkerDirectory::new());
     let worker_dir_b: Arc<dyn WorkerDirectory> = Arc::new(MemoryWorkerDirectory::new());
     let external_with_wd =

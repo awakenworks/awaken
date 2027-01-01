@@ -252,6 +252,117 @@ class CheckRunnerDiskTests(unittest.TestCase):
             check_runner_disk.main(["--min-free-g", "10"])
         self.assertEqual(ctx.exception.code, 2)
 
+    def test_reclaim_workspace_target_prunes_target_and_old_temp_only_inside_runner_work(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runner = root / "actions-runner"
+            checkout = runner / "_work" / "awaken" / "awaken"
+            target = checkout / "target" / "debug"
+            target.mkdir(parents=True)
+            artifact = target / "huge.bin"
+            artifact.write_bytes(b"t" * 16384)
+            source = checkout / "Cargo.toml"
+            source.write_text("[workspace]\n", encoding="utf-8")
+
+            temp_dir = runner / "_work" / "_temp"
+            temp_dir.mkdir(parents=True)
+            now = 1_700_000_000.0
+            old_temp = temp_dir / "old-bundle"
+            old_temp.mkdir()
+            (old_temp / "stale.bin").write_bytes(b"o" * 4096)
+            _set_mtime(old_temp, now - 7200)
+            fresh_temp = temp_dir / "active-script.sh"
+            fresh_temp.write_bytes(b"#!/bin/sh\n")
+            _set_mtime(fresh_temp, now - 300)
+
+            readings = iter([
+                (38 * GIB, 228 * GIB),  # before reclaim
+                (38 * GIB, 228 * GIB),  # after diag/gate-tmp (still below 40)
+                (72 * GIB, 228 * GIB),  # after target + old temp reclaim
+            ])
+            code, report = check_runner_disk.check_disk(
+                path=checkout,
+                min_free_gb=40.0,
+                warn_free_gb=60.0,
+                reclaim_root=runner,
+                stale_days=3.0,
+                dry_run=False,
+                reclaim_workspace_target=True,
+                usage_fn=lambda _: next(readings),
+                now=now,
+            )
+            self.assertEqual(code, 0)
+            self.assertEqual(report["status"], "ok")
+            self.assertFalse((checkout / "target").exists())
+            self.assertFalse(old_temp.exists())
+            self.assertTrue(fresh_temp.exists(), "active _work/_temp entry must be preserved")
+            self.assertTrue(source.exists(), "checkout sources must never be deleted")
+            self.assertEqual(report["reclaimed_bytes"], 16384 + 4096)
+
+    def test_reclaim_workspace_target_refuses_checkout_outside_runner_work(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runner = root / "actions-runner"
+            (runner / "_work").mkdir(parents=True)
+            dev_checkout = root / "developer-repo"
+            dev_target = dev_checkout / "target"
+            dev_target.mkdir(parents=True)
+            (dev_target / "keep.o").write_bytes(b"keep")
+
+            readings = iter([
+                (30 * GIB, 200 * GIB),
+                (30 * GIB, 200 * GIB),
+                (30 * GIB, 200 * GIB),
+            ])
+            code, report = check_runner_disk.check_disk(
+                path=dev_checkout,
+                min_free_gb=40.0,
+                warn_free_gb=60.0,
+                reclaim_root=runner,
+                stale_days=3.0,
+                dry_run=False,
+                reclaim_workspace_target=True,
+                usage_fn=lambda _: next(readings),
+            )
+            self.assertEqual(code, 1)
+            self.assertTrue((dev_target / "keep.o").exists(), "must never touch target outside runner _work")
+            self.assertTrue(any("outside runner _work root" in msg for msg in report["skipped_items"]))
+
+    def test_reclaim_workspace_target_skips_when_diag_reclaim_already_suffices(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runner = root / "actions-runner"
+            diag = runner / "_diag"
+            diag.mkdir(parents=True)
+            now = 1_700_000_000.0
+            old_worker = diag / "Worker_old.log"
+            old_worker.write_bytes(b"x" * 2048)
+            _set_mtime(old_worker, now - 5 * 86400)
+            checkout = runner / "_work" / "awaken" / "awaken"
+            target = checkout / "target"
+            target.mkdir(parents=True)
+            (target / "warm.rlib").write_bytes(b"warm")
+
+            readings = iter([
+                (35 * GIB, 200 * GIB),  # before
+                (45 * GIB, 200 * GIB),  # after diag reclaim -> already >= 40 GiB
+                (45 * GIB, 200 * GIB),  # final check
+            ])
+            code, report = check_runner_disk.check_disk(
+                path=checkout,
+                min_free_gb=40.0,
+                warn_free_gb=60.0,
+                reclaim_root=runner,
+                stale_days=3.0,
+                dry_run=False,
+                reclaim_workspace_target=True,
+                usage_fn=lambda _: next(readings),
+                now=now,
+            )
+            self.assertEqual(code, 0)
+            self.assertFalse(old_worker.exists())
+            self.assertTrue((target / "warm.rlib").exists(), "must preserve warm target when diag reclaim sufficed")
+
 
 if __name__ == "__main__":
     strict_unittest_main()

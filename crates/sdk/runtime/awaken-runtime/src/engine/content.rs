@@ -40,9 +40,30 @@ async fn gate_content_for_span<'a>(
     Some(scrubbed)
 }
 
+/// Upper bound for content recorded onto a tracing span attribute so long
+/// contexts never overflow OTLP batch payload limits. Full scrubbed content is
+/// still persisted to `CaptureSink` when configured.
+const MAX_SPAN_CONTENT_BYTES: usize = 32 * 1024;
+const TRUNCATED_SUFFIX: &str = "...[truncated]";
+
+fn bound_span_content(text: &str, max_bytes: usize) -> (Cow<'_, str>, bool) {
+    if text.len() <= max_bytes {
+        return (Cow::Borrowed(text), false);
+    }
+    let keep = max_bytes.saturating_sub(TRUNCATED_SUFFIX.len());
+    let mut end = keep.min(text.len());
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = String::with_capacity(end + TRUNCATED_SUFFIX.len());
+    out.push_str(&text[..end]);
+    out.push_str(TRUNCATED_SUFFIX);
+    (Cow::Owned(out), true)
+}
+
 /// Gate one piece of content on the capture decision (ADR-0050): if the level
 /// permits it and the subject-tagged sink accepts it, record the
-/// redactor-scrubbed text onto the current span's `field`.
+/// redactor-scrubbed (and size-bounded) text onto the current span's `field`.
 pub(crate) async fn emit_content(
     capture: &CaptureDecision,
     sink: SinkTarget<'_>,
@@ -51,7 +72,12 @@ pub(crate) async fn emit_content(
     text: &str,
 ) {
     if let Some(scrubbed) = gate_content_for_span(capture, sink, kind, text).await {
-        tracing::Span::current().record(field, scrubbed.as_ref());
+        let (bounded, truncated) = bound_span_content(scrubbed.as_ref(), MAX_SPAN_CONTENT_BYTES);
+        let span = tracing::Span::current();
+        span.record(field, bounded.as_ref());
+        if truncated {
+            span.record("awaken.content.truncated", true);
+        }
     }
 }
 
@@ -85,7 +111,7 @@ mod tests {
         Purpose,
     };
 
-    use super::{gate_content_for_span, render_chat_messages};
+    use super::{bound_span_content, gate_content_for_span, render_chat_messages};
 
     struct ScriptedSink(Result<(), CaptureError>);
 
@@ -162,5 +188,19 @@ mod tests {
             .as_deref(),
             Some("allowed text")
         );
+    }
+
+    #[test]
+    fn bound_span_content_preserves_utf8_boundaries_and_marks_truncation() {
+        let (unchanged, truncated) = bound_span_content("short", 64);
+        assert_eq!(unchanged, "short");
+        assert!(!truncated);
+
+        // Multi-byte UTF-8 characters must never split mid-codepoint.
+        let text = "你好世界你好世界你好世界";
+        let (bounded, truncated) = bound_span_content(text, 20);
+        assert!(truncated);
+        assert!(bounded.len() <= 20, "bounded len={}", bounded.len());
+        assert!(bounded.ends_with("...[truncated]"), "{bounded:?}");
     }
 }

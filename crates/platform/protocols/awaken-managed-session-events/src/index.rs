@@ -639,6 +639,47 @@ impl<'a> OrderIndex<'a> {
         }
     }
 
+    /// Earliest canonical [`EventPosition`] among retained `SessionUpdateFact`s
+    /// whose accepted inbound predecessor still lacks an effect `projection_anchor`
+    /// (and is therefore withheld by [`crate::derive_session_update_events`]).
+    ///
+    /// Publishing any durable event (inbound batch, lifecycle transition such as
+    /// `session.status_running`, or later update) at or after this position would
+    /// later cause `EventDeliveryConflict::InsertedBeforeFrontier` once the
+    /// predecessor anchors and the withheld `session.updated` becomes visible.
+    #[must_use]
+    pub fn first_withheld_session_update_position(&self) -> Option<EventPosition> {
+        let history = self.evidence.updates?;
+        let mut barrier: Option<EventPosition> = None;
+        for (index, fact) in history.facts().iter().enumerate() {
+            let Some(predecessor) = fact.predecessor_operation_id() else {
+                continue;
+            };
+            let Ok(count) = usize::try_from(fact.admitted_batch_count()) else {
+                continue;
+            };
+            let entry = self
+                .evidence
+                .batches
+                .iter()
+                .take(count)
+                .flat_map(|batch| &batch.events)
+                .find(|entry| entry.event.operation_id() == predecessor);
+            if entry.is_some_and(|e| e.projection_anchor.is_none())
+                && let Some(source) = count.checked_add(index)
+            {
+                let pos = EventPosition {
+                    source_commit_cursor: fact.observed_runtime().source_commit_cursor,
+                    phase: phase::INBOUND_ADMISSION,
+                    ordinal: Ordinal::at(source),
+                    processed_at_unix_ms: fact.recorded_at_unix_ms(),
+                };
+                barrier = Some(barrier.map_or(pos, |existing| existing.min(pos)));
+            }
+        }
+        barrier
+    }
+
     /// The order of one keyed fact, excluding coordination facts (which the
     /// caller orders from its accepted coordination receipts) and parent
     /// terminal facts (see [`Self::parent_terminal_order`]). `None` means the

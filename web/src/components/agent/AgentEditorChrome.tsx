@@ -3,7 +3,7 @@
 // @formal reason: the Agent authoring surface; browser behavior remains a product boundary.
 import { text as uiText, useTranslationUpdates } from "../../i18n";
 import { ArrowRight, CornerDownRight } from "@awaken/ui/icons";
-import { InlineNotice, Button } from "@awaken/ui";
+import { Button, InlineNotice } from "@awaken/ui/core";
 import type { AgentConfig, Capabilities, ExecutableModelOption, RuntimeCap, ValidationIssue } from "../../lib/api/types";
 import { effectiveAgentToolPermission, selectedAgentToolIds } from "../../lib/agent-toolsets";
 import { diffConfig, labelForPath } from "../../lib/config-diff";
@@ -194,7 +194,7 @@ export function AttachedAgentContext({ parentId, onBack }: { parentId: string; o
       icon={<CornerDownRight />}
       actions={
         <>
-          <Button variant="ghost" style={{ marginLeft: "auto" }} onClick={onBack}>
+          <Button variant="ghost" style={{ marginInlineStart: "auto" }} onClick={onBack}>
             {uiText("Back to primary Agent")}
           </Button>
         </>

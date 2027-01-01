@@ -52,6 +52,7 @@ for(const [protocol,library,client] of [
   ["ag-ui","@ag-ui/client","HttpAgent"],
   ["a2a","@a2a-js/sdk","ClientFactory"],
   ["mcp","@modelcontextprotocol/sdk","StreamableHTTPClientTransport"],
+  ["llm-gateway","@anthropic-ai/sdk","messages.create"],
 ])test(`${protocol} provides matching installation, prompt and complete downloadable instructions`,async({page})=>{
   // DT-GUIDE G10 selected protocol x exact publication -> matching installer,
   // native client, run command and generated guide. G11 copy/download -> the
@@ -63,7 +64,7 @@ for(const [protocol,library,client] of [
   await expect(page.getByRole("region",{name:"Install dependencies",exact:true})).toContainText(library);
   await expect(page.locator(".protocol-example pre")).toContainText(client);
   // Managed Agents owns the support.mjs companion; AI SDK and AG-UI use
-  // native POST /v1/awaken/client-tokens without @anthropic-ai/sdk.
+  // native POST /v1/awaken/client-sessions without @anthropic-ai/sdk.
   const support = protocol === "managed"
     ? await readFile(new URL("../../examples/application/support.mjs", import.meta.url), "utf8") : undefined;
   if (support) {
@@ -97,20 +98,94 @@ for(const [protocol,library,client] of [
 
 test("Agent design opens integration guidance for the same published version and Environment",async({page})=>{
   // DT-DESIGN G12 saved Agent + original published history head -> read-only
-  // integration link uses that immutable publication, never the draft; the
-  // destination preserves these coordinates in its code and coding prompt.
+  // integration trigger opens the Quick Integrate Drawer for that immutable
+  // publication, never the draft; the full protocol guide destination preserves
+  // these coordinates in its code and coding prompt.
   const {stats}=await integrationFixture(page);
   await page.goto("/w/default/agents/entry-reviewer");
-  const entry=page.getByRole("link",{name:"Integrate v8",exact:true});
+  const entry=page.getByRole("button",{name:"Integrate v8",exact:true});
   await expect(entry).toBeVisible();
-  const target=new URL((await entry.getAttribute("href"))!,page.url());
+  await entry.click();
+  const fullGuide=page.getByRole("link",{name:"Open full protocol guide",exact:true});
+  await expect(fullGuide).toBeVisible();
+  const target=new URL((await fullGuide.getAttribute("href"))!,page.url());
   expect(target.searchParams.get("agent")).toBe("entry-reviewer");
   expect(target.searchParams.get("version")).toBe("8");
   expect(target.hash).toBe("#protocol-ai-sdk");
-  await entry.click();
+  await fullGuide.click();
   await expect(page.locator(".protocol-example pre")).toContainText('"version":8');
+  await expect(page.getByRole("combobox", { name: "Environment", exact: true })).toHaveValue("env/test");
+  await expect(page.getByRole("link", { name: "Verify this version", exact: true })).toBeVisible();
   await expect(page.getByRole("button",{name:"Copy integration prompt",exact:true})).toBeVisible();
   expect(stats.sessions).toBe(0);
+});
+
+test("Track B Rust Embedded SDK provides a first-class switcher, rendered Markdown preview, and clipboard copy", async ({ page }) => {
+  const { state, stats } = await integrationFixture(page);
+  await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto("/w/default/protocols");
+  const trackBLink = page.getByRole("link", { name: "Rust Embedded SDK (Track B)", exact: true });
+  await expect(trackBLink).toBeVisible();
+  await trackBLink.click();
+  await expect(page).toHaveURL(/#protocol-rust-embedded$/);
+  await expect(trackBLink).toHaveAttribute("aria-current", "page");
+  const card = page.getByRole("region", { name: "Rust Embedded SDK (Track B)", exact: true });
+  await expect(card).toBeVisible();
+  // Rendered Markdown preview (headings + code blocks), not raw Markdown syntax dump.
+  const preview = card.locator(".protocol-markdown-preview");
+  await expect(preview).toBeVisible();
+  await expect(preview.locator("h1, h2").first()).toBeVisible();
+  await expect(preview.locator("pre code").first()).toContainText("awaken-sdk");
+  await expect(preview).not.toContainText("> **Scope (Track B)**");
+  // Clipboard copy still delivers the full authoritative Markdown contract.
+  await page.bringToFront();
+  await card.getByRole("button", { name: "Copy Rust embedded guide", exact: true }).click();
+  const copied = await page.evaluate(() => navigator.clipboard.readText());
+  expect(copied).toContain("awaken-sdk");
+  expect(copied).toContain("StreamSink");
+  await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  expect(stats.sessions).toBe(0);
+  expect(state.writes).toEqual([]);
+});
+
+test("Code-first integration layout places runnable example before install steps and exposes Glass-Box TermHelp", async ({ page }) => {
+  const { stats } = await integrationFixture(page);
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto("/w/default/protocols?agent=entry-reviewer&version=7&environment=env%2Ftest#protocol-ai-sdk");
+  const exampleBox = await page.getByRole("region", { name: "Runnable first-call example", exact: true }).boundingBox();
+  const installBox = await page.getByRole("region", { name: "Install dependencies", exact: true }).boundingBox();
+  expect(exampleBox).not.toBeNull();
+  expect(installBox).not.toBeNull();
+  // Code-first hierarchy: runnable copy-pasteable code precedes setup boilerplate.
+  expect(exampleBox!.y).toBeLessThan(installBox!.y);
+  // Progressive Glass-Box glossary popover opens & dismisses cleanly without bloating layout.
+  const helpBtn = page.getByRole("button", { name: /Glossary help:/i }).first();
+  await expect(helpBtn).toBeVisible();
+  await helpBtn.click();
+  const popover = page.locator(".ui-term-help__popover");
+  await expect(popover).toBeVisible();
+  await expect(popover).toContainText("Purpose");
+  await expect(popover).toContainText("POST /v1/awaken/client-sessions");
+  await page.keyboard.press("Escape");
+  await expect(popover).toHaveCount(0);
+  expect(stats.sessions).toBe(0);
+});
+
+test("Session detail header stays compact (<= 160px on desktop) and overflow-free on mobile", async ({ page }) => {
+  await integrationFixture(page);
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto("/w/default/sessions/sesn_preview_1");
+  await expect(page.locator(".session-workbench-header")).toBeVisible();
+  await expect(page.locator(".session-workbench-nav")).toBeVisible();
+  const headerBox = await page.locator(".session-workbench-header").boundingBox();
+  const navBox = await page.locator(".session-workbench-nav").boundingBox();
+  expect(headerBox).not.toBeNull();
+  expect(navBox).not.toBeNull();
+  // Anti-clutter viewport law: header + tab chrome stays compact so conversation owns >= 80% of height.
+  expect(headerBox!.height + navBox!.height).toBeLessThanOrEqual(160);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
 });
 
 for (const width of [390, 1440]) test(`copying the exact developer example uses the shared icon control (${width}px)`, async ({ page }) => {
@@ -143,7 +218,7 @@ for (const [query, method] of [["API", "Managed Agents"], ["AI SDK", "Vercel AI 
   const palette = page.getByRole("dialog", { name: "Command palette", exact: true });
   const search = palette.getByPlaceholder("Search pages and workflows…");
   await search.fill(query);
-  await expect(palette.getByRole("button", { name: /^Developer integrations\b/ })).toBeVisible();
+  await expect(palette.getByRole("option", { name: /^Developer integrations\b/ })).toBeVisible();
   await search.press("Enter");
   await expect(page.getByRole("region", { name: method, exact: true })).toBeVisible();
   expect(stats.sessions).toBe(0);

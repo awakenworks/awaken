@@ -67,6 +67,8 @@ test("continues exact drafts and Sessions, without a creation command", () => {
   expect(html).not.toContain('href="/w/default/agents/published"');
   expect(html).not.toContain('href="/w/default/agents/archived"');
   expect(html).toContain('href="/w/default/sessions/session-one"');
+  // An unknown status must not duplicate the same session row in Needs you.
+  expect(html.match(/class="needs-you-panel__item"/g)).toHaveLength(1);
 });
 
 test("keeps configuration reachable and hides unavailable Session work", () => {
@@ -168,4 +170,26 @@ test.each(["unread", "conflict"])("does not turn a %s seeded receipt cache into 
   expect(html).not.toContain("First reply recorded");
   expect(html).toContain("Open Session");
   if (state === "conflict") expect(html).toContain("Retry read");
+});
+
+test("surfaces exception-first Needs you panel only for active runs or blocked model catalogs", () => {
+  // Idle & healthy workspace -> zero Needs you clutter.
+  facts.models = [{ model_id: "m", readiness: "ready" }];
+  facts.agents = [{ id: "published", published: true }];
+  facts.sessions = [{ id: "s1", title: "Done run", agent: { id: "published", name: "P" }, status: "idle" }];
+  expect(render()).not.toContain('class="needs-you-panel"');
+
+  // Running Session -> Needs you renders with return-context link and never steals primary CTA.
+  facts.sessions = [{ id: "s2", title: "Live triage", agent: { id: "published", name: "P" }, status: "running" }];
+  const withRunning = render();
+  expect(withRunning).toContain('class="needs-you-panel"');
+  expect(withRunning).toContain('href="/w/default/sessions/s2?from=overview"');
+
+  // Models discovered but none ready -> Needs you links directly to Models with ?from=overview.
+  facts.models = [{ model_id: "m", readiness: "unavailable" }];
+  facts.sessions = [];
+  const withBlockedModel = render();
+  expect(withBlockedModel).toContain('class="needs-you-panel"');
+  expect(withBlockedModel).toContain("No executable model is ready");
+  expect(withBlockedModel).toContain('href="/w/default/models?from=overview"');
 });

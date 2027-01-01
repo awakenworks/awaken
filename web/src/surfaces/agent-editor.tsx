@@ -2,7 +2,7 @@
 // @formal reason: The Agent editor coordinates profile reads, drafts, routes, and publication mutations.
 import { text as uiText, useTranslationUpdates } from "../i18n";
 import McpAgentPicker from "../components/mcp/McpAgentPicker";
-import { Button, InlineNotice } from "@awaken/ui";
+import { Button, InlineNotice } from "@awaken/ui/core";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useParams, useSearchParams } from "react-router";
@@ -20,6 +20,7 @@ import AgentPublicationModals, { type QuickRunIntent } from "../components/agent
 import { editorLocationForQuery, editorDestinationForPath, runDialogRequested, useAgentTestPresentation,
   type ConfigurationSection, type EditorLocation } from "../components/agent/agent-editor-navigation";
 import { useAgentDraftReview } from "../components/agent/useAgentDraftReview";
+import { buildPublishPayload } from "../components/agent/publishRevisionSync";
 import { useAgentResourceDraft } from "../components/agent/useAgentResourceDraft";
 import { useSpecialistHandoff } from "../components/agent/useSpecialistHandoff";
 import { quickRunSessionRequest } from "../lib/quickstart-run";
@@ -48,12 +49,13 @@ import { executableModelKey, executableModelSelection } from "../lib/agent-model
 import AgentTestsWorkbench from "../components/agent/AgentTestsWorkbench";
 import { useSkillTestHandoff } from "../components/agent/useSkillTestHandoff";
 import AgentStarterPicker from "../components/agent/AgentStarterPicker";
+import AgentPromptDraftBar from "../components/agent/AgentPromptDraftBar";
 import { useAgentStarterDraft } from "../components/agent/useAgentStarterDraft";
 import ContextPanel from "../components/ui/ContextPanel";
 import ContextDrawer from "../components/ui/ContextDrawer";
 import { AgentEditorNotices, AgentPublishComparison, AgentRunDrawers, AgentTrialTask, agentContextRows, type RunDrawer } from "../components/agent/AgentEditorContext";
 import { sessionEnvironmentAvailable, useSessionEnvironments } from "../lib/session-environments";
-import { refreshAgentVersions } from "../lib/agent-versions";
+import { refreshAgentVersions, usePublishedAgentVersion } from "../lib/agent-versions";
 import { MANAGE_MODELS_EVENT } from "../lib/assistant-events";
 import { diffConfig } from "../lib/config-diff";
 import { mcpIntegrationStatus } from "../lib/agent-toolsets";
@@ -117,6 +119,7 @@ export default function AgentEditorSurface() {
   useUnsavedGuard(
     hasUnsavedChanges || modelAccessPending,
     uiText("You have unsaved changes. Leave anyway?"),
+    (nextPathname) => Boolean(createdEditor.current && nextPathname === `/w/${encodeURIComponent(createdEditor.current.workspace)}/agents/${encodeURIComponent(createdEditor.current.id)}`),
   );
 
   const existing = useQuery({
@@ -167,25 +170,20 @@ export default function AgentEditorSurface() {
     return result.generation;
   };
   const review = useAgentDraftReview({
-    workspaceId: wsId,
-    agentId: targetId(),
-    config: body(),
-    dirty,
-    canSave,
-    readyModels: models.length,
-    savedDraftAvailable: !isNew && existing.data?.id === id,
-    blank: BLANK,
-    setConfig: setCfg,
-    setDirty,
-    onIssues: setIssues,
+    workspaceId: wsId, agentId: targetId(), isNew, config: body(), dirty, canSave, readyModels: models.length,
+    savedDraftAvailable: !isNew && existing.data?.id === id, blank: BLANK, setConfig: setCfg, setDirty, onIssues: setIssues,
     onChecked: (valid) => {
       setEditorLocation({ section: "instructions", utility: "review" });
-      if (valid) toast.ok(uiText("Config is valid."));
-      else toast.err(uiText("Config has issues — see below."));
+      if (valid) toast.ok(uiText("Config is valid.")); else toast.err(uiText("Config has issues — see below."));
     },
     onOpenPublish: () => setShowPublish(true),
-    saveConfig: async () => { await saveConfig(); },
-    saveResources: async () => { await saveResources(); },
+    onAdoptedNewDraft: (adoptedId) => {
+      createdEditor.current = { workspace: wsId, id: adoptedId };
+      void qc.invalidateQueries({ queryKey: ["config-agents"] });
+      toast.ok(uiText("Agent draft generated and loaded into the form. Review before publishing."));
+      nav(`/w/${encodeURIComponent(wsId)}/agents/${encodeURIComponent(adoptedId)}${parentAgentId ? `?parent=${encodeURIComponent(parentAgentId)}` : ""}`, { replace: true });
+    },
+    saveConfig: () => saveConfig(), saveResources: async () => { await saveResources(); },
     onError: (error) => toast.err(error instanceof Error ? error : "error"),
   });
 
@@ -374,13 +372,16 @@ export default function AgentEditorSurface() {
     onError: (error) => toast.err(error instanceof Error ? error : "error"),
   });
   const publish = useMutation({
-    mutationFn: () => api.post<PublishResult>(
-      `${agentPath}/publish`,
-      {
-        source_revision: cfg.generation,
-        resource_revision: resourceRevision,
-      },
-    ).then((result) => ({ result, context: editorContext })),
+    mutationFn: () => {
+      const ticket = review.publishTicket();
+      if (!ticket) {
+        return Promise.reject(new Error(uiText("The draft changed before publish confirmation. Review and publish again.")));
+      }
+      return api.post<PublishResult>(
+        `${agentPath}/publish`,
+        buildPublishPayload(ticket, resourceRevision),
+      ).then((result) => ({ result, context: editorContext }));
+    },
     onSuccess: ({ result, context }) => {
       if (!sameEditor(context)) return;
       toast.ok(uiText("Published · {value0}", { values: { value0: result.fingerprint.slice(0, 12) } }));
@@ -485,6 +486,7 @@ export default function AgentEditorSurface() {
   const blockers = panelRows.filter((row) => row.status === "attention").map((row) => row.label);
   const panel = <ContextPanel title={uiText("This Agent uses")} rows={panelRows} className="agent-context-panel" />;
   const mainTop = <>
+    {isNew && managedRuntime ? <AgentPromptDraftBar workspaceId={wsId} config={cfg} disabled={save.isPending || publish.isPending} /> : null}
     <AgentStarterPicker draft={starter} ready={Boolean(caps.data)} />
     <AgentEditorNotices intentError={skillIntent.error} blocked={Boolean(blockedPath)} onReview={() => blockedPath && routeIssue(blockedPath)}
       onDiscard={!rawValid || firstInvalidPlugin ? () => {
@@ -494,7 +496,7 @@ export default function AgentEditorSurface() {
       onReviewAssistant={review.assistantReview && (review.assistantChanges.length || review.assistantReview.resources)
         ? () => setEditorLocation({ section: "instructions", utility: "review" }) : undefined} />
   </>;
-  const trialTask = managedRuntime ? <AgentTrialTask value={starter.task} onChange={starter.setTask} /> : null;
+  const trialTask = managedRuntime ? <AgentTrialTask value={starter.task} onChange={starter.setTask} agentContext={{ name: cfg.name ?? undefined, system: cfg.system ?? undefined, tools: cfg.tools }} /> : null;
   const runDrawers = managedRuntime ? <AgentRunDrawers open={runDrawer} onClose={() => setRunDrawer(undefined)}
     environmentId={runEnvironmentId} onEnvironmentChange={setRunEnvironmentId} environments={environments}
     vaultIds={firstRunVaultIds} onVaultIdsChange={setFirstRunVaultIds} /> : null;
@@ -536,9 +538,10 @@ export default function AgentEditorSurface() {
         mainTop={mainTop} mainBottom={trialTask} panel={panel} drawers={runDrawers} review={publishComparison} />
   );
 
+  const publishedVersion = usePublishedAgentVersion(isNew ? (savedId ?? undefined) : id, !isNew || Boolean(savedId));
   return (
     <>
-      <AgentEditorHeader integration={managedRuntime?{environmentId:sessionEnvironmentAvailable(runEnvironmentId,environments.data?.data)?runEnvironmentId:undefined}:undefined} assistantAvailable={managedRuntime} id={id} name={cfg.name} isNew={isNew} dirty={hasUnsavedChanges} status={review.status} blockers={blockers}
+      <AgentEditorHeader integration={managedRuntime ? { environmentId: sessionEnvironmentAvailable(runEnvironmentId, environments.data?.data) ? runEnvironmentId : undefined, config: cfg, resources: resourceInputs, samplePrompt: starter.task || undefined } : undefined} assistantAvailable={managedRuntime} id={id} name={cfg.name} isNew={isNew} dirty={hasUnsavedChanges} status={review.status} blockers={blockers} publishedVersion={publishedVersion}
         createdSession={quickRun.data && sameEditor(quickRun.data.context) && review.editVersion() !== quickRun.data.editVersion ? quickstartSessionPath(wsId, quickRun.data.session.id) : undefined}
         canSave={canSave} canPublish={canPublish} publishBlockedReason={publishBlockedReason}
         validatePending={validate.isPending} savePending={save.isPending} publishPending={publish.isPending}
@@ -573,26 +576,15 @@ export default function AgentEditorSurface() {
         </Drawer>
       )}
       <AgentPublicationModals
-        config={body()}
-        baseline={baseline}
-        resources={resourceInputs}
-        resourceRevision={resourceRevision}
-        quickRunIntent={quickRunIntent}
-        quickRunPending={quickRun.isPending}
+        config={body()} baseline={baseline} resources={resourceInputs} resourceRevision={resourceRevision}
+        quickRunIntent={quickRunIntent} quickRunPending={quickRun.isPending}
         quickRunError={quickRun.error instanceof Error ? quickRun.error : undefined}
-        showPublish={showPublish}
-        publishPending={publish.isPending}
-        runtimes={caps.data?.runtimes ?? []}
-        plugins={caps.data?.plugins ?? []}
+        showPublish={showPublish} publishPending={publish.isPending}
+        runtimes={caps.data?.runtimes ?? []} plugins={caps.data?.plugins ?? []}
         toolMembers={caps.data?.toolsets?.find((toolset) => toolset.type === "agent_toolset_20260401")?.members ?? []}
-        onCloseQuickRun={() => setQuickRunIntent(undefined)}
-        onConfirmQuickRun={(intent) => quickRun.mutate(intent)}
+        onCloseQuickRun={() => setQuickRunIntent(undefined)} onConfirmQuickRun={(intent) => quickRun.mutate(intent)}
         onClosePublish={() => setShowPublish(false)}
-        onConfirmPublish={() => {
-          publish.mutate();
-          setShowPublish(false);
-        }}
-      />
+        onConfirmPublish={() => { publish.mutate(); setShowPublish(false); }} />
     </>
   );
 }

@@ -5,7 +5,8 @@
 //! Worker-side Kubernetes Create over the already authenticated control plane.
 
 use awaken_container_contract::{
-    CreateReplyProfile, K8S_CREATE_CAPTURE_HEADER, K8S_CREATE_WIRE_VERSION, RequestJoin,
+    BrokerHttpDisposition, CreateReplyProfile, K8S_CREATE_CAPTURE_HEADER, K8S_CREATE_WIRE_VERSION,
+    RequestJoin, classify_broker_http_status,
 };
 use awaken_container_contract::{
     K8S_CREATE_PATH as PATH, K8S_CREATE_SEAL_PATH as SEAL_PATH, K8sCreateRequest,
@@ -21,6 +22,8 @@ use awaken_worker_fleet_kubernetes::K8sCreateTransport;
 use awaken_worker_transport_security::WorkerUpstream;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+
+const LEGACY_RETAINED_CREATE_MAX_BYTES: usize = 8 * 1024 * 1024;
 
 /// The exact Registry identity is installed once from the registration
 /// receipt, after the provider has been assembled but before Worker Ready.
@@ -111,40 +114,97 @@ impl WorkerK8sCreateClient {
                     })?;
                 let status = response.status();
                 tracing::Span::current().record("http.status_code", status.as_u16());
-                if !status.is_success() {
-                    return Err((
-                        RuntimeError::MayHaveCommitted(format!(
-                            "Kubernetes broker refused or retained uncertainty: {status}"
-                        )),
-                        status.is_server_error() || status.as_u16() == 429,
-                    ));
+                match classify_broker_http_status(status.as_u16()) {
+                    BrokerHttpDisposition::Succeeded => {}
+                    BrokerHttpDisposition::Retryable => {
+                        let response: axum::http::Response<_> = response.into();
+                        let body =
+                            read_bounded_error_body(axum::body::Body::new(response.into_body()))
+                                .await;
+                        let detail = extract_safe_broker_error_preview(&body);
+                        let retryable = matches!(
+                            classify_broker_error_response(status.as_u16(), &body),
+                            BrokerHttpDisposition::Retryable
+                        );
+                        tracing::warn!(
+                            path,
+                            status = status.as_u16(),
+                            retryable,
+                            broker_error = detail.as_deref().unwrap_or("<empty>"),
+                            "k8s create broker returned error"
+                        );
+                        return Err((
+                            RuntimeError::MayHaveCommitted(format!(
+                                "Kubernetes broker refused or retained uncertainty: {status}"
+                            )),
+                            retryable,
+                        ));
+                    }
+                    BrokerHttpDisposition::TerminalRefusal => {
+                        let detail = response
+                            .text()
+                            .await
+                            .ok()
+                            .and_then(|raw| extract_safe_broker_error_preview(&raw));
+                        tracing::warn!(
+                            path,
+                            status = status.as_u16(),
+                            broker_error = detail.as_deref().unwrap_or("<empty>"),
+                            "k8s create broker returned terminal rejection"
+                        );
+                        return Err((
+                            RuntimeError::MayHaveCommitted(format!(
+                                "Kubernetes broker refused or retained uncertainty: {status}"
+                            )),
+                            false,
+                        ));
+                    }
                 }
-                let profile = response.headers().get(K8S_CREATE_CAPTURE_HEADER)
+                let profile = response
+                    .headers()
+                    .get(K8S_CREATE_CAPTURE_HEADER)
                     .and_then(|value| value.to_str().ok())
                     .and_then(CreateReplyProfile::from_header)
                     .filter(|profile| match path {
-                        PATH => matches!(profile, CreateReplyProfile::FreshCreate | CreateReplyProfile::LegacyRetainedCreate),
+                        PATH => matches!(
+                            profile,
+                            CreateReplyProfile::FreshCreate
+                                | CreateReplyProfile::LegacyRetainedCreate
+                        ),
                         SEAL_PATH => *profile == CreateReplyProfile::WholeJoin,
                         _ => false,
                     })
-                    .ok_or_else(|| (RuntimeError::MayHaveCommitted("Create control response lacks its exact current capture profile".into()), false))?;
-                if let Some(limit) = profile.body_limit() {
-                    let response: axum::http::Response<_> = response.into();
-                    let body = axum::body::Body::new(response.into_body());
-                    let bytes = axum::body::to_bytes(body, limit).await.map_err(|_| {
-                        (RuntimeError::MayHaveCommitted("Create control response is incomplete or exceeds its full body policy".into()), true)
+                    .ok_or_else(|| {
+                        (
+                            RuntimeError::MayHaveCommitted(
+                                "Create control response lacks its exact current capture profile"
+                                    .into(),
+                            ),
+                            false,
+                        )
                     })?;
-                    serde_json::from_slice::<R>(&bytes).map_err(|_| {
-                        (RuntimeError::MayHaveCommitted("Create control response could not be decoded".into()), true)
-                    })
-                } else {
-                    // Only an explicitly retained historical Create reply has
-                    // the old whole-object read scope. Never infer it from a
-                    // missing marker or downgrade the current request wire.
-                    response.json::<R>().await.map_err(|error| {
-                        (RuntimeError::MayHaveCommitted(format!("Kubernetes broker response could not be decoded: {error}")), true)
-                    })
-                }
+                let limit = profile
+                    .body_limit()
+                    .unwrap_or(LEGACY_RETAINED_CREATE_MAX_BYTES);
+                let response: axum::http::Response<_> = response.into();
+                let body = axum::body::Body::new(response.into_body());
+                let bytes = axum::body::to_bytes(body, limit).await.map_err(|_| {
+                    (
+                        RuntimeError::MayHaveCommitted(
+                            "Create control response is incomplete or exceeds its full body policy"
+                                .into(),
+                        ),
+                        true,
+                    )
+                })?;
+                serde_json::from_slice::<R>(&bytes).map_err(|_| {
+                    (
+                        RuntimeError::MayHaveCommitted(
+                            "Create control response could not be decoded".into(),
+                        ),
+                        true,
+                    )
+                })
             })
             .await;
             match result {
@@ -166,6 +226,65 @@ impl WorkerK8sCreateClient {
                 )),
             }
         }
+    }
+}
+
+/// Extract a bounded, single-line error preview from a non-2xx broker reply
+/// (`{"error":"..."}` or plain text) for diagnostics without leaking bodies.
+fn extract_safe_broker_error_preview(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let candidate = serde_json::from_str::<serde_json::Value>(trimmed)
+        .ok()
+        .and_then(|v| {
+            v.get("error")
+                .or_else(|| v.get("message"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| trimmed.to_owned());
+    let single_line: String = candidate
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(160)
+        .collect();
+    let cleaned = single_line.trim();
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned.to_owned())
+    }
+}
+
+const BROKER_ERROR_BODY_INSPECT_LIMIT_BYTES: usize = 8 * 1024;
+const PERMANENT_LEDGER_MISSING_MARKER: &str = "Create ledger ConfigMap was not found";
+const PERMANENT_LEDGER_CONFIG_CHANGED_MARKER: &str =
+    "Worker Create ledger provider configuration changed";
+
+/// Classify a broker HTTP error response using both status code and bounded
+/// error payload so permanent historical Create-ledger refusals (pruned/deleted
+/// ledger ConfigMap or prior provider configuration) fail fast in 1 attempt
+/// without burning the 30s retry budget or exhausting cold cleanup claim TTLs,
+/// while preserving fail-closed `RuntimeError::MayHaveCommitted` semantics.
+#[must_use]
+fn classify_broker_error_response(status: u16, body: &str) -> BrokerHttpDisposition {
+    match classify_broker_http_status(status) {
+        BrokerHttpDisposition::Retryable
+            if body.contains(PERMANENT_LEDGER_MISSING_MARKER)
+                || body.contains(PERMANENT_LEDGER_CONFIG_CHANGED_MARKER) =>
+        {
+            BrokerHttpDisposition::TerminalRefusal
+        }
+        other => other,
+    }
+}
+
+async fn read_bounded_error_body(body: axum::body::Body) -> String {
+    match axum::body::to_bytes(body, BROKER_ERROR_BODY_INSPECT_LIMIT_BYTES).await {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        Err(_) => String::new(),
     }
 }
 
@@ -555,5 +674,215 @@ mod tests {
             "C2 replay preserves the exact request"
         );
         server.abort();
+    }
+
+    #[test]
+    fn classify_broker_http_status_exhaustively_separates_success_retryable_and_terminal() {
+        assert_eq!(
+            classify_broker_http_status(200),
+            BrokerHttpDisposition::Succeeded
+        );
+        assert_eq!(
+            classify_broker_http_status(201),
+            BrokerHttpDisposition::Succeeded
+        );
+        assert_eq!(
+            classify_broker_http_status(429),
+            BrokerHttpDisposition::Retryable
+        );
+        assert_eq!(
+            classify_broker_http_status(501),
+            BrokerHttpDisposition::Retryable
+        );
+        assert_eq!(
+            classify_broker_http_status(503),
+            BrokerHttpDisposition::Retryable
+        );
+        for status in [400, 401, 403, 404, 409, 422] {
+            assert_eq!(
+                classify_broker_http_status(status),
+                BrokerHttpDisposition::TerminalRefusal,
+                "status={status}"
+            );
+        }
+    }
+
+    #[test]
+    fn extract_safe_broker_error_preview_handles_json_plain_control_chars_and_bounds() {
+        assert_eq!(
+            extract_safe_broker_error_preview(
+                r#"{"error":"original Create object is no longer observable"}"#
+            )
+            .as_deref(),
+            Some("original Create object is no longer observable")
+        );
+        assert_eq!(
+            extract_safe_broker_error_preview(r#"{"message":"ledger sealed"}"#).as_deref(),
+            Some("ledger sealed")
+        );
+        assert_eq!(
+            extract_safe_broker_error_preview("plain\nline2\ttext").as_deref(),
+            Some("plain line2 text")
+        );
+        assert_eq!(extract_safe_broker_error_preview("   \n\t "), None);
+        let huge = "x".repeat(500);
+        assert_eq!(
+            extract_safe_broker_error_preview(&huge)
+                .expect("truncated")
+                .len(),
+            160
+        );
+    }
+
+    #[tokio::test]
+    async fn conflict_refusal_stops_immediately_without_retry_storm_while_preserving_uncertainty() {
+        // L3 client contract: Broker 409 Conflict (retired/gone original object
+        // or sealed group) must NOT trigger the 30s 5xx retry storm — strictly
+        // 1 HTTP request — while still returning RuntimeError::MayHaveCommitted.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let router = Router::new().route(
+            PATH,
+            post({
+                let calls = calls.clone();
+                move |Json(_body): Json<serde_json::Value>| {
+                    let calls = calls.clone();
+                    async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        (
+                            axum::http::StatusCode::CONFLICT,
+                            Json(serde_json::json!({
+                                "error": "original Create object is no longer observable"
+                            })),
+                        )
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let client = WorkerK8sCreateClient::new(WorkerUpstream::new(format!("http://{address}")));
+        client
+            .bind_identity(WorkerIdentity::new("awaken-worker", "boot", 1))
+            .unwrap();
+        let started = std::time::Instant::now();
+        let result = client
+            .create(K8sCreateRequest {
+                path: "/api/v1/namespaces/ns/pods".into(),
+                object: serde_json::json!({"metadata":{"name":"retired-probe-r8"}}),
+            })
+            .await;
+        let elapsed = started.elapsed();
+        let error = match result {
+            Err(error) => error,
+            Ok(_) => panic!("409 Conflict must be refused"),
+        };
+        assert!(
+            matches!(error, RuntimeError::MayHaveCommitted(ref msg) if msg.contains("409 Conflict")),
+            "409 must preserve MayHaveCommitted uncertainty without fabricating no-effect: {error:?}"
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "409 Conflict must never trigger retry amplification"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "409 Conflict must fail fast without consuming retry budget: {elapsed:?}"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn permanent_pruned_ledger_and_config_mismatch_503_fail_fast_without_retry_storm() {
+        // Cause-effect table:
+        //   P1: 503 with "old Worker Create ledger ConfigMap was not found (pruned or deleted)"
+        //       -> 1 HTTP attempt (zero retry), RuntimeError::MayHaveCommitted preserved.
+        //   P2: 503 with "Worker Create ledger provider configuration changed"
+        //       -> 1 HTTP attempt (zero retry), RuntimeError::MayHaveCommitted preserved.
+        //   P3: Transient 503 ("old Worker Create ledger could not be sealed")
+        //       -> classified Retryable (still retries until deadline).
+        assert_eq!(
+            classify_broker_error_response(
+                503,
+                r#"{"error":"old Worker Create ledger ConfigMap was not found (pruned or deleted)"}"#,
+            ),
+            BrokerHttpDisposition::TerminalRefusal,
+            "P1 pruned ledger 503 is non-retryable"
+        );
+        assert_eq!(
+            classify_broker_error_response(
+                503,
+                r#"{"error":"Worker Create ledger provider configuration changed"}"#,
+            ),
+            BrokerHttpDisposition::TerminalRefusal,
+            "P2 config-changed 503 is non-retryable"
+        );
+        assert_eq!(
+            classify_broker_error_response(
+                503,
+                r#"{"error":"old Worker Create ledger could not be sealed"}"#,
+            ),
+            BrokerHttpDisposition::Retryable,
+            "P3 transient seal 503 remains retryable"
+        );
+
+        for (case, message) in [
+            (
+                "P1",
+                "old Worker Create ledger ConfigMap was not found (pruned or deleted)",
+            ),
+            ("P2", "Worker Create ledger provider configuration changed"),
+        ] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let message_owned = message.to_string();
+            let router = Router::new().route(
+                SEAL_PATH,
+                post({
+                    let calls = calls.clone();
+                    move |Json(_body): Json<serde_json::Value>| {
+                        let calls = calls.clone();
+                        let msg = message_owned.clone();
+                        async move {
+                            calls.fetch_add(1, Ordering::SeqCst);
+                            (
+                                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                                Json(serde_json::json!({ "error": msg })),
+                            )
+                        }
+                    }
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+            let client =
+                WorkerK8sCreateClient::new(WorkerUpstream::new(format!("http://{address}")));
+            client
+                .bind_identity(WorkerIdentity::new("awaken-worker", "boot", 1))
+                .unwrap();
+            let started = std::time::Instant::now();
+            let fence = SandboxEffectFence::new("op-1", "worker-old", "inc-old", 1, 10_000)
+                .expect("valid test fence");
+            let error = client
+                .seal_predecessor("sesn_test", &fence, "awaken-h-test")
+                .await
+                .expect_err("pruned/config-changed 503 must remain fail-closed");
+            let elapsed = started.elapsed();
+            assert!(
+                matches!(error, RuntimeError::MayHaveCommitted(ref msg) if msg.contains("503 Service Unavailable")),
+                "{case} must preserve fail-closed MayHaveCommitted: {error:?}"
+            );
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                1,
+                "{case} must fail fast in 1 attempt without 30s retry storm"
+            );
+            assert!(
+                elapsed < std::time::Duration::from_secs(2),
+                "{case} must complete immediately: {elapsed:?}"
+            );
+            server.abort();
+        }
     }
 }

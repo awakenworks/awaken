@@ -200,6 +200,12 @@ COMPOSITION_ROOTS: frozenset[str] = frozenset(
         # Clock selection moved from CodingSession's library constructor to
         # this declared coding_agent example's actual process entry point.
         "crates/sdk/devtools/awaken-runtime-examples/examples/coding_agent/main.rs",
+        # Process-global telemetry bootstrap selects the wall clock once and
+        # injects it into OTLP log and exemplar adapters.
+        "crates/sdk/support/awaken-observability/src/lib.rs",
+        # Standalone SDK benchmark server: `main` composes one embedded runtime
+        # and passes the process wall clock into the runtime and commit stores.
+        "crates/apps/awaken-coordinator/examples/sdk_bench_server.rs",
     }
 )
 

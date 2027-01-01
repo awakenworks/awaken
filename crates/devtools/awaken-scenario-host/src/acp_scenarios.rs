@@ -139,6 +139,10 @@ pub async fn build_acp_jsonrpc_router(
 /// Typed-deployment variant used by hermetic dispatch tests. The ordinary
 /// scenario entry point remains the sole environment-reading boundary and
 /// delegates here, matching the sandboxed and gateway ACP fixtures.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "scenario harness reads optional scenario execution-binding toggle from environment"
+)]
 pub async fn build_acp_jsonrpc_router_with_deployment(
     mut deployment: awaken_deployment_config::DeploymentConfig,
     trace_file_present: bool,
@@ -328,6 +332,10 @@ fn node_module_without_shebang(source: &str) -> &str {
 /// rooted write/read after Awaken resumes the durable permission ticket. The
 /// process is installed through the same SessionEnvironment owner as every
 /// other ACP fixture; the bridge only adds its immutable Hand publication.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "scenario harness reads optional scenario binding and barrier URL from environment"
+)]
 pub async fn build_acp_tool_bridge_router(
     trace_file_present: bool,
     lifecycle: awaken_service_lifecycle::ServiceLifecycle,
@@ -607,6 +615,18 @@ pub async fn build_acp_managed_mcp_service(
     .await
 }
 
+fn unique_scenario_temp_dir(prefix: &str) -> std::path::PathBuf {
+    use std::collections::hash_map::RandomState;
+    use std::hash::BuildHasher;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let pid = std::process::id();
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let rand = RandomState::new().hash_one((pid, seq));
+    std::env::temp_dir().join(format!("{prefix}-{pid}-{seq}-{rand:016x}"))
+}
+
 /// The REAL-CLI, REAL-LLM twin of [`build_acp_managed_mcp_service`]: the managed plane
 /// with the actual pinned Claude ACP adapter from the catalog wired as the
 /// backend, its model resolved from the operator env (KIMI:
@@ -630,9 +650,10 @@ pub async fn build_acp_real_mcp_service(
         .unwrap_or_else(|| "claude".to_string());
     let cli = *awaken_acp_catalog::acp_cli(&cli_id)
         .unwrap_or_else(|| panic!("{cli_id} is not an ACP catalog row"));
-    let wrapper_root = deployment.storage_dir.clone().unwrap_or_else(|| {
-        std::env::temp_dir().join(format!("awaken-acp-sbx-{}", std::process::id()))
-    });
+    let wrapper_root = deployment
+        .storage_dir
+        .clone()
+        .unwrap_or_else(|| unique_scenario_temp_dir("awaken-acp-sbx"));
     let launch_argv = awaken_run_executor_acp::host::AcpWrapperInstaller::resolved_argv(
         &awaken_run_executor_acp::host::NpmWrapperInstaller,
         &cli,
@@ -814,13 +835,15 @@ async fn build_acp_session_environment_router(
     // One typed owner for both roots. Explicit storage/sandbox coordinates are
     // preserved independently; the scenario-only fallback colocates them under
     // one process root without reopening an AWAKEN_* compatibility path.
-    let fallback = std::env::temp_dir().join(format!("awaken-acp-sbx-{}", std::process::id()));
     let storage_dir = deployment.storage_dir.clone().unwrap_or_else(|| {
         deployment
             .sandbox_dir
             .as_ref()
             .and_then(|sandbox| sandbox.parent())
-            .map_or_else(|| fallback.clone(), std::path::Path::to_path_buf)
+            .map_or_else(
+                || unique_scenario_temp_dir("awaken-acp-sbx"),
+                std::path::Path::to_path_buf,
+            )
     });
     deployment.storage_dir = Some(storage_dir.clone());
     deployment
@@ -921,9 +944,10 @@ pub async fn build_acp_container_router(
     lifecycle: awaken_service_lifecycle::ServiceLifecycle,
 ) -> Router {
     let mut deployment = scenario_deployment();
-    let storage_dir = deployment.storage_dir.clone().unwrap_or_else(|| {
-        std::env::temp_dir().join(format!("awaken-acp-container-{}", std::process::id()))
-    });
+    let storage_dir = deployment
+        .storage_dir
+        .clone()
+        .unwrap_or_else(|| unique_scenario_temp_dir("awaken-acp-container"));
     deployment.storage_dir = Some(storage_dir.clone());
     deployment
         .sandbox_dir

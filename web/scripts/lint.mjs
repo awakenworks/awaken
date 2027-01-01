@@ -51,6 +51,60 @@ for (const [source, expected, filename] of [
   ["const send = <T>(url: string) => fetch(url)", true, "surface.ts"],
 ]) assert.equal(callsFetch(source, filename), expected);
 
+function isJsonStringifyCall(node) {
+  return ts.isCallExpression(node)
+    && ts.isPropertyAccessExpression(node.expression)
+    && ts.isIdentifier(node.expression.expression)
+    && node.expression.expression.text === "JSON"
+    && node.expression.name.text === "stringify";
+}
+
+// TypeScript's lib.es5.d.ts declares JSON.stringify(any): string even though
+// runtime calls on undefined/symbol/function return undefined. Reject direct
+// JSON.stringify passed into <CodeBlock code={...}> or chained directly into
+// string prototype methods (.split / .replace / .replaceAll / .trim / .slice).
+function hasUnsafeJsonStringifyUse(text, filename = "surface.tsx") {
+  const source = ts.createSourceFile(
+    filename,
+    text,
+    ts.ScriptTarget.Latest,
+    true,
+    filename.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS,
+  );
+  const DANGEROUS_STRING_METHODS = new Set(["split", "replace", "replaceAll", "trim", "slice"]);
+  const containsRawStringify = node => isJsonStringifyCall(node) || Boolean(ts.forEachChild(node, containsRawStringify));
+  const visit = node => {
+    if (
+      ts.isJsxAttribute(node)
+      && node.name.getText(source) === "code"
+      && node.initializer
+      && ts.isJsxExpression(node.initializer)
+      && node.initializer.expression
+      && containsRawStringify(node.initializer.expression)
+    ) {
+      return true;
+    }
+    if (
+      ts.isCallExpression(node)
+      && ts.isPropertyAccessExpression(node.expression)
+      && DANGEROUS_STRING_METHODS.has(node.expression.name.text)
+      && isJsonStringifyCall(node.expression.expression)
+    ) {
+      return true;
+    }
+    return Boolean(ts.forEachChild(node, visit));
+  };
+  return visit(source);
+}
+for (const [source, expected] of [
+  ["<CodeBlock code={JSON.stringify(x, null, 2)} />", true],
+  ["const s = JSON.stringify(x).replaceAll(\"'\", \"\\\\'\");", true],
+  ["const s = JSON.stringify(x).split('\\n');", true],
+  ["<CodeBlock code={safeJsonStringify(x, 2)} />", false],
+  ["const s = safeJsonStringify(x).replaceAll(\"'\", \"\\\\'\");", false],
+  ["const s = (JSON.stringify(x) ?? '').split('\\n');", false],
+]) assert.equal(hasUnsafeJsonStringifyUse(source), expected);
+
 let failed = false;
 
 function walk(dir) {
@@ -84,6 +138,10 @@ function walk(dir) {
     }
     if (legacyNotice.test(text)) {
       console.error(`shared-notice-owner: ${rel} must use InlineNotice`);
+      failed = true;
+    }
+    if (!rel.endsWith(".test.ts") && !rel.endsWith(".test.tsx") && hasUnsafeJsonStringifyUse(text, rel)) {
+      console.error(`safe-json-stringify: ${rel} passes raw JSON.stringify() to CodeBlock or a string method — use safeJsonStringify() or formatDebugPayload()`);
       failed = true;
     }
     const lines = surfaceLines(text);

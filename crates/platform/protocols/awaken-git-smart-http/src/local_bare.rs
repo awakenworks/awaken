@@ -967,6 +967,10 @@ impl LocalBareGitEngine {
                 let _ = child.wait();
                 return Err(format!("local_git command timed out after {timeout:?}"));
             }
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "synchronous git subprocess wait loop running on a blocking thread"
+            )]
             std::thread::sleep(Duration::from_millis(10));
         };
         if let Some(handle) = writer {

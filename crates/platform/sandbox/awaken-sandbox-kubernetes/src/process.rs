@@ -226,9 +226,10 @@ impl pc::ProcessHandle for K8sExecProcess {
             self.pid_file.replace('\'', "'\\''"),
             name
         );
-        let mut attached = self
-            .pods
-            .exec(
+        let signal_timeout = std::time::Duration::from_secs(15);
+        let mut attached = tokio::time::timeout(
+            signal_timeout,
+            self.pods.exec(
                 &self.pod,
                 vec!["sh", "-c", &script],
                 &AttachParams::default()
@@ -236,17 +237,23 @@ impl pc::ProcessHandle for K8sExecProcess {
                     .stdin(false)
                     .stdout(true)
                     .stderr(false),
-            )
-            .await
-            .map_err(|error| pc::SandboxError::backend("signal", error))?;
+            ),
+        )
+        .await
+        .map_err(|_| pc::SandboxError::backend("signal", "k8s signal exec timed out"))?
+        .map_err(|error| pc::SandboxError::backend("signal", error))?;
         let mut stdout = attached
             .stdout()
             .ok_or_else(|| pc::SandboxError::backend("signal", "k8s signal exec has no stdout"))?;
         let status = attached
             .take_status()
             .ok_or_else(|| pc::SandboxError::backend("signal", "k8s signal exec has no status"))?;
-        let mut ignored = Vec::new();
-        let (read, status) = tokio::join!(stdout.read_to_end(&mut ignored), status);
+        let (read, status) = tokio::time::timeout(signal_timeout, async {
+            let mut sink = tokio::io::sink();
+            tokio::join!(tokio::io::copy(&mut stdout, &mut sink), status)
+        })
+        .await
+        .map_err(|_| pc::SandboxError::backend("signal", "k8s signal completion timed out"))?;
         read.map_err(|error| pc::SandboxError::backend("signal", error))?;
         let signal_status = k8s_exit_status(status);
         let process_status = if signal_status.code == Some(0) {
@@ -323,8 +330,8 @@ pub(super) async fn spawn_exec(
     let completion = tokio::spawn(super::process::observe_attached_completion(
         attached,
         async move {
-            let mut ignored = Vec::new();
-            let (_, status) = tokio::join!(stdout.read_to_end(&mut ignored), status);
+            let mut sink = tokio::io::sink();
+            let (_, status) = tokio::join!(tokio::io::copy(&mut stdout, &mut sink), status);
             drop(secret_input);
             status
         },
@@ -418,28 +425,41 @@ pub(super) async fn open_agent_channel(
     }
 }
 
+const MAX_LIVE_FILE_BYTES: u64 = 16 * 1024 * 1024;
+const LIVE_FILE_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
 pub(super) async fn read_live_file(
     runtime: &K8sRuntime,
     container_id: &str,
     path: &str,
 ) -> Result<Option<Vec<u8>>, RuntimeError> {
-    let mut attached = runtime
-        .streaming_pods()
-        .exec(
+    let mut attached = tokio::time::timeout(
+        LIVE_FILE_READ_TIMEOUT,
+        runtime.streaming_pods().exec(
             container_id,
             vec!["cat", "--", path],
             &AttachParams::default().container("agent").stderr(false),
-        )
-        .await
-        .map_err(backend)?;
-    let mut stdout = attached
+        ),
+    )
+    .await
+    .map_err(|_| backend("k8s credential harvest exec timed out"))?
+    .map_err(backend)?;
+    let stdout = attached
         .stdout()
         .ok_or_else(|| backend("k8s credential harvest has no stdout"))?;
     let status = attached
         .take_status()
         .ok_or_else(|| backend("k8s credential harvest has no completion status"))?;
     let mut bytes = Vec::new();
-    let (read, status) = tokio::join!(stdout.read_to_end(&mut bytes), status);
+    let mut limited = stdout.take(MAX_LIVE_FILE_BYTES + 1);
+    let (read, status) = tokio::time::timeout(LIVE_FILE_READ_TIMEOUT, async {
+        tokio::join!(limited.read_to_end(&mut bytes), status)
+    })
+    .await
+    .map_err(|_| backend("k8s credential harvest read timed out"))?;
     read.map_err(backend)?;
+    if (bytes.len() as u64) > MAX_LIVE_FILE_BYTES {
+        return Err(backend("k8s live file exceeded 16 MiB safety cap"));
+    }
     k8s_live_file_result(status, bytes)
 }

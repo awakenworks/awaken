@@ -6,6 +6,7 @@ mod configuration;
 mod conversation;
 mod detached_tool;
 mod engine;
+pub mod events;
 mod ingress;
 pub mod model;
 mod outcome;
@@ -21,6 +22,9 @@ pub mod tools;
 pub use approval::{ApprovalError, ApprovalOptions};
 pub use awaken_agent_contract::agent::run::{EndCause, RunState};
 pub use awaken_agent_contract::fresh_process_id;
+pub use awaken_runtime_contract::agent_bindings::{
+    PromptCacheControl, ResponseFormat, RunBudget, scope_run_budget,
+};
 pub use awaken_runtime_contract::diagnostic::RuntimeErrorKind;
 pub use awaken_runtime_contract::execution::Error;
 /// The retry pacing a host composes into [`Runtime::with_retry_policy`]; the

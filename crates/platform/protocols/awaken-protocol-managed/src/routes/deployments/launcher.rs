@@ -170,6 +170,7 @@ impl DeploymentSessionLauncher for ManagedDeploymentSessionLauncher {
                 id: request.agent.id,
                 version: Some(agent_version.into()),
             })),
+            async_tools: None,
             budget: request
                 .budget_max_list_cost_minor
                 .map(crate::types::BudgetLimit::from_minor),

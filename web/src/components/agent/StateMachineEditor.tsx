@@ -3,7 +3,7 @@
 // @formal reason: prove their execution.
 import { text as uiText, useTranslationUpdates, RichText as UiText } from "../../i18n";
 import { Plus, X } from "@awaken/ui/icons";
-import { Button, Card } from "@awaken/ui";
+import { Button, Card, StatusPill } from "@awaken/ui/core";
 // Visual editor for the generic runtime State Machine DSL. The UI follows the
 // execution model: identify the instance, choose a trigger/guard, then configure
 // the state update and optional effect. Raw JSON remains the lossless escape hatch.
@@ -12,6 +12,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import StateDiagram from "./StateDiagram";
 import { SchemaForm } from "../ui";
+import AgentInlineAssist, { normalizeSingleFieldProposal, parseStateMachineMachines } from "./AgentInlineAssist";
 import {
   PRESETS,
   asSmConfig,
@@ -92,13 +93,62 @@ export default function StateMachineEditor({
             <Plus /> {preset.label}
           </Button>
         ))}
-        <Button variant="ghost" style={{ height: 28, marginLeft: "auto" }} onClick={onOpenSource}>
+        <Button variant="ghost" style={{ height: 28, marginInlineStart: "auto" }} onClick={onOpenSource}>
           {"{}"} {uiText("JSON")}
         </Button>
         <Button variant="ghost" style={{ height: 28 }} onClick={() => setTransitionsExpanded((expanded) => !expanded)}>
           {(transitionsExpanded ? uiText("Collapse transitions") : uiText("Expand transitions"))}
         </Button>
       </div>
+
+      <AgentInlineAssist<"state_machine">
+        kind="state_machine"
+        targetField="state_machine"
+        current={{ existing_machines: cfg.machines.map((machine) => machine.name), state_machine: JSON.stringify(cfg, null, 2) }}
+        values={{ state_machine: JSON.stringify(cfg, null, 2) }}
+        inlinePrompt={{
+          placeholder: uiText("Describe a workflow rule (e.g. Read file before writing it)"),
+          submitLabel: uiText("Generate"),
+          ariaLabel: uiText("Generate state machine rule"),
+        }}
+        normalizeProposal={(proposal) => normalizeSingleFieldProposal(proposal, "state_machine", uiText("State machine"), ["config", "dsl"])}
+        renderPreviewExtra={(proposal) => {
+          const patch = proposal.patches.find((item) => item.field === "state_machine");
+          const machines = patch ? parseStateMachineMachines(patch.after) : null;
+          if (!machines || machines.length === 0) return null;
+          return (
+            <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+              {machines.map((machine, idx) => (
+                <div
+                  key={`${machine.name}-${idx}`}
+                  style={{ background: "var(--surface)", borderRadius: 8, boxShadow: "inset 0 0 0 1px var(--line)", padding: 6 }}
+                >
+                  <div className="mut mono" style={{ fontSize: 11, marginBottom: 4 }}>{machine.name}</div>
+                  <StateDiagram machine={machine} />
+                </div>
+              ))}
+            </div>
+          );
+        }}
+        onApply={(applied) => {
+          if (!applied.state_machine) return;
+          const generated = parseStateMachineMachines(applied.state_machine);
+          if (!generated || generated.length === 0) return;
+          onChange({ ...cfg, machines: [...cfg.machines, ...generated.map((machine) => structuredClone(machine))] });
+        }}
+        onUndo={(previous) => {
+          if (!previous.state_machine) return;
+          try {
+            onChange(asSmConfig(JSON.parse(previous.state_machine)));
+          } catch {
+            // Keep current state-machine config if previous snapshot cannot be parsed.
+          }
+        }}
+        copilotContext={{
+          buildMessage: ({ error }) =>
+            `Help design a state_machine plugin rule for this Agent.${error ? ` Inline assist note: ${error}` : ""}`,
+        }}
+      />
 
       {cfg.machines.length === 0 && (
         <span className="mut" style={{ fontSize: 12 }}>
@@ -260,7 +310,7 @@ function TransitionRow({
       <summary style={{ cursor: "pointer", fontSize: 12 }}>
         <span className="mono">{kind}:{triggerText(transition.on) || "*"}</span>
         <span className="mut"> · {fromList(transition.from).join(", ")} → {transition.to}</span>
-        {transition.emit && <span className="ui-status-pill" style={{ marginLeft: 6 }}>{uiText("reminder")}</span>}
+        {transition.emit && <StatusPill tone="neutral" style={{ marginInlineStart: 6 }}>{uiText("reminder")}</StatusPill>}
       </summary>
       <div style={{ display: "flex", flexDirection: "column", gap: 7, marginTop: 8 }}>
       <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>

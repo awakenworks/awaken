@@ -209,35 +209,42 @@ impl<S: SessionMcpStates> DeferredStdio<S> {
             .await
             .map_err(unavailable)?;
         let process: Arc<dyn awaken_provisioning_contract::ProcessHandle> = Arc::from(process);
+        // Install an RAII process ownership guard immediately after spawn so
+        // if this future is cancelled (`tokio::select!`) or panics before
+        // `publish_connection` or `reap` finishes, Drop synchronously records
+        // the child on `projection.mcp_process` in `Draining` state for cleanup.
+        let mut spawned_guard = SpawnedMcpProcessGuard {
+            slots,
+            session_id: self.owner.generation.session_id().as_str().to_owned(),
+            allocation: self.owner.allocation.clone(),
+            process: Some(process.clone()),
+        };
         let result = match self.active(slots, |_| Ok(())) {
             Ok(()) => self.publish_connection(slots, &process, channel).await,
             Err(error) => Err(error),
         };
-        if result.is_err()
-            && let Err(cleanup) = self
-                .owner
-                .reaper
-                .reap(process.as_ref(), std::time::Duration::from_secs(5))
-                .await
-        {
-            // A concurrent drain waits for this activity, then rereads the
-            // exact allocation to recover a child whose cleanup did not settle.
-            let session = self.owner.generation.session_id();
-            slots
-                .modify_mcp(session.as_str(), |mcp| {
-                    if let Some(projection) = mcp
-                        .projections
-                        .iter_mut()
-                        .find(|p| Arc::ptr_eq(&p.drain, &self.owner.allocation))
-                    {
-                        projection.state = McpProjectionState::Draining;
-                        projection.mcp_process = Some(process.clone());
-                    }
-                })
-                .map_err(unavailable)?;
-            return Err(unavailable(cleanup));
+        if result.is_ok() {
+            spawned_guard.disarm();
+            return result;
         }
-        result
+        match self
+            .owner
+            .reaper
+            .reap(process.as_ref(), std::time::Duration::from_secs(5))
+            .await
+        {
+            Ok(_) => {
+                spawned_guard.disarm();
+                result
+            }
+            Err(cleanup) => {
+                // Leave `spawned_guard` armed (or let its Drop register the
+                // un-reaped child in `Draining` state) so a concurrent drain
+                // rereads the exact allocation and finishes cleanup.
+                drop(spawned_guard);
+                Err(unavailable(cleanup))
+            }
+        }
     }
 
     async fn publish_connection(
@@ -389,5 +396,247 @@ impl<S: SessionMcpStates> RawTool for DeferredStdioTool<S> {
         // The live tool still uses the revocable transport installed on the
         // canonical attachment, including its in-flight drain accounting.
         current.executable().invoke(call).await
+    }
+}
+
+/// RAII ownership guard for a freshly spawned sandbox stdio MCP process before
+/// `publish_connection` attaches it to the active projection or `reaper.reap`
+/// terminates it. Dropping while armed (for example during `tokio::select!`
+/// cancellation or task panic) synchronously records the process in `Draining`
+/// state so no orphan child process can leak.
+struct SpawnedMcpProcessGuard<'a, S: SessionMcpStates> {
+    slots: &'a S,
+    session_id: String,
+    allocation: Arc<tokio::sync::Mutex<()>>,
+    process: Option<Arc<dyn awaken_provisioning_contract::ProcessHandle>>,
+}
+
+impl<S: SessionMcpStates> SpawnedMcpProcessGuard<'_, S> {
+    fn disarm(&mut self) {
+        self.process = None;
+    }
+}
+
+impl<S: SessionMcpStates> Drop for SpawnedMcpProcessGuard<'_, S> {
+    fn drop(&mut self) {
+        let Some(process) = self.process.take() else {
+            return;
+        };
+        let _ = self.slots.modify_mcp(&self.session_id, |mcp| {
+            if let Some(projection) = mcp
+                .projections
+                .iter_mut()
+                .find(|p| Arc::ptr_eq(&p.drain, &self.allocation))
+                && projection.mcp_process.is_none()
+            {
+                projection.state = McpProjectionState::Draining;
+                projection.mcp_process = Some(process);
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod cancel_guard_tests {
+    use super::*;
+    use crate::mcp::McpError;
+    use crate::mcp_material::SessionMcpState;
+    use awaken_provisioning_contract::{ExitStatus, ProcessHandle, SandboxError, Signal};
+    use awaken_session_configuration_contract::mcp::{
+        McpGenerationRef, McpRealizationReceipt, StageMcpAttachment,
+    };
+
+    struct StubProcess;
+
+    #[async_trait::async_trait]
+    impl ProcessHandle for StubProcess {
+        fn id(&self) -> &str {
+            "stub-mcp-child"
+        }
+
+        async fn wait(&self) -> Result<ExitStatus, SandboxError> {
+            Ok(ExitStatus {
+                code: Some(0),
+                signaled: false,
+            })
+        }
+
+        async fn poll(&self) -> Result<Option<ExitStatus>, SandboxError> {
+            Ok(Some(ExitStatus {
+                code: Some(0),
+                signaled: false,
+            }))
+        }
+
+        async fn signal(&self, _signal: Signal) -> Result<(), SandboxError> {
+            Ok(())
+        }
+    }
+
+    struct StubSlots {
+        state: LeafLock<SessionMcpState>,
+    }
+
+    impl SessionMcpStates for StubSlots {
+        type Runtime = ();
+
+        fn read_mcp<R>(
+            &self,
+            _session_id: &str,
+            f: impl FnOnce(&SessionMcpState) -> R,
+        ) -> Result<Option<R>, McpError> {
+            Ok(Some(f(&self.state.lock())))
+        }
+
+        fn update_mcp<R>(
+            &self,
+            _session_id: &str,
+            f: impl FnOnce(&mut SessionMcpState) -> R,
+        ) -> Result<R, McpError> {
+            Ok(f(&mut self.state.lock()))
+        }
+
+        fn modify_mcp<R>(
+            &self,
+            _session_id: &str,
+            f: impl FnOnce(&mut SessionMcpState) -> R,
+        ) -> Result<Option<R>, McpError> {
+            Ok(Some(f(&mut self.state.lock())))
+        }
+
+        fn modify_mcp_with_root<R>(
+            &self,
+            _generation: &McpGenerationRef,
+            f: impl FnOnce(&mut SessionMcpState, Option<bool>) -> R,
+        ) -> Result<Option<R>, McpError> {
+            Ok(Some(f(&mut self.state.lock(), Some(true))))
+        }
+
+        fn modify_mcp_and_runtime<R>(
+            &self,
+            _session_id: &str,
+            f: impl FnOnce(&mut SessionMcpState, &mut Option<Self::Runtime>) -> R,
+        ) -> Result<Option<R>, McpError> {
+            let mut runtime = None;
+            Ok(Some(f(&mut self.state.lock(), &mut runtime)))
+        }
+
+        fn cancel_runtime(_: &Self::Runtime) {}
+
+        fn runtime_has_active_run(_: &Self::Runtime) -> bool {
+            false
+        }
+    }
+
+    fn projection_for(allocation: Arc<tokio::sync::Mutex<()>>) -> McpGenerationProjection {
+        let request = StageMcpAttachment {
+            workspace_id: "workspace".into(),
+            generation: crate::test_mcp::mcp_fence(
+                "sess-cancel",
+                "stdio",
+                1,
+                "runtime",
+                1,
+                u64::MAX,
+            ),
+            realization_id: "realization".into(),
+            stage_idempotency_key: "stage".into(),
+            name: "stdio".into(),
+            target: awaken_agent_contract::McpTarget::parse_http("https://example.com/mcp")
+                .unwrap(),
+            prompts_as_skills: false,
+            credential: None,
+            selected_plaintext_holder: None,
+        };
+        let receipt = McpRealizationReceipt {
+            generation: request.generation.clone(),
+            realization_id: request.realization_id.clone(),
+            selected_plaintext_holder: None,
+            actual_realization_kind: None,
+            receipt_fingerprint: request.fingerprint(),
+        };
+        McpGenerationProjection {
+            request,
+            receipt,
+            server: None,
+            native_wiring: None,
+            mcp_process: None,
+            platform_egress: None,
+            staging: None,
+            drain: allocation,
+            state: McpProjectionState::Active,
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelling_in_flight_stdio_handshake_registers_process_for_drain_cleanup() {
+        let allocation = Arc::new(tokio::sync::Mutex::new(()));
+        let slots = StubSlots {
+            state: LeafLock::new(SessionMcpState {
+                projections: vec![projection_for(allocation.clone())],
+                ..Default::default()
+            }),
+        };
+        let process: Arc<dyn ProcessHandle> = Arc::new(StubProcess);
+
+        // Simulate `tokio::select!` cancelling `connect_in_environment` while
+        // `publish_connection` is parked on an unresponsive MCP handshake.
+        let started = Arc::new(tokio::sync::Notify::new());
+        let handshake = {
+            let started = started.clone();
+            let allocation = allocation.clone();
+            let process = process.clone();
+            let slots = &slots;
+            async move {
+                let _guard = SpawnedMcpProcessGuard {
+                    slots,
+                    session_id: "sess-cancel".into(),
+                    allocation,
+                    process: Some(process),
+                };
+                started.notify_one();
+                std::future::pending::<()>().await;
+            }
+        };
+        tokio::select! {
+            () = handshake => unreachable!(),
+            () = started.notified() => {}
+        }
+
+        let state = slots.state.lock();
+        let projection = &state.projections[0];
+        assert_eq!(
+            projection.state,
+            McpProjectionState::Draining,
+            "cancelled handshake must mark projection Draining for cleanup"
+        );
+        assert!(
+            projection.mcp_process.is_some(),
+            "cancelled handshake must hand spawned child to projection.mcp_process"
+        );
+    }
+
+    #[test]
+    fn disarmed_stdio_guard_does_not_mark_projection_draining() {
+        let allocation = Arc::new(tokio::sync::Mutex::new(()));
+        let slots = StubSlots {
+            state: LeafLock::new(SessionMcpState {
+                projections: vec![projection_for(allocation.clone())],
+                ..Default::default()
+            }),
+        };
+        let process: Arc<dyn ProcessHandle> = Arc::new(StubProcess);
+        let mut guard = SpawnedMcpProcessGuard {
+            slots: &slots,
+            session_id: "sess-cancel".into(),
+            allocation,
+            process: Some(process),
+        };
+        guard.disarm();
+        drop(guard);
+
+        let state = slots.state.lock();
+        assert_eq!(state.projections[0].state, McpProjectionState::Active);
+        assert!(state.projections[0].mcp_process.is_none());
     }
 }

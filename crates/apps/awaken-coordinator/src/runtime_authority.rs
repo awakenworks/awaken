@@ -20,9 +20,6 @@ use awaken_agent_contract::agent::run::{Id as RunId, Record as RunRecord};
 use awaken_agent_contract::agent::state::Command as StateCommand;
 use awaken_agent_contract::agent::thread::Id as ThreadId;
 use awaken_agent_contract::stream::checkpoint::StreamCheckpointStore;
-use awaken_agent_contract::thread::commit::operation::{
-    CommitOperationAdmissionError, CommitReceipt,
-};
 use awaken_agent_contract::thread::read::lifecycle::{
     RunLifecycleCursor, RunLifecycleFeed, RunLifecycleFeedError, RunLifecyclePage,
 };
@@ -30,13 +27,13 @@ use awaken_agent_contract::thread::read::recovery::RunRecoverySource;
 use awaken_agent_contract::thread::read::transcript::{TranscriptPage, TranscriptPageRequest};
 use awaken_deployment_config::{CoordinatorStorage, DispatchBackend, StoreKind, Wake};
 use awaken_dispatch::AnyCoordinatorDispatch;
-use awaken_dispatch_contract::{ClaimedCommitCommand, ClaimedRunCommit, WakeSignal};
+use awaken_dispatch_contract::{ClaimedRunCommit, WakeSignal};
 use awaken_dispatch_erasure::{
     LocalCommit, LocalCommitAdapter, LocalCommitQueries, RuntimeAuthority, RuntimeAuthorityError,
 };
 use awaken_runtime_contract::runs::RunError;
 use awaken_store_fs::{FsCommitCoordinator, FsStreamCheckpointStore};
-use awaken_store_postgres::{PostgresCommitCoordinator, PostgresCommitFailure};
+use awaken_store_postgres::PostgresCommitCoordinator;
 use awaken_store_sqlite::SqliteCommitCoordinator;
 use awaken_sync::{InvariantLock, TryLockFailure};
 use tokio::runtime::{Handle, RuntimeFlavor};
@@ -63,23 +60,43 @@ pub(crate) struct DurableRuntimeAuthority {
     /// registry prunes idle handles so historic Threads do not accumulate
     /// in Coordinator memory after their Hosts are released.
     local_commits: Arc<LocalCommitInitialization>,
+    sqlite_commit_shards:
+        Arc<[tokio::sync::OnceCell<Arc<SqliteCommitShard>>; SQLITE_COMMIT_SHARD_COUNT]>,
 }
 
-/// Both the Dispatch fence and committed truth use the process's same pool.
-struct PostgresClaimedRunCommit {
-    pool: sqlx::PgPool,
-    commit: Arc<PostgresCommitCoordinator>,
+const SQLITE_COMMIT_SHARD_COUNT: usize = 8;
+
+struct SqliteCommitShard {
+    store: Arc<SqliteCommitCoordinator>,
+    commit: Arc<dyn LocalCommit>,
+}
+
+fn sqlite_commit_shard_index(thread: &str) -> usize {
+    // Deterministic FNV-1a 64-bit hash so a thread always maps to the same shard
+    // across restarts without creating one SQLite database file per Session.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in thread.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    (hash as usize) % SQLITE_COMMIT_SHARD_COUNT
+}
+
+fn sqlite_commit_shard_path(root: &std::path::Path, shard: usize) -> PathBuf {
+    root.join(format!("commit-shard-{shard:02}.db"))
 }
 
 mod nats_wake;
+mod postgres_batch;
 mod postgres_claimed;
 use nats_wake::{nats_wake_url, open_nats_wake};
+use postgres_batch::PostgresClaimedRunCommit;
 pub use postgres_claimed::{
     postgres_claimed_queries_source, postgres_claimed_recovery_source, postgres_claimed_run_commits,
 };
 
 fn bind_postgres_claimed_run_commits(
-    dispatch: &awaken_dispatch::PostgresDispatchStore,
+    dispatch: &awaken_dispatch_store::PostgresDispatchStore,
     commit: Arc<PostgresCommitCoordinator>,
 ) -> Result<Arc<PostgresClaimedRunCommit>, RuntimeAuthorityError> {
     let pool = dispatch.wake_pool();
@@ -88,116 +105,7 @@ fn bind_postgres_claimed_run_commits(
             "PostgreSQL claimed commits require the original Dispatch process pool",
         ));
     }
-    Ok(Arc::new(PostgresClaimedRunCommit { pool, commit }))
-}
-
-#[async_trait::async_trait]
-impl ClaimedRunCommit<RunError> for PostgresClaimedRunCommit {
-    async fn commit_operation(
-        &self,
-        command: ClaimedCommitCommand,
-    ) -> Result<CommitReceipt, RunError> {
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .map_err(|error| RunError::unavailable(error.to_string()))?;
-        let observation = awaken_dispatch::lock_running_claim_for_commit(&mut tx, &command.claim)
-            .await
-            .map_err(|error| RunError::internal(error.to_string()))?
-            .ok_or_else(|| {
-                RunError::bad_request_classified(
-                    awaken_dispatch_contract::COMMIT_FENCED,
-                    "run claim is stale",
-                )
-            })?;
-        awaken_dispatch_erasure::validate_claimed_operation(&observation.request, &command)?;
-        let mut archive = None;
-        let request = &observation.request;
-        let first = command.operation.operation_id.ordinal == 0;
-        if (first || request.session_thread_id.is_some())
-            && let Some(scope) = request.execution_scope.as_ref()
-        {
-            let session = &request.session_thread_id().0;
-            if awaken_session_store::lock_session_for_run_archive(
-                &mut tx,
-                scope.0.as_str(),
-                session,
-            )
-            .await
-            .map_err(|error| RunError::unavailable(error.to_string()))?
-            {
-                let admitted_revision = if let Some(epoch) = request.session_activity_epoch {
-                    awaken_session_store::session_activity_revision(
-                        &mut tx,
-                        scope.0.as_str(),
-                        session,
-                        &request.thread_id().0,
-                        &request.run_id().0,
-                        awaken_session_types::SessionRevision(epoch),
-                    )
-                    .await
-                    .map_err(|error| RunError::unavailable(error.to_string()))?
-                } else {
-                    None
-                };
-                let projection = request
-                    .session_runtime
-                    .as_ref()
-                    .map(|runtime| {
-                        awaken_agent_contract::content_fingerprint(&runtime.projection_json)
-                    })
-                    .transpose()
-                    .map_err(|error| RunError::internal(error.to_string()))?;
-                let session_context = request.session_thread_id.as_ref().map(|_| serde_json::json!({
-                    "activity_epoch": request.session_activity_epoch,
-                    "admitted_session_revision": admitted_revision,
-                    "resource_revision": request.session_resources.as_ref().map(|r| r.resource_revision),
-                    "runtime_projection_fingerprint": projection,
-                    "agent_publication_fingerprint": request.activation.snapshot.fingerprint.0,
-                }));
-                archive = Some(awaken_store_postgres::RunArchive {
-                    scope_id: scope.0.as_str().to_owned(),
-                    session_id: session.clone(),
-                    activation: first
-                        .then(|| {
-                            serde_json::to_value(
-                                awaken_dispatch_contract::run_dispatch::ArchivedRunActivation::from(
-                                    request,
-                                ),
-                            )
-                        })
-                        .transpose()
-                        .map_err(|error| RunError::internal(error.to_string()))?,
-                    session_context,
-                });
-            }
-        }
-        self.commit
-            .commit_operation_in_transaction(tx, command.operation, archive)
-            .await
-            .map_err(|error| {
-                use awaken_dispatch_contract::{
-                    COMMIT_CONFLICT, COMMIT_IDENTITY_MISMATCH, COMMIT_OUTCOME_UNKNOWN,
-                };
-                match error {
-                    PostgresCommitFailure::Admission(
-                        CommitOperationAdmissionError::ThreadVersionConflict { .. }
-                        | CommitOperationAdmissionError::OrdinalConflict { .. },
-                    ) => RunError::conflict_classified(COMMIT_CONFLICT, error.to_string()),
-                    PostgresCommitFailure::Admission(_) => RunError::bad_request_classified(
-                        COMMIT_IDENTITY_MISMATCH,
-                        error.to_string(),
-                    ),
-                    PostgresCommitFailure::OutcomeUnknown(_) => {
-                        RunError::unavailable_classified(COMMIT_OUTCOME_UNKNOWN, error.to_string())
-                    }
-                    PostgresCommitFailure::Rejected(error) => {
-                        awaken_dispatch_erasure::claimed_store_run_error(error)
-                    }
-                }
-            })
-    }
+    Ok(Arc::new(PostgresClaimedRunCommit::new(pool, commit)))
 }
 
 const MAX_CONCURRENT_LOCAL_COMMIT_INITIALIZATIONS: usize = 8;
@@ -307,6 +215,10 @@ impl LocalCommitSlots {
 /// the database driver's tasks can continue. Calling a synchronous port from a
 /// current-thread runtime cannot make progress safely and therefore fails fast
 /// instead of deadlocking. Outside Tokio, a short-lived thread enters `handle`.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "synchronous authority bridge guarded to multi-thread runtimes or off-runtime threads"
+)]
 fn block_on_ambient_runtime<T, F, Fut>(handle: &Handle, make: F) -> T
 where
     F: FnOnce() -> Fut + Send + 'static,
@@ -445,7 +357,7 @@ impl DurableRuntimeAuthority {
         let dispatch = Arc::new(match dispatch {
             SelectedDispatch::Other(store) => store,
             SelectedDispatch::Postgres(store) => {
-                awaken_dispatch::erase_postgres_dispatch_store(store)
+                awaken_dispatch_store::erase_postgres_dispatch_store(store)
             }
         });
         Ok(Arc::new(Self {
@@ -459,6 +371,7 @@ impl DurableRuntimeAuthority {
             local_commits: Arc::new(LocalCommitInitialization::new(
                 MAX_CONCURRENT_LOCAL_COMMIT_INITIALIZATIONS,
             )),
+            sqlite_commit_shards: Arc::new(std::array::from_fn(|_| tokio::sync::OnceCell::new())),
         }))
     }
 }
@@ -481,7 +394,7 @@ pub(crate) async fn migrate_with_pool(
 ) -> Result<(), String> {
     let components = super::postgres_pools::postgres_components(storage);
     if components.dispatch {
-        awaken_dispatch::with_postgres_dispatch_pool(pool.clone()).await?;
+        awaken_dispatch_store::with_postgres_dispatch_pool(pool.clone()).await?;
     }
     if components.commit {
         PostgresCommitCoordinator::with_pool(pool)
@@ -493,7 +406,7 @@ pub(crate) async fn migrate_with_pool(
 
 enum SelectedDispatch {
     Other(AnyCoordinatorDispatch),
-    Postgres(awaken_dispatch::PostgresDispatchStore),
+    Postgres(awaken_dispatch_store::PostgresDispatchStore),
 }
 
 async fn open_dispatch(
@@ -512,12 +425,13 @@ async fn open_dispatch(
                     .to_owned()
             })?;
             std::fs::create_dir_all(root).map_err(|error| error.to_string())?;
-            let store = awaken_dispatch::open_sqlite_dispatch_store(
+            let store = awaken_dispatch_store::open_sqlite_dispatch_store(
                 &root.join("dispatch.db").to_string_lossy(),
                 clock,
             )
             .await?;
-            Ok((SelectedDispatch::Other(store), None))
+            let wake: Arc<dyn WakeSignal> = Arc::new(awaken_dispatch::LocalWakeSignal::new());
+            Ok((SelectedDispatch::Other(store), Some(wake)))
         }
         DispatchBackend::Postgres => {
             let pool = postgres_pool.ok_or_else(|| {
@@ -531,16 +445,16 @@ async fn open_dispatch(
             }
             let store = match schema {
                 SchemaAccess::Migrate => {
-                    awaken_dispatch::PostgresDispatchStore::with_pool(pool).await
+                    awaken_dispatch_store::PostgresDispatchStore::with_pool(pool).await
                 }
                 SchemaAccess::Verify => {
-                    awaken_dispatch::PostgresDispatchStore::with_existing_pool(pool).await
+                    awaken_dispatch_store::PostgresDispatchStore::with_existing_pool(pool).await
                 }
             }
             .map_err(|error| error.to_string())?;
             let wake = match storage.wake {
                 Wake::None => None,
-                Wake::PgNotify => Some(Arc::new(awaken_dispatch::PgNotifyWake::new(
+                Wake::PgNotify => Some(Arc::new(awaken_dispatch_store::PgNotifyWake::new(
                     store.wake_pool(),
                     &storage.wake_channel,
                 )) as Arc<dyn WakeSignal>),
@@ -607,11 +521,10 @@ impl RuntimeAuthority for DurableRuntimeAuthority {
                     })
                     .await
             }
-            StoreKind::Fs | StoreKind::Sqlite => {
+            StoreKind::Fs => {
                 let path = self
                     .commit_path(thread)
                     .map_err(RuntimeAuthorityError::misconfigured)?;
-                let store = self.commit.store;
                 let clock = self.clock.clone();
                 self.local_commits
                     .open(thread.to_owned(), move || async move {
@@ -620,8 +533,25 @@ impl RuntimeAuthority for DurableRuntimeAuthority {
                                 RuntimeAuthorityError::unavailable(error.to_string())
                             })?;
                         }
-                        match store {
-                            StoreKind::Fs => FsCommitCoordinator::open(&path, clock)
+                        FsCommitCoordinator::open(&path, clock)
+                            .await
+                            .map(|commit| {
+                                Arc::new(LocalCommitAdapter::projected(commit))
+                                    as Arc<dyn LocalCommit>
+                            })
+                            .map_err(|error| RuntimeAuthorityError::unavailable(error.to_string()))
+                    })
+                    .await
+            }
+            StoreKind::Sqlite => {
+                let legacy_path = self
+                    .commit_path(thread)
+                    .map_err(RuntimeAuthorityError::misconfigured)?;
+                if tokio::fs::try_exists(&legacy_path).await.unwrap_or(false) {
+                    return self
+                        .local_commits
+                        .open(thread.to_owned(), move || async move {
+                            SqliteCommitCoordinator::open(&legacy_path.to_string_lossy())
                                 .await
                                 .map(|commit| {
                                     Arc::new(LocalCommitAdapter::projected(commit))
@@ -629,22 +559,14 @@ impl RuntimeAuthority for DurableRuntimeAuthority {
                                 })
                                 .map_err(|error| {
                                     RuntimeAuthorityError::unavailable(error.to_string())
-                                }),
-                            StoreKind::Sqlite => {
-                                SqliteCommitCoordinator::open(&path.to_string_lossy())
-                                    .await
-                                    .map(|commit| {
-                                        Arc::new(LocalCommitAdapter::projected(commit))
-                                            as Arc<dyn LocalCommit>
-                                    })
-                                    .map_err(|error| {
-                                        RuntimeAuthorityError::unavailable(error.to_string())
-                                    })
-                            }
-                            StoreKind::Postgres => unreachable!("handled above"),
-                        }
-                    })
-                    .await
+                                })
+                        })
+                        .await;
+                }
+                let shard = self
+                    .open_sqlite_shard(sqlite_commit_shard_index(thread))
+                    .await?;
+                Ok(shard.commit.clone())
             }
         }
     }
@@ -701,7 +623,7 @@ impl RuntimeAuthority for DurableRuntimeAuthority {
                 .authoritative_thread_exists(&ThreadId(thread.to_owned()))
                 .await
                 .map_err(|error| RuntimeAuthorityError::unavailable(error.to_string())),
-            StoreKind::Fs | StoreKind::Sqlite => {
+            StoreKind::Fs => {
                 let path = self
                     .commit_path(thread)
                     .map_err(RuntimeAuthorityError::misconfigured)?;
@@ -710,6 +632,41 @@ impl RuntimeAuthority for DurableRuntimeAuthority {
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
                     Err(error) => Err(RuntimeAuthorityError::unavailable(format!(
                         "inspect durable thread authority: {error}"
+                    ))),
+                }
+            }
+            StoreKind::Sqlite => {
+                let legacy_path = self
+                    .commit_path(thread)
+                    .map_err(RuntimeAuthorityError::misconfigured)?;
+                match tokio::fs::metadata(&legacy_path).await {
+                    Ok(_) => return Ok(true),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        return Err(RuntimeAuthorityError::unavailable(format!(
+                            "inspect durable thread authority: {error}"
+                        )));
+                    }
+                }
+                let shard_idx = sqlite_commit_shard_index(thread);
+                let thread_id = ThreadId(thread.to_owned());
+                if let Some(shard) = self.sqlite_commit_shards[shard_idx].get() {
+                    return Ok(shard.store.has_thread(&thread_id));
+                }
+                let root = self.commit.storage_dir.as_deref().ok_or_else(|| {
+                    RuntimeAuthorityError::misconfigured(
+                        "local commit authority requires runtime.storage_dir",
+                    )
+                })?;
+                let shard_path = sqlite_commit_shard_path(root, shard_idx);
+                match tokio::fs::metadata(&shard_path).await {
+                    Ok(_) => {
+                        let shard = self.open_sqlite_shard(shard_idx).await?;
+                        Ok(shard.store.has_thread(&thread_id))
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                    Err(error) => Err(RuntimeAuthorityError::unavailable(format!(
+                        "inspect durable thread shard authority: {error}"
                     ))),
                 }
             }
@@ -798,6 +755,38 @@ impl DurableRuntimeAuthority {
             .as_deref()
             .ok_or_else(|| "local commit authority requires runtime.storage_dir".to_owned())?;
         Ok(thread_commit_path(self.commit.store, root, thread))
+    }
+
+    async fn open_sqlite_shard(
+        &self,
+        shard: usize,
+    ) -> Result<Arc<SqliteCommitShard>, RuntimeAuthorityError> {
+        let root = self
+            .commit
+            .storage_dir
+            .as_deref()
+            .ok_or_else(|| {
+                RuntimeAuthorityError::misconfigured(
+                    "local commit authority requires runtime.storage_dir",
+                )
+            })?
+            .to_path_buf();
+        self.sqlite_commit_shards[shard]
+            .get_or_try_init(|| async move {
+                std::fs::create_dir_all(&root)
+                    .map_err(|error| RuntimeAuthorityError::unavailable(error.to_string()))?;
+                let path = sqlite_commit_shard_path(&root, shard);
+                let store = Arc::new(
+                    SqliteCommitCoordinator::open(&path.to_string_lossy())
+                        .await
+                        .map_err(|error| RuntimeAuthorityError::unavailable(error.to_string()))?,
+                );
+                let commit: Arc<dyn LocalCommit> =
+                    Arc::new(LocalCommitAdapter::projected_shared(store.clone()));
+                Ok(Arc::new(SqliteCommitShard { store, commit }))
+            })
+            .await
+            .cloned()
     }
 }
 
@@ -1087,7 +1076,13 @@ pub(crate) mod tests {
             .await
             .expect("A2 checkpoint");
         assert!(root.path().join("dispatch.db").exists(), "A2 dispatch");
-        assert!(root.path().join("a_2fb.db").exists(), "A2 commit");
+        let expected_shard =
+            sqlite_commit_shard_path(root.path(), sqlite_commit_shard_index("a/b"));
+        assert!(expected_shard.exists(), "A2 sharded commit db");
+        assert!(
+            !root.path().join("a_2fb.db").exists(),
+            "A2 new threads must not proliferate per-thread .db files"
+        );
 
         for wake in [Wake::PgNotify, Wake::Nats] {
             let incompatible = CoordinatorStorage {
@@ -1161,7 +1156,16 @@ pub(crate) mod tests {
             let right = right.expect(rule);
             assert!(Arc::ptr_eq(&left, &right), "{rule}/E1");
 
-            let child = authority.open_commit("child").await.expect("H3");
+            let other_thread = if backend == StoreKind::Sqlite {
+                let parent_shard = sqlite_commit_shard_index("parent");
+                (0..32)
+                    .map(|i| format!("child-{i}"))
+                    .find(|t| sqlite_commit_shard_index(t) != parent_shard)
+                    .expect("distinct shard thread")
+            } else {
+                "child".to_owned()
+            };
+            let child = authority.open_commit(&other_thread).await.expect("H3");
             assert!(!Arc::ptr_eq(&left, &child), "H3/E2: {backend:?}");
             // H4 real path collision => fail without cached broken authority;
             // H5 repair the filesystem => one successful retry. The nested
@@ -1491,15 +1495,408 @@ mod ambient_runtime_bridge_tests {
         }));
         assert!(result.is_err(), "D3");
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn sqlite_commit_sharding_bounds_file_count_and_preserves_legacy_fallback() {
+        use super::{
+            DurableRuntimeAuthority, SQLITE_COMMIT_SHARD_COUNT, SchemaAccess,
+            SqliteCommitCoordinator, StoreKind, ThreadId, thread_commit_path,
+        };
+        use awaken_agent_contract::agent::message::{Id as MessageId, Message, Role};
+        use awaken_agent_contract::agent::run::Id as RunId;
+        use awaken_agent_contract::thread::commit::staged::{RunDisposition, ThreadCommit};
+        use awaken_deployment_config::{CoordinatorStorage, DispatchBackend, Wake};
+        use awaken_dispatch_erasure::RuntimeAuthority as _;
+        use std::num::NonZeroU32;
+        use std::sync::Arc;
+
+        let root = tempfile::tempdir().expect("tempdir");
+        // Seed a legacy per-thread SQLite database before opening the authority.
+        let legacy_thread = "legacy-session-01";
+        let legacy_path = thread_commit_path(StoreKind::Sqlite, root.path(), legacy_thread);
+        let legacy_store = SqliteCommitCoordinator::open(&legacy_path.to_string_lossy())
+            .await
+            .expect("open legacy per-thread db");
+        legacy_store.close().await;
+
+        let storage = CoordinatorStorage {
+            storage_dir: Some(root.path().to_path_buf()),
+            store: StoreKind::Sqlite,
+            dispatch_backend: DispatchBackend::Sqlite,
+            wake: Wake::None,
+            wake_channel: "awaken_dispatch_wake".to_owned(),
+            nats_url: None,
+            database_url: None,
+            postgres_max_connections: NonZeroU32::new(8).unwrap(),
+            postgres_min_connections: 0,
+        };
+        let authority = DurableRuntimeAuthority::open(
+            &storage,
+            SchemaAccess::Migrate,
+            awaken_time::system_clock(),
+        )
+        .await
+        .expect("open authority");
+
+        assert!(
+            authority
+                .durable_thread_exists(legacy_thread)
+                .await
+                .expect("legacy exists"),
+            "pre-existing legacy per-thread file must remain discoverable"
+        );
+        authority
+            .open_commit(legacy_thread)
+            .await
+            .expect("open legacy commit");
+
+        // Open and commit 32 distinct threads concurrently across the fixed shard set.
+        let started = std::time::Instant::now();
+        let mut handles = Vec::new();
+        for idx in 0..32_usize {
+            let auth = Arc::clone(&authority);
+            handles.push(tokio::spawn(async move {
+                let tid = format!("sharded-session-{idx:02}");
+                assert!(
+                    !auth
+                        .durable_thread_exists(&tid)
+                        .await
+                        .expect("probe before"),
+                    "uncommitted thread must not exist before first commit"
+                );
+                let commit = auth.open_commit(&tid).await.expect("open sharded commit");
+                let run_id = RunId(format!("run-{idx:02}"));
+                let record = commit
+                    .commit(ThreadCommit {
+                        thread_id: ThreadId(tid.clone()),
+                        run: RunDisposition::running(run_id.clone()),
+                        messages: vec![Message::text(
+                            MessageId(format!("msg-{idx:02}")),
+                            Role::User,
+                            format!("hello-{idx}"),
+                        )],
+                        state: Vec::new(),
+                        events: Vec::new(),
+                    })
+                    .await
+                    .expect("sharded commit must succeed with zero SQLITE_BUSY");
+                assert!(record.sequence >= 1);
+                let snapshot = commit
+                    .recovery_snapshot(&ThreadId(tid.clone()), &run_id)
+                    .await
+                    .expect("WAL read snapshot must succeed concurrently");
+                assert_eq!(snapshot.messages.len(), 1);
+                assert!(
+                    auth.durable_thread_exists(&tid).await.expect("probe after"),
+                    "committed thread must be reported durable"
+                );
+            }));
+        }
+        for handle in handles {
+            handle.await.expect("concurrent sharded commit task");
+        }
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "32 concurrent sharded SQLite commits + recovery snapshots took too long: {elapsed:?}"
+        );
+
+        let shard_files: Vec<_> = std::fs::read_dir(root.path())
+            .expect("read_dir")
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with("commit-shard-") && name.ends_with(".db"))
+            .collect();
+        assert!(
+            !shard_files.is_empty() && shard_files.len() <= SQLITE_COMMIT_SHARD_COUNT,
+            "32 sessions must map into at most {SQLITE_COMMIT_SHARD_COUNT} shard files, got {shard_files:?}"
+        );
+        assert!(
+            !root.path().join("sharded_2dsession_2d00.db").exists(),
+            "new sessions must not create per-session .db files"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn multi_engine_conformance_cas_idempotency_and_isolation() {
+        use super::{
+            DurableRuntimeAuthority, LocalCommitAdapter, SchemaAccess, StoreKind, ThreadId,
+        };
+        use awaken_agent_contract::agent::message::{Id as MessageId, Message, Role};
+        use awaken_agent_contract::agent::run::Id as RunId;
+        use awaken_agent_contract::thread::commit::operation::{
+            CommitOperation, CommitOperationId, commit_payload_hash,
+        };
+        use awaken_agent_contract::thread::commit::staged::{RunDisposition, ThreadCommit};
+        use awaken_deployment_config::{CoordinatorStorage, DispatchBackend, Wake};
+        use awaken_dispatch_erasure::{LocalCommit, RuntimeAuthority as _};
+        use std::num::NonZeroU32;
+        use std::sync::Arc;
+
+        async fn verify_engine(
+            label: &str,
+            commit_a: Arc<dyn LocalCommit>,
+            commit_b: Arc<dyn LocalCommit>,
+        ) {
+            let thread_a = ThreadId(format!("{label}-thread-a"));
+            let thread_b = ThreadId(format!("{label}-thread-b"));
+            let run_a1 = RunId(format!("{label}-run-a1"));
+            let run_a2 = RunId(format!("{label}-run-a2"));
+            let run_b1 = RunId(format!("{label}-run-b1"));
+
+            let make_op = |tid: &ThreadId, rid: &RunId, ordinal: u64, ver: u64, text: &str| {
+                let commit = ThreadCommit {
+                    thread_id: tid.clone(),
+                    run: RunDisposition::running(rid.clone()),
+                    messages: vec![Message::text(
+                        MessageId(format!("{}-{ordinal}-{ver}", rid.0)),
+                        Role::User,
+                        text.to_owned(),
+                    )],
+                    state: Vec::new(),
+                    events: Vec::new(),
+                };
+                let payload_hash = commit_payload_hash(&commit).expect("hash");
+                CommitOperation {
+                    operation_id: CommitOperationId::new(rid.clone(), ordinal),
+                    expected_thread_version: ver,
+                    payload_hash,
+                    commit,
+                }
+            };
+
+            // 1. First commit succeeds at expected_thread_version = 0
+            let op0 = make_op(&thread_a, &run_a1, 0, 0, "first");
+            let r0 = commit_a
+                .commit_operation(op0.clone())
+                .await
+                .unwrap_or_else(|e| panic!("{label}: initial commit failed: {e}"));
+            assert!(
+                !r0.duplicate,
+                "{label}: initial commit must not be duplicate"
+            );
+            assert_eq!(r0.thread_version, 1, "{label}: version must advance to 1");
+
+            // 2. Exact operation replay is idempotent (returns identical sequence & duplicate=true)
+            let r0_replay = commit_a
+                .commit_operation(op0)
+                .await
+                .unwrap_or_else(|e| panic!("{label}: replay failed: {e}"));
+            assert!(
+                r0_replay.duplicate,
+                "{label}: exact retry must report duplicate=true"
+            );
+            assert_eq!(
+                r0_replay.commit_sequence, r0.commit_sequence,
+                "{label}: replay sequence"
+            );
+
+            // 3. Stale CAS expected_thread_version=0 for a different operation must be rejected
+            let stale = make_op(&thread_a, &run_a2, 0, 0, "stale-cas");
+            assert!(
+                commit_a.commit_operation(stale).await.is_err(),
+                "{label}: stale CAS expected_thread_version must be rejected"
+            );
+
+            // 4. Independent thread B commits at version 0 with strict isolation
+            let op_b = make_op(&thread_b, &run_b1, 0, 0, "thread-b-msg");
+            let rb = commit_b
+                .commit_operation(op_b)
+                .await
+                .unwrap_or_else(|e| panic!("{label}: independent thread B failed: {e}"));
+            assert_eq!(rb.thread_version, 1, "{label}: thread B version");
+
+            let snap_a = commit_a
+                .recovery_snapshot(&thread_a, &run_a1)
+                .await
+                .unwrap_or_else(|e| panic!("{label}: snap_a failed: {e}"));
+            let snap_b = commit_b
+                .recovery_snapshot(&thread_b, &run_b1)
+                .await
+                .unwrap_or_else(|e| panic!("{label}: snap_b failed: {e}"));
+            assert_eq!(snap_a.messages.len(), 1, "{label}: thread A isolation");
+            assert_eq!(snap_b.messages.len(), 1, "{label}: thread B isolation");
+        }
+
+        // Engine 1: In-Memory (awaken-store-inmem)
+        let inmem = Arc::new(awaken_store_inmem::MemoryCommitCoordinator::new(
+            awaken_time::system_clock(),
+        ));
+        let inmem_commit: Arc<dyn LocalCommit> =
+            Arc::new(LocalCommitAdapter::projected_shared(inmem));
+        verify_engine("inmem", inmem_commit.clone(), inmem_commit).await;
+
+        // Engine 2: Local Filesystem append-log (StoreKind::Fs)
+        let fs_dir = tempfile::tempdir().expect("fs tempdir");
+        let fs_auth = DurableRuntimeAuthority::open(
+            &CoordinatorStorage {
+                storage_dir: Some(fs_dir.path().to_path_buf()),
+                store: StoreKind::Fs,
+                dispatch_backend: DispatchBackend::Sqlite,
+                wake: Wake::None,
+                wake_channel: "awaken_dispatch_wake".to_owned(),
+                nats_url: None,
+                database_url: None,
+                postgres_max_connections: NonZeroU32::new(8).unwrap(),
+                postgres_min_connections: 0,
+            },
+            SchemaAccess::Migrate,
+            awaken_time::system_clock(),
+        )
+        .await
+        .expect("open fs authority");
+        let fs_a = fs_auth.open_commit("fs-thread-a").await.expect("fs a");
+        let fs_b = fs_auth.open_commit("fs-thread-b").await.expect("fs b");
+        verify_engine("fs", fs_a, fs_b).await;
+
+        // Engine 3: Sharded SQLite WAL with R/W separation (StoreKind::Sqlite)
+        let sq_dir = tempfile::tempdir().expect("sqlite tempdir");
+        let sq_auth = DurableRuntimeAuthority::open(
+            &CoordinatorStorage {
+                storage_dir: Some(sq_dir.path().to_path_buf()),
+                store: StoreKind::Sqlite,
+                dispatch_backend: DispatchBackend::Sqlite,
+                wake: Wake::None,
+                wake_channel: "awaken_dispatch_wake".to_owned(),
+                nats_url: None,
+                database_url: None,
+                postgres_max_connections: NonZeroU32::new(8).unwrap(),
+                postgres_min_connections: 0,
+            },
+            SchemaAccess::Migrate,
+            awaken_time::system_clock(),
+        )
+        .await
+        .expect("open sqlite authority");
+        let sq_a = sq_auth.open_commit("sqlite-thread-a").await.expect("sq a");
+        let sq_b = sq_auth.open_commit("sqlite-thread-b").await.expect("sq b");
+        verify_engine("sqlite", sq_a, sq_b).await;
+
+        // Engine 4: PostgreSQL (runs automatically whenever a Postgres test fixture URL is configured)
+        if let Some(pg_url) = awaken_reliability_testkit::postgres_fixture_url() {
+            let pg_auth = DurableRuntimeAuthority::open(
+                &CoordinatorStorage {
+                    storage_dir: None,
+                    store: StoreKind::Postgres,
+                    dispatch_backend: DispatchBackend::Postgres,
+                    wake: Wake::PgNotify,
+                    wake_channel: "awaken_dispatch_wake".to_owned(),
+                    nats_url: None,
+                    database_url: Some(pg_url),
+                    postgres_max_connections: NonZeroU32::new(8).unwrap(),
+                    postgres_min_connections: 0,
+                },
+                SchemaAccess::Migrate,
+                awaken_time::system_clock(),
+            )
+            .await
+            .expect("open postgres authority");
+            let suffix = uuid::Uuid::now_v7().to_string();
+            let pg_a = pg_auth
+                .open_commit(&format!("pg-{suffix}-thread-a"))
+                .await
+                .expect("pg a");
+            let pg_b = pg_auth
+                .open_commit(&format!("pg-{suffix}-thread-b"))
+                .await
+                .expect("pg b");
+            verify_engine(&format!("pg-{suffix}"), pg_a, pg_b).await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn multi_engine_restart_durability_across_sqlite_shards_and_fs() {
+        use super::{DurableRuntimeAuthority, SchemaAccess, StoreKind, ThreadId};
+        use awaken_agent_contract::agent::message::{Id as MessageId, Message, Role};
+        use awaken_agent_contract::agent::run::Id as RunId;
+        use awaken_agent_contract::thread::commit::staged::{RunDisposition, ThreadCommit};
+        use awaken_deployment_config::{CoordinatorStorage, DispatchBackend, Wake};
+        use awaken_dispatch_erasure::RuntimeAuthority as _;
+        use std::num::NonZeroU32;
+        use std::sync::Arc;
+
+        for (label, store_kind) in [
+            ("sqlite-sharded", StoreKind::Sqlite),
+            ("fs-append", StoreKind::Fs),
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let storage = CoordinatorStorage {
+                storage_dir: Some(dir.path().to_path_buf()),
+                store: store_kind,
+                dispatch_backend: DispatchBackend::Sqlite,
+                wake: Wake::None,
+                wake_channel: "awaken_dispatch_wake".to_owned(),
+                nats_url: None,
+                database_url: None,
+                postgres_max_connections: NonZeroU32::new(8).unwrap(),
+                postgres_min_connections: 0,
+            };
+
+            // Phase 1: commit 16 concurrent threads, then drop authority abruptly (restart)
+            {
+                let auth = DurableRuntimeAuthority::open(
+                    &storage,
+                    SchemaAccess::Migrate,
+                    awaken_time::system_clock(),
+                )
+                .await
+                .expect("open before restart");
+                let mut tasks = Vec::new();
+                for idx in 0..16_usize {
+                    let a = Arc::clone(&auth);
+                    tasks.push(tokio::spawn(async move {
+                        let tid = format!("dur-{idx:02}");
+                        let rid = RunId(format!("run-{idx:02}"));
+                        let c = a.open_commit(&tid).await.expect("open commit");
+                        c.commit(ThreadCommit {
+                            thread_id: ThreadId(tid),
+                            run: RunDisposition::running(rid),
+                            messages: vec![Message::text(
+                                MessageId(format!("m-{idx:02}")),
+                                Role::User,
+                                format!("payload-{idx}"),
+                            )],
+                            state: Vec::new(),
+                            events: Vec::new(),
+                        })
+                        .await
+                        .expect("commit");
+                    }));
+                }
+                for t in tasks {
+                    t.await.expect("join commit");
+                }
+            }
+
+            // Phase 2: reopen brand-new authority on exact same storage_dir -> 16/16 intact!
+            let reopened = DurableRuntimeAuthority::open(
+                &storage,
+                SchemaAccess::Migrate,
+                awaken_time::system_clock(),
+            )
+            .await
+            .expect("reopen after restart");
+            for idx in 0..16_usize {
+                let tid = format!("dur-{idx:02}");
+                let rid = RunId(format!("run-{idx:02}"));
+                assert!(
+                    reopened
+                        .durable_thread_exists(&tid)
+                        .await
+                        .expect("exists after restart"),
+                    "{label}: thread {tid} must survive restart"
+                );
+                let c = reopened.open_commit(&tid).await.expect("reopen commit");
+                let snap = c
+                    .recovery_snapshot(&ThreadId(tid.clone()), &rid)
+                    .await
+                    .expect("recover snapshot");
+                assert_eq!(
+                    snap.messages.len(),
+                    1,
+                    "{label}: thread {tid} message count after restart"
+                );
+            }
+        }
+    }
 }
-
-mod object;
-pub(crate) use object::ObjectRuntimeAuthority;
-
-#[cfg(test)]
-#[path = "runtime_authority_object_tests.rs"]
-mod object_tests;
-
-#[cfg(test)]
-#[path = "runtime_authority/tests/session_identity.rs"]
-mod session_identity_tests;

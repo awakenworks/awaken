@@ -145,6 +145,7 @@ impl ManagedState {
         // every immutable anchor against a snapshot of the issued prefix, then
         // replace the cache once. A late/malformed fact must fail closed without
         // erasing receipts and cursors that callers already observed.
+        let withheld_update_barrier = index.first_withheld_session_update_position();
         let original_events = record.events.clone();
         let mut durable = Vec::new();
         for mut event in original_events.iter().cloned() {
@@ -158,6 +159,9 @@ impl ManagedState {
                         event.type_str(),
                     )))
                 })?;
+                if withheld_update_barrier.is_some_and(|barrier| order >= barrier) {
+                    continue;
+                }
                 event.processed_at = event.processed_at.or_else(|| {
                     order
                         .processed_at_unix_ms

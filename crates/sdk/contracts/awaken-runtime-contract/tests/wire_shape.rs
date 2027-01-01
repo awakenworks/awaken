@@ -443,9 +443,19 @@ fn boundary_enum_tags_are_exhaustively_pinned() {
         serde_json::to_value(Failure::Inference {
             code: "rate_limited".into(),
             message: "429".into(),
+            retry_after_secs: None,
         })
         .unwrap(),
         json!({ "Inference": { "code": "rate_limited", "message": "429" } })
+    );
+    assert_eq!(
+        serde_json::to_value(Failure::Inference {
+            code: "usage_limit".into(),
+            message: "quota".into(),
+            retry_after_secs: Some(3600),
+        })
+        .unwrap(),
+        json!({ "Inference": { "code": "usage_limit", "message": "quota", "retry_after_secs": 3600 } })
     );
     assert_eq!(
         serde_json::to_value(Failure::CapabilityBound).unwrap(),
@@ -490,4 +500,93 @@ fn optional_step_limit_preserves_legacy_numeric_snapshots() {
         wire["max_steps"] = invalid;
         assert!(serde_json::from_value::<ResolvedSpec>(wire).is_err(), "S3");
     }
+}
+
+#[test]
+fn tool_descriptor_preserves_legacy_wire_and_pins_result_trust_and_openai_configured() {
+    use awaken_runtime_contract::resolved::{
+        OpenAiWebSearchParameters, OpenRouterSearchContextSize, ProviderServerTool,
+        ProviderWebSearchUserLocation, ToolDescriptor, ToolResultTrust,
+    };
+
+    // 1. Legacy ToolDescriptor JSON (without `result_trust`) deserializes cleanly
+    //    to `ToolResultTrust::Default`, omits `result_trust` on re-serialization,
+    //    and keeps the exact same `content_hash`.
+    let default_desc = ToolDescriptor::pinned(
+        "builtin",
+        "echo",
+        "Echo input",
+        json!({ "type": "object", "properties": {} }),
+    );
+    let default_wire = serde_json::to_value(&default_desc).expect("serialize default descriptor");
+    assert!(
+        default_wire.get("result_trust").is_none(),
+        "default result_trust must be omitted to keep historical wire byte-identical"
+    );
+    let legacy_restored: ToolDescriptor =
+        serde_json::from_value(default_wire.clone()).expect("deserialize legacy descriptor");
+    assert_eq!(legacy_restored.result_trust, ToolResultTrust::Default);
+    assert_eq!(legacy_restored.content_hash(), default_desc.content_hash());
+    assert_eq!(
+        serde_json::to_value(&legacy_restored).unwrap(),
+        default_wire
+    );
+
+    // 2. UntrustedExternal pins its exact wire token and changes `content_hash`.
+    let untrusted = default_desc
+        .clone()
+        .with_result_trust(ToolResultTrust::UntrustedExternal);
+    let untrusted_wire = serde_json::to_value(&untrusted).expect("serialize untrusted");
+    assert_eq!(untrusted_wire["result_trust"], json!("untrusted_external"));
+    assert_ne!(untrusted.content_hash(), default_desc.content_hash());
+    let untrusted_restored: ToolDescriptor =
+        serde_json::from_value(untrusted_wire).expect("round-trip untrusted descriptor");
+    assert_eq!(
+        untrusted_restored.result_trust,
+        ToolResultTrust::UntrustedExternal
+    );
+
+    // 3. ProviderServerTool::OpenAiWebSearch preserves historical wire token,
+    //    empty `openai_web_search_with` normalizes back to it, and configured
+    //    parameters pin their exact internally-tagged (`kind`) wire shape.
+    assert_eq!(
+        serde_json::to_value(ProviderServerTool::OpenAiWebSearch).unwrap(),
+        json!({ "kind": "open_ai_web_search" })
+    );
+    assert_eq!(
+        ProviderServerTool::openai_web_search_with(OpenAiWebSearchParameters::default()),
+        ProviderServerTool::OpenAiWebSearch
+    );
+    let configured = ProviderServerTool::openai_web_search_with(OpenAiWebSearchParameters {
+        allowed_domains: vec!["docs.rs".into()],
+        search_context_size: Some(OpenRouterSearchContextSize::High),
+        external_web_access: Some(true),
+        user_location: Some(ProviderWebSearchUserLocation {
+            country: Some("US".into()),
+            city: Some("San Francisco".into()),
+            region: Some("CA".into()),
+            timezone: Some("America/Los_Angeles".into()),
+        }),
+    });
+    let configured_wire = serde_json::to_value(&configured).expect("serialize configured openai");
+    assert_eq!(
+        configured_wire,
+        json!({
+            "kind": "open_ai_web_search_configured",
+            "parameters": {
+                "allowed_domains": ["docs.rs"],
+                "search_context_size": "high",
+                "external_web_access": true,
+                "user_location": {
+                    "country": "US",
+                    "city": "San Francisco",
+                    "region": "CA",
+                    "timezone": "America/Los_Angeles"
+                }
+            }
+        })
+    );
+    let restored: ProviderServerTool =
+        serde_json::from_value(configured_wire).expect("round-trip configured openai");
+    assert_eq!(restored, configured);
 }

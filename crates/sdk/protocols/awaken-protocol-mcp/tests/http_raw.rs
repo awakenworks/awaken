@@ -319,3 +319,69 @@ async fn an_oversized_body_is_rejected() {
     let resp = app(None).oneshot(post(&big)).await.unwrap();
     assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
 }
+
+#[tokio::test]
+async fn dropping_sse_post_response_cancels_in_flight_tool() {
+    use tokio::sync::Notify;
+
+    struct BlockingTool {
+        started: Arc<Notify>,
+        cancelled: Arc<Notify>,
+    }
+
+    struct CancelSignal(Arc<Notify>);
+    impl Drop for CancelSignal {
+        fn drop(&mut self) {
+            self.0.notify_one();
+        }
+    }
+
+    #[async_trait]
+    impl RawTool for BlockingTool {
+        fn id(&self) -> &str {
+            "blocking"
+        }
+        async fn invoke(&self, _call: ToolCall) -> Result<ToolOutput, ToolError> {
+            let _guard = CancelSignal(Arc::clone(&self.cancelled));
+            self.started.notify_one();
+            std::future::pending::<Result<ToolOutput, ToolError>>().await
+        }
+    }
+
+    let started = Arc::new(Notify::new());
+    let cancelled = Arc::new(Notify::new());
+    let source = StaticExports::new(vec![McpExportedTool::plain(
+        ToolDescriptor::pinned("test", "blocking", "blocks", json!({ "type": "object" })),
+        Arc::new(BlockingTool {
+            started: Arc::clone(&started),
+            cancelled: Arc::clone(&cancelled),
+        }),
+    )]);
+    let service = Arc::new(McpToolService::new(
+        "cancel-test",
+        "0.0.0",
+        Arc::new(source),
+    ));
+    let app = router(
+        service,
+        McpHttpConfig {
+            path: "/mcp".to_string(),
+            bearer_token: None,
+        },
+    );
+
+    let resp = app
+        .oneshot(post(
+            r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"blocking","arguments":{},"_meta":{"progressToken":"p1"}}}"#,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    tokio::time::timeout(std::time::Duration::from_secs(5), started.notified())
+        .await
+        .expect("blocking tool started");
+    drop(resp);
+    tokio::time::timeout(std::time::Duration::from_secs(5), cancelled.notified())
+        .await
+        .expect("dropping SSE POST response must cancel the in-flight tool task");
+}

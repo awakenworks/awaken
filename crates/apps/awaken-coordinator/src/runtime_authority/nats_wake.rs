@@ -26,7 +26,7 @@ pub(super) async fn open_nats_wake(
 ) -> Result<Arc<dyn WakeSignal>, String> {
     let url = nats_wake_url(storage)?;
     Ok(Arc::new(
-        awaken_dispatch::NatsWakeSignal::connect(url, storage.wake_channel.clone())
+        awaken_dispatch_store::NatsWakeSignal::connect(url, storage.wake_channel.clone())
             .await
             .map_err(|error| error.to_string())?,
     ))

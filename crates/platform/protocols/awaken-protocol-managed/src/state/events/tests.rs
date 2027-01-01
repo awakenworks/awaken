@@ -1479,6 +1479,7 @@ async fn activation_failure_projects_only_the_exact_unowned_error() {
             awaken_agent_contract::agent::run::Failure::Inference {
                 code: "realization_failed".into(),
                 message: message.into(),
+                retry_after_secs: None,
             },
         ))
     };
@@ -2966,6 +2967,7 @@ async fn terminal_tool_reply_rejects_new_admission_but_replays_exact_receipt() {
         EndCause::Error(Failure::Inference {
             code: "fault".into(),
             message: "failed".into(),
+            retry_after_secs: None,
         }),
         EndCause::Error(Failure::CapabilityBound),
         EndCause::Error(Failure::StateConflict),
@@ -6373,6 +6375,338 @@ async fn local_session_update_waits_for_its_accepted_input_predecessor() {
 }
 
 #[tokio::test]
+async fn r4_update_between_pending_message_and_interrupt_preserves_monotonic_frontier() {
+    // R4 live ACK regression test (`EventDeliveryConflict::InsertedBeforeFrontier` 500):
+    //   1. Batch 0 (`user.message`) is admitted (admission_projection_anchor=Some,
+    //      entry.projection_anchor=None while execution is still pending).
+    //   2. `update_session` (`session.updated`) commits at `admitted_batch_count=1`,
+    //      withheld while Batch 0's entry.projection_anchor is None.
+    //   3. Batch 1 (`user.interrupt`) is admitted at `batch_index=1` (after the update).
+    //   4. `refresh_committed_events` runs BEFORE Batch 0's effect lands -> must withhold
+    //      Batch 1 alongside the withheld update so Batch 1 does not publish ahead of it.
+    //   5. Batch 0's effect lands (`persist_batch_projection_anchors`) -> next
+    //      `refresh_committed_events` MUST succeed (0 InsertedBeforeFrontier 500s!) and
+    //      publish exact monotonic order: user.message -> session.updated -> user.interrupt.
+    let runtime = LifecycleRuntime::default();
+    let repository = Arc::new(ephemeral_session_repo().await);
+    let state = {
+        let session_fixture_runtime = runtime.clone();
+        let session_fixture_clock = awaken_time::system_clock();
+        crate::state::test_support::managed_state_from_parts(
+            std::sync::Arc::new(session_fixture_runtime),
+            None,
+            repository.clone(),
+            awaken_protocol_managed_testkit::environment_fixture(session_fixture_clock.clone())
+                .execution,
+            session_fixture_clock,
+            std::sync::Arc::new(awaken_ext_builtin_tools::WebToolConfigurationCompiler),
+        )
+    };
+    let session = state
+        .create_session(
+            serde_json::from_value(serde_json::json!({
+                "agent": "coder",
+                "environment_id": "env_default"
+            }))
+            .unwrap(),
+            awaken_tenancy::DEFAULT_WORKSPACE_ID,
+        )
+        .await
+        .unwrap();
+    state.reconcile_session_realizations().await;
+
+    let owner = state.resolve_owner(&session.id).await.unwrap().unwrap();
+    let access = awaken_session_application::SessionRootReads::authorize(
+        &*state.application.queries(),
+        &owner,
+        &SessionId::from(&session.id),
+    )
+    .await
+    .unwrap();
+    let batch0 = state
+        .application
+        .event_batches()
+        .append_owned_session_event_batch(
+            &access,
+            vec![SessionEventInput::UserMessage {
+                content: vec![ContentBlock::text("r4-msg-1")],
+            }],
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+        .into_batch()
+        .expect("batch0");
+
+    state
+        .update_session(
+            &session.id,
+            awaken_session_application::SessionUpdateCommand {
+                title: Some(awaken_session_contract::SessionFieldUpdate::Replace(
+                    "r4-title-1".into(),
+                )),
+                metadata: None,
+                budget: None,
+                tools: None,
+                mcp_update: None,
+                idempotency_key: None,
+                request_fingerprint: awaken_agent_contract::stable_fingerprint(&(
+                    "r4-title-1",
+                    &session.id,
+                )),
+                if_match: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    let _batch1 = state
+        .application
+        .event_batches()
+        .append_owned_session_event_batch(
+            &access,
+            vec![SessionEventInput::Interrupt(SessionEventInterrupt {
+                requested_target: None,
+                targets: vec![SessionThreadTarget::Primary],
+            })],
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+        .into_batch()
+        .expect("batch1");
+
+    // Step 4: refresh BEFORE batch0's entry.projection_anchor lands.
+    state.refresh_committed_events(&session.id).await.unwrap();
+    let types_before: Vec<&str> = state
+        .list_events(&session.id, None, None, false)
+        .unwrap()
+        .data
+        .iter()
+        .map(Event::type_str)
+        .collect();
+    assert!(
+        !types_before.contains(&"user.interrupt"),
+        "R4 batch1 must wait behind withheld session.updated: {types_before:?}"
+    );
+
+    // Step 5: batch0 effect lands -> refresh MUST succeed without InsertedBeforeFrontier!
+    let run_id = RunId("r4-run".into());
+    runtime.lifecycle.lock().unwrap().extend([
+        lifecycle(
+            20,
+            &session.id,
+            &run_id,
+            RunLifecycleEventKind::Running,
+            RunState::Running,
+        ),
+        lifecycle(
+            22,
+            &session.id,
+            &run_id,
+            RunLifecycleEventKind::Completed,
+            RunState::Ended(EndCause::NaturalEnd),
+        ),
+    ]);
+    runtime.messages.lock().unwrap().extend([
+        Message::new(
+            MessageId::session_event_input(&session.id, batch0.events[0].event.operation_id()),
+            Role::User,
+            vec![ContentBlock::text("r4-msg-1")],
+        ),
+        Message::text(MessageId("r4-out".into()), Role::Assistant, "done"),
+    ]);
+    *runtime.message_cursors.lock().unwrap() = vec![19, 21];
+    persist_batch_projection_anchors(&state, &session.id, &batch0.batch_id, &[19]).await;
+
+    state
+        .refresh_committed_events(&session.id)
+        .await
+        .expect("R4 refresh after batch0 anchors must never fail with InsertedBeforeFrontier");
+    let types_after: Vec<&str> = state
+        .list_events(&session.id, None, None, false)
+        .unwrap()
+        .data
+        .iter()
+        .map(Event::type_str)
+        .collect();
+    let pos_msg = types_after
+        .iter()
+        .position(|t| *t == "user.message")
+        .expect("user.message");
+    let pos_upd = types_after
+        .iter()
+        .position(|t| *t == "session.updated")
+        .expect("session.updated");
+    let pos_int = types_after
+        .iter()
+        .position(|t| *t == "user.interrupt")
+        .expect("user.interrupt");
+    assert!(
+        pos_msg < pos_upd && pos_upd < pos_int,
+        "R4 strict monotonic order user.message < session.updated < user.interrupt: {types_after:?}"
+    );
+}
+
+#[tokio::test]
+async fn r3_running_lifecycle_waits_behind_withheld_session_update_without_frontier_conflict() {
+    // Reproduces the exact live ACK R2->R3 race:
+    //   1. Batch 0 (user.message) commits with entry.projection_anchor = None.
+    //   2. A concurrent title update (SessionUpdateFact) commits on the Idle root
+    //      with predecessor = Batch 0 and observed_runtime.source_commit_cursor = 0.
+    //   3. The Worker starts the Run and commits RunLifecycleEvent::Running (cursor=20)
+    //      BEFORE Batch 0's entry.projection_anchor is persisted.
+    //   4. A GET/POST triggers refresh_committed_events: session.status_running at
+    //      (cursor=20, LIFECYCLE) MUST wait behind the withheld session.updated at
+    //      (cursor=0, INBOUND_ADMISSION), otherwise anchoring Batch 0 later triggers
+    //      EventDeliveryConflict::InsertedBeforeFrontier (HTTP 500).
+    let runtime = LifecycleRuntime::default();
+    let repository = Arc::new(ephemeral_session_repo().await);
+    let state = {
+        let session_fixture_runtime = runtime.clone();
+        let session_fixture_clock = awaken_time::system_clock();
+        crate::state::test_support::managed_state_from_parts(
+            std::sync::Arc::new(session_fixture_runtime),
+            None,
+            repository.clone(),
+            awaken_protocol_managed_testkit::environment_fixture(session_fixture_clock.clone())
+                .execution,
+            session_fixture_clock,
+            std::sync::Arc::new(awaken_ext_builtin_tools::WebToolConfigurationCompiler),
+        )
+    };
+    let session = state
+        .create_session(
+            serde_json::from_value(serde_json::json!({
+                "agent": "coder",
+                "environment_id": "env_default"
+            }))
+            .unwrap(),
+            awaken_tenancy::DEFAULT_WORKSPACE_ID,
+        )
+        .await
+        .unwrap();
+    state.reconcile_session_realizations().await;
+
+    let owner = state.resolve_owner(&session.id).await.unwrap().unwrap();
+    let access = awaken_session_application::SessionRootReads::authorize(
+        &*state.application.queries(),
+        &owner,
+        &SessionId::from(&session.id),
+    )
+    .await
+    .unwrap();
+    let batch0 = state
+        .application
+        .event_batches()
+        .append_owned_session_event_batch(
+            &access,
+            vec![SessionEventInput::UserMessage {
+                content: vec![ContentBlock::text("r3-msg-1")],
+            }],
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+        .into_batch()
+        .expect("batch0");
+
+    state
+        .update_session(
+            &session.id,
+            awaken_session_application::SessionUpdateCommand {
+                title: Some(awaken_session_contract::SessionFieldUpdate::Replace(
+                    "r3-title-1".into(),
+                )),
+                metadata: None,
+                budget: None,
+                tools: None,
+                mcp_update: None,
+                idempotency_key: None,
+                request_fingerprint: awaken_agent_contract::stable_fingerprint(&(
+                    "r3-title-1",
+                    &session.id,
+                )),
+                if_match: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    // Run starts and emits Running BEFORE batch0.entry.projection_anchor is persisted.
+    let run_id = RunId("r3-run".into());
+    runtime.lifecycle.lock().unwrap().push(lifecycle(
+        20,
+        &session.id,
+        &run_id,
+        RunLifecycleEventKind::Running,
+        RunState::Running,
+    ));
+
+    state.refresh_committed_events(&session.id).await.unwrap();
+    let types_before: Vec<&str> = state
+        .list_events(&session.id, None, None, false)
+        .unwrap()
+        .data
+        .iter()
+        .map(Event::type_str)
+        .collect();
+    assert!(
+        !types_before.contains(&"session.status_running"),
+        "session.status_running must wait behind withheld session.updated: {types_before:?}"
+    );
+
+    // Now batch0's projection anchor lands and the Run completes.
+    runtime.lifecycle.lock().unwrap().push(lifecycle(
+        22,
+        &session.id,
+        &run_id,
+        RunLifecycleEventKind::Completed,
+        RunState::Ended(EndCause::NaturalEnd),
+    ));
+    runtime.messages.lock().unwrap().extend([
+        Message::new(
+            MessageId::session_event_input(&session.id, batch0.events[0].event.operation_id()),
+            Role::User,
+            vec![ContentBlock::text("r3-msg-1")],
+        ),
+        Message::text(MessageId("r3-out".into()), Role::Assistant, "ok"),
+    ]);
+    *runtime.message_cursors.lock().unwrap() = vec![19, 21];
+    persist_batch_projection_anchors(&state, &session.id, &batch0.batch_id, &[19]).await;
+
+    state
+        .refresh_committed_events(&session.id)
+        .await
+        .expect("refresh after batch0 anchors must never fail with InsertedBeforeFrontier");
+    let types_after: Vec<&str> = state
+        .list_events(&session.id, None, None, false)
+        .unwrap()
+        .data
+        .iter()
+        .map(Event::type_str)
+        .collect();
+    let pos_upd = types_after
+        .iter()
+        .position(|t| *t == "session.updated")
+        .expect("session.updated");
+    let pos_run = types_after
+        .iter()
+        .position(|t| *t == "session.status_running")
+        .expect("session.status_running");
+    assert!(
+        pos_upd < pos_run,
+        "strict monotonic order session.updated < session.status_running: {types_after:?}"
+    );
+}
+
+#[tokio::test]
 async fn primary_reschedule_projects_one_complete_sequence_warm_and_after_restart() {
     // Causes: the fixtures below establish `primary reschedule` with the concrete inputs, state,
     // dependencies, and failure triggers used by this case.
@@ -6626,6 +6960,7 @@ async fn ordinary_root_failure_keeps_its_event_id_and_cursor_across_restart() {
                 awaken_agent_contract::agent::run::Failure::Inference {
                     code: "provider_unavailable".into(),
                     message: "ordinary root failed".into(),
+                    retry_after_secs: None,
                 },
             )),
         ),
@@ -7091,6 +7426,7 @@ async fn shared_budget_child_boundaries_project_with_terminal_priority_live_warm
                 awaken_agent_contract::agent::run::Failure::Inference {
                     code: "provider_error".into(),
                     message: "failed child wins over budget pause".into(),
+                    retry_after_secs: None,
                 },
             )),
         ),
@@ -7362,6 +7698,7 @@ async fn ordinary_child_failure_is_error_then_terminated_live_warm_and_cold() {
             awaken_agent_contract::agent::run::Failure::Inference {
                 code: "unauthorized".into(),
                 message: "child provider rejected credentials".into(),
+                retry_after_secs: None,
             },
         )),
     ));
@@ -10174,6 +10511,7 @@ async fn advisor_failed_or_cancelled_terminal_never_delivers_partial_advice() {
                 awaken_agent_contract::agent::run::Failure::Inference {
                     code: "unauthorized".into(),
                     message: "sensitive advisor provider detail".into(),
+                    retry_after_secs: None,
                 },
             )),
         ),
@@ -12682,6 +13020,7 @@ async fn errored_outcome_projection_is_visible_once_and_preserves_unrelated_root
                 awaken_agent_contract::agent::run::Failure::Inference {
                     code: "provider_request_failed".into(),
                     message: "source Run failure".into(),
+                    retry_after_secs: None,
                 },
             )),
         ),
@@ -12750,6 +13089,7 @@ async fn errored_outcome_projection_is_visible_once_and_preserves_unrelated_root
                 awaken_agent_contract::agent::run::Failure::Inference {
                     code: "provider_request_failed".into(),
                     message: "ordinary root failure".into(),
+                    retry_after_secs: None,
                 },
             )),
         ),

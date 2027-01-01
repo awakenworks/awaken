@@ -181,8 +181,8 @@ test(`embedded authoring selects the exact endpoint and recovers ${failure} with
   await expect(page.getByRole("button", { name: /Native Objects/ })).toBeVisible();
   await page.keyboard.press("Control+k");
   const palette = page.getByRole("dialog", { name: "Command palette" });
-  await palette.getByRole("textbox").fill("Sessions");
-  await expect(palette.getByRole("button", { name: "Sessions Common" })).toBeVisible();
+  await palette.getByRole("combobox").fill("Sessions");
+  await expect(palette.getByRole("group", { name: "Common" }).getByRole("option", { name: "Sessions" })).toBeVisible();
   await page.keyboard.press("Escape");
   // EM8 custom first use -> visible business name and one suggested identity;
   // manual override survives later naming. API identity is disclosed explicitly; the

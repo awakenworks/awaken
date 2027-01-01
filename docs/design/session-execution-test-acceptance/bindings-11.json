@@ -379,7 +379,7 @@
     "name": "dispatch_takeover_admits_only_the_current_claim_on_volatile_and_file_sqlite",
     "source_locations": [
       {
-        "path": "crates/platform/dispatch/awaken-dispatch/tests/dispatch_lease_takeover.rs",
+        "path": "crates/platform/dispatch/awaken-dispatch-store/tests/dispatch_lease_takeover.rs",
         "file_sha256": "7b3a2df46f9541128b053391c987d9444ce8c4a9aa263f4301e6585a0eb24efb",
         "relocated_from": "crates/server/awaken-dispatch/tests/dispatch_lease_takeover.rs:375",
         "function": "dispatch_takeover_admits_only_the_current_claim_on_volatile_and_file_sqlite"
@@ -389,7 +389,7 @@
       {
         "assertion_sha256": "736ae0228097b01d98b0467b12debe6e6aa1eeed3c29b6666fb30bc571db551f",
         "function": "dispatch_takeover_admits_only_the_current_claim_on_volatile_and_file_sqlite",
-        "path": "crates/platform/dispatch/awaken-dispatch/tests/dispatch_lease_takeover.rs"
+        "path": "crates/platform/dispatch/awaken-dispatch-store/tests/dispatch_lease_takeover.rs"
       }
     ],
     "execution_witnesses": [
@@ -537,7 +537,7 @@
     "name": "dispatch_takeover_admits_only_the_current_claim_on_volatile_and_file_sqlite",
     "source_locations": [
       {
-        "path": "crates/platform/dispatch/awaken-dispatch/tests/dispatch_lease_takeover.rs",
+        "path": "crates/platform/dispatch/awaken-dispatch-store/tests/dispatch_lease_takeover.rs",
         "file_sha256": "7b3a2df46f9541128b053391c987d9444ce8c4a9aa263f4301e6585a0eb24efb",
         "relocated_from": "crates/server/awaken-dispatch/tests/dispatch_lease_takeover.rs:375",
         "function": "dispatch_takeover_admits_only_the_current_claim_on_volatile_and_file_sqlite"
@@ -547,7 +547,7 @@
       {
         "assertion_sha256": "736ae0228097b01d98b0467b12debe6e6aa1eeed3c29b6666fb30bc571db551f",
         "function": "dispatch_takeover_admits_only_the_current_claim_on_volatile_and_file_sqlite",
-        "path": "crates/platform/dispatch/awaken-dispatch/tests/dispatch_lease_takeover.rs"
+        "path": "crates/platform/dispatch/awaken-dispatch-store/tests/dispatch_lease_takeover.rs"
       }
     ],
     "execution_witnesses": [
@@ -581,7 +581,7 @@
     "name": "postgres_dispatch_takeover_admits_only_the_current_claim",
     "source_locations": [
       {
-        "path": "crates/platform/dispatch/awaken-dispatch/tests/dispatch_lease_takeover.rs",
+        "path": "crates/platform/dispatch/awaken-dispatch-store/tests/dispatch_lease_takeover.rs",
         "file_sha256": "7b3a2df46f9541128b053391c987d9444ce8c4a9aa263f4301e6585a0eb24efb",
         "relocated_from": "crates/server/awaken-dispatch/tests/dispatch_lease_takeover.rs:387",
         "function": "postgres_dispatch_takeover_admits_only_the_current_claim"
@@ -591,12 +591,12 @@
       {
         "assertion_sha256": "55c71f0423f10d43b6865945a64728657141b2eff800424f828e11d2a3eb1254",
         "function": "postgres",
-        "path": "crates/platform/dispatch/awaken-dispatch/tests/dispatch_lease_takeover.rs"
+        "path": "crates/platform/dispatch/awaken-dispatch-store/tests/dispatch_lease_takeover.rs"
       },
       {
         "assertion_sha256": "b70145bff3fdd44e5b2da45193c809bc74cc25093772f973952f8e0267b5f467",
         "function": "postgres",
-        "path": "crates/platform/dispatch/awaken-dispatch/tests/dispatch_lease_takeover.rs"
+        "path": "crates/platform/dispatch/awaken-dispatch-store/tests/dispatch_lease_takeover.rs"
       }
     ],
     "execution_witnesses": [
@@ -630,7 +630,7 @@
     "name": "crash_after_commit_before_effect_recovers_without_replay",
     "source_locations": [
       {
-        "path": "crates/platform/dispatch/awaken-dispatch/tests/crash_effect_recovery.rs",
+        "path": "crates/platform/dispatch/awaken-dispatch-store/tests/crash_effect_recovery.rs",
         "file_sha256": "b0e85611db0a4ea22f13d9678ebc565c8eb4adf00c98df5d910da4141e8badce",
         "relocated_from": "crates/server/awaken-dispatch/tests/crash_effect_recovery.rs:326",
         "function": "crash_after_commit_before_effect_recovers_without_replay"
@@ -640,17 +640,17 @@
       {
         "assertion_sha256": "570cafe53200c41501b57ae32263e42a84f1120b30fbc08b1a927542b164c412",
         "function": "child_or_parent",
-        "path": "crates/platform/dispatch/awaken-dispatch/tests/crash_effect_recovery.rs"
+        "path": "crates/platform/dispatch/awaken-dispatch-store/tests/crash_effect_recovery.rs"
       },
       {
         "assertion_sha256": "965fee91c91481f2e77e149e79efd7641c205c26a131e8493af33fd3e9267ab8",
         "function": "child_or_parent",
-        "path": "crates/platform/dispatch/awaken-dispatch/tests/crash_effect_recovery.rs"
+        "path": "crates/platform/dispatch/awaken-dispatch-store/tests/crash_effect_recovery.rs"
       },
       {
         "assertion_sha256": "aa5edb328b3a175852b8c432ab340948e8994e3fa4a4b3f12e53cc54ac1a50c2",
         "function": "child_or_parent",
-        "path": "crates/platform/dispatch/awaken-dispatch/tests/crash_effect_recovery.rs"
+        "path": "crates/platform/dispatch/awaken-dispatch-store/tests/crash_effect_recovery.rs"
       }
     ],
     "execution_witnesses": [
@@ -684,7 +684,7 @@
     "name": "crash_after_effect_before_receipt_keeps_uncertainty_without_replay",
     "source_locations": [
       {
-        "path": "crates/platform/dispatch/awaken-dispatch/tests/crash_effect_recovery.rs",
+        "path": "crates/platform/dispatch/awaken-dispatch-store/tests/crash_effect_recovery.rs",
         "file_sha256": "b0e85611db0a4ea22f13d9678ebc565c8eb4adf00c98df5d910da4141e8badce",
         "relocated_from": "crates/server/awaken-dispatch/tests/crash_effect_recovery.rs:335",
         "function": "crash_after_effect_before_receipt_keeps_uncertainty_without_replay"
@@ -694,17 +694,17 @@
       {
         "assertion_sha256": "570cafe53200c41501b57ae32263e42a84f1120b30fbc08b1a927542b164c412",
         "function": "child_or_parent",
-        "path": "crates/platform/dispatch/awaken-dispatch/tests/crash_effect_recovery.rs"
+        "path": "crates/platform/dispatch/awaken-dispatch-store/tests/crash_effect_recovery.rs"
       },
       {
         "assertion_sha256": "965fee91c91481f2e77e149e79efd7641c205c26a131e8493af33fd3e9267ab8",
         "function": "child_or_parent",
-        "path": "crates/platform/dispatch/awaken-dispatch/tests/crash_effect_recovery.rs"
+        "path": "crates/platform/dispatch/awaken-dispatch-store/tests/crash_effect_recovery.rs"
       },
       {
         "assertion_sha256": "aa5edb328b3a175852b8c432ab340948e8994e3fa4a4b3f12e53cc54ac1a50c2",
         "function": "child_or_parent",
-        "path": "crates/platform/dispatch/awaken-dispatch/tests/crash_effect_recovery.rs"
+        "path": "crates/platform/dispatch/awaken-dispatch-store/tests/crash_effect_recovery.rs"
       }
     ],
     "execution_witnesses": [

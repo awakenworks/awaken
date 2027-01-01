@@ -14,6 +14,8 @@ fn runtime_capabilities(
             let mut capability =
                 awaken_control::RuntimeCapability::acp(cli.id, cli.display_name, cli.description);
             capability.supports_tool_aliases = cli.supports_tool_aliases;
+            capability.supports_external_llm = cli.supports_external_llm();
+            capability.tool_restriction = Some(cli.tool_restriction.as_str().to_owned());
             let Some(observation) = observations.iter().find(|row| row.cli_id == cli.id) else {
                 return capability;
             };
@@ -117,6 +119,51 @@ fn startup_diagnosis(
     None
 }
 
+/// Extract the most specific live `ProbeFailed` observation for `backend_ref`
+/// from Ready, unexpired Workers when no verified capability is available.
+///
+/// Specificity priority preserves operator-actionable diagnoses (such as
+/// `acp_authentication_required` or `acp_binary_unavailable`) rather than
+/// collapsing them into generic `acp_capability_probe_failed` or
+/// `acp_runtime_unavailable`.
+fn live_probe_failure<'a>(
+    workers: &'a [awaken_worker_contract::RegisteredWorker],
+    backend_ref: &str,
+    now_ms: u64,
+) -> Option<(&'a str, &'a str)> {
+    let priority = |reason: &str| match reason {
+        "acp_authentication_required" => 3_u8,
+        "acp_binary_unavailable" => 2_u8,
+        _ => 1_u8,
+    };
+    workers
+        .iter()
+        .map(|registered| &registered.snapshot)
+        .filter(|worker| {
+            worker.state == awaken_worker_contract::WorkerState::Ready
+                && worker.expires_at_ms > now_ms
+        })
+        .flat_map(|worker| worker.acp_capability_observations.iter())
+        .filter(|capability| {
+            capability.valid_until_ms > now_ms
+                && capability.observation.observed_at_ms() <= now_ms
+                && capability.observation.backend_ref() == backend_ref
+                && capability.observation.state()
+                    == awaken_acp_contract::AcpCapabilityObservationState::ProbeFailed
+        })
+        .filter_map(|capability| {
+            let reason = capability.observation.reason_code()?;
+            Some((
+                priority(reason),
+                capability.observation.observed_at_ms(),
+                capability.observation.adapter_version(),
+                reason,
+            ))
+        })
+        .max_by_key(|(rank, observed_at_ms, _, _)| (*rank, *observed_at_ms))
+        .map(|(_, _, version, reason)| (version, reason))
+}
+
 fn live_acp_local(
     backend_ref: &str,
     workers: &[awaken_worker_contract::RegisteredWorker],
@@ -143,6 +190,16 @@ fn live_acp_local(
     ) {
         awaken_worker_contract::VerifiedAcpCapabilitySelection::Available(only) => only,
         awaken_worker_contract::VerifiedAcpCapabilitySelection::Unavailable => {
+            if let Some((version, reason_code)) = live_probe_failure(workers, backend_ref, now_ms) {
+                return LiveLocalEvidence::Decided(awaken_control::LocalRuntimeCapability {
+                    detected: false,
+                    version: Some(version.to_owned()),
+                    login_state: Some("unavailable".into()),
+                    reason_code: Some(reason_code.to_owned()),
+                    remediation: None,
+                    negotiated: None,
+                });
+            }
             return LiveLocalEvidence::Absent;
         }
         awaken_worker_contract::VerifiedAcpCapabilitySelection::Incompatible => {
@@ -815,6 +872,126 @@ mod tests {
             .remediation
             .is_some(),
             "T6 remediation"
+        );
+    }
+
+    #[test]
+    fn startup_runtime_capabilities_project_external_llm_and_tool_restriction_from_catalog() {
+        let projected = runtime_capabilities(&[]);
+        for cli in awaken_acp_catalog::known_acp_clis() {
+            let row = projected
+                .iter()
+                .find(|entry| entry.cli.as_deref() == Some(cli.id))
+                .unwrap_or_else(|| panic!("missing runtime capability row for {}", cli.id));
+            assert_eq!(
+                row.supports_external_llm,
+                cli.supports_external_llm(),
+                "{}",
+                cli.id
+            );
+            assert_eq!(
+                row.tool_restriction.as_deref(),
+                Some(cli.tool_restriction.as_str()),
+                "{}",
+                cli.id
+            );
+        }
+        let agy = projected
+            .iter()
+            .find(|entry| entry.cli.as_deref() == Some("agy"))
+            .expect("agy row");
+        assert!(!agy.supports_external_llm);
+        assert_eq!(agy.tool_restriction.as_deref(), Some("approval_deny_only"));
+    }
+
+    #[test]
+    fn structured_capability_probe_reason_codes_propagate_without_overwriting() {
+        use awaken_acp_contract::{AcpCapabilityObservationState, AcpDetectionState};
+        use awaken_credential_contract::CredentialObservationState;
+
+        // Startup path: structured capability_reason_code values survive
+        // `startup_diagnosis` verbatim (never collapsed back to
+        // `acp_capability_probe_failed`).
+        for reason in [
+            "acp_authentication_required",
+            "acp_binary_unavailable",
+            "acp_capability_probe_failed",
+        ] {
+            let mut obs = observed(
+                AcpDetectionState::Detected,
+                Some(CredentialObservationState::Available),
+                "acp_login_available",
+            );
+            obs.capability_state = Some(AcpCapabilityObservationState::ProbeFailed);
+            obs.capability_reason_code = Some(reason.into());
+            let local = published(&obs);
+            assert!(!local.detected, "startup {reason}");
+            assert_eq!(
+                local.login_state.as_deref(),
+                Some("available"),
+                "startup {reason}"
+            );
+            assert_eq!(
+                local.reason_code.as_deref(),
+                Some(reason),
+                "startup {reason}"
+            );
+        }
+
+        // Live Worker path: a fresh ProbeFailed observation propagates its
+        // exact structured reason code instead of falling back to
+        // `acp_runtime_unavailable` or generic `acp_capability_probe_failed`.
+        let make_probe_failed_worker =
+            |id: &str, reason: &str, observed_at_ms: u64, valid_until_ms: u64| {
+                let mut w = worker(id, None, None);
+                w.snapshot.acp_capability_observations =
+                    vec![awaken_worker_contract::WorkerAcpCapabilityObservation {
+                        observation: awaken_acp_contract::AcpCapabilityObservation::probe_failed(
+                            "acp:agy",
+                            "1.6.1",
+                            observed_at_ms,
+                            reason,
+                        )
+                        .unwrap(),
+                        valid_until_ms,
+                    }];
+                w
+            };
+
+        for reason in [
+            "acp_authentication_required",
+            "acp_binary_unavailable",
+            "acp_capability_probe_failed",
+        ] {
+            let w = make_probe_failed_worker("live-failed", reason, 100, 200);
+            let local = live_local("acp:agy", &[w], &[], 150);
+            assert!(!local.detected, "live {reason}");
+            assert_eq!(local.version.as_deref(), Some("1.6.1"), "live {reason}");
+            assert_eq!(local.reason_code.as_deref(), Some(reason), "live {reason}");
+        }
+
+        // Specificity: when one worker sees `acp_authentication_required` and
+        // another sees generic `acp_capability_probe_failed`, the actionable
+        // auth code is preserved.
+        let generic =
+            make_probe_failed_worker("w-generic", "acp_capability_probe_failed", 120, 200);
+        let auth = make_probe_failed_worker("w-auth", "acp_authentication_required", 100, 200);
+        let combined = live_local("acp:agy", &[generic, auth], &[], 150);
+        assert_eq!(
+            combined.reason_code.as_deref(),
+            Some("acp_authentication_required"),
+            "auth diagnosis wins over generic probe failure"
+        );
+
+        // Negative control: an expired ProbeFailed observation is ignored and
+        // falls back to `acp_runtime_unavailable`.
+        let expired =
+            make_probe_failed_worker("w-expired", "acp_authentication_required", 100, 140);
+        let after_expiry = live_local("acp:agy", &[expired], &[], 150);
+        assert_eq!(
+            after_expiry.reason_code.as_deref(),
+            Some("acp_runtime_unavailable"),
+            "expired probe failure never masks runtime unavailability"
         );
     }
 }

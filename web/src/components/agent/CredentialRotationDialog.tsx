@@ -1,6 +1,6 @@
 // @formal surface requirement=credential.lifecycle.credential_lifecycle
 // @formal reason: Credential rotation submits the existing Vault CAS command outside formal browser proof.
-import { Button, InlineNotice } from "@awaken/ui";
+import { Button, InlineNotice } from "@awaken/ui/core";
 import { useEffect, useRef, useState } from "react";
 import { text as uiText } from "../../i18n";
 import { api, ws } from "../../lib/api/client";

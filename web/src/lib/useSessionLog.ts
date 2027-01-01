@@ -4,7 +4,7 @@
 // generated-catalog SSE subscription, and official input mutation seam.
 
 import { skipToken, useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   MANAGED_SESSION_EVENT_TYPES,
   MANAGED_SESSION_PREVIEW_TYPES,
@@ -241,14 +241,18 @@ export function useSessionLog(
   const pendingRef = useRef<SessionEvent[]>([]);
   const [previewState, setPreviewState] = useState({ base, value: EMPTY_LIVE_PREVIEW });
   // One base-bound input owner: route reuse replaces, rather than duplicates,
-  // the transport identity before any control can render for the new Session.
-  const sendIdentity = useRef<({ base: string; scope: IdempotencyScope } & SessionSendOwner) | null>(null);
-  if (sendIdentity.current?.base !== base) {
-    if (sendIdentity.current) {
+  // the transport identity on layout commit so uncommitted concurrent renders
+  // never reset the active session's idempotency scope.
+  const sendIdentity = useRef<{ base: string; scope: IdempotencyScope } & SessionSendOwner>({
+    base,
+    scope: new IdempotencyScope("session-events"),
+  });
+  useLayoutEffect(() => {
+    if (sendIdentity.current.base !== base) {
       sendIdentity.current.base = base;
       sendIdentity.current.scope = new IdempotencyScope("session-events");
-    } else sendIdentity.current = { base, scope: new IdempotencyScope("session-events") };
-  }
+    }
+  }, [base]);
   const projectionErrorKey = sessionProjectionErrorKey(queryKey);
   const projectionHealth = useQuery<Error | null>({
     queryKey: projectionErrorKey,

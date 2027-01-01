@@ -165,6 +165,45 @@ fn document_shape_and_schema_components() {
     }
 }
 
+#[test]
+fn admin_openapi_surface_and_naming_rules_are_frozen() {
+    let doc = openapi_document();
+    assert_eq!(doc["info"]["x-awaken-surface"], "console-admin");
+    assert_eq!(
+        doc["paths"]["/v1/config/catalog"]["get"]["x-awaken-surface"],
+        "app-developer"
+    );
+    let paths = doc["paths"].as_object().expect("paths object");
+    for (template, item) in paths {
+        let rest = template
+            .strip_prefix("/v1/config/")
+            .unwrap_or_else(|| panic!("admin path `{template}` must live under `/v1/config/`"));
+        assert!(
+            !template.contains("__"),
+            "admin path `{template}` must not introduce `__` magic segments"
+        );
+        for segment in rest.split('/') {
+            if segment.starts_with('{') && segment.ends_with('}') {
+                continue;
+            }
+            assert!(
+                !segment.is_empty()
+                    && segment
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'),
+                "admin path `{template}` static segment `{segment}` must be lowercase kebab-case"
+            );
+        }
+        if template.ends_with("/remove") {
+            let methods = item.as_object().expect("path item object");
+            assert!(
+                !methods.contains_key("post"),
+                "new admin path `{template}` must use HTTP DELETE rather than `POST .../remove`"
+            );
+        }
+    }
+}
+
 /// A routing miss is a bare 404 (no problem+json body); a domain 404 speaks
 /// RFC 9457. Probing each documented (path, method) with placeholder ids
 /// therefore distinguishes "mounted" from "documented but absent".
@@ -344,4 +383,120 @@ fn the_model_authoring_graph_models_every_field_it_accepts() {
         "these authored schemas accept fields they do not model \
          (add #[serde(deny_unknown_fields)] to the Rust type): {open:?}"
     );
+}
+
+fn assert_all_refs_resolve(doc: &serde_json::Value) {
+    let schemas = doc["components"]["schemas"]
+        .as_object()
+        .expect("schemas object");
+    let paths = serde_json::to_string(&doc["paths"]).expect("paths serialize");
+    for reference in paths
+        .split("#/components/schemas/")
+        .skip(1)
+        .map(|rest| rest.split('"').next().expect("ref terminates"))
+    {
+        assert!(
+            schemas.contains_key(reference),
+            "dangling $ref `{reference}`"
+        );
+    }
+}
+
+#[test]
+fn app_backend_openapi_isolates_server_surface_and_omits_deprecated_routes() {
+    let doc = awaken_admin_config_api::app_openapi::app_backend_openapi_document();
+    assert_eq!(doc["openapi"], "3.1.0");
+    assert_eq!(doc["info"]["x-awaken-surface"], "app-backend");
+    assert_eq!(doc["info"]["x-awaken-audience"], "server-only");
+    let sec = doc["components"]["securitySchemes"]
+        .as_object()
+        .expect("securitySchemes");
+    assert_eq!(sec.len(), 1);
+    assert!(sec.contains_key("WorkspaceApiKey"));
+    assert!(!sec.contains_key("BrowserCapabilityToken"));
+
+    let paths = doc["paths"].as_object().expect("paths object");
+    assert!(paths.contains_key("/v1/awaken/agents/{id}/spec"));
+    assert!(paths.contains_key("/v1/awaken/agents/{id}/extensions"));
+    assert!(paths.contains_key("/v1/awaken/sessions/{id}/tokens"));
+    assert!(paths.contains_key("/v1/awaken/sessions/{id}/suspend"));
+    assert!(paths.contains_key("/v1/awaken/sessions/{id}/retention"));
+    assert!(paths.contains_key("/v1/awaken/sessions/{id}/permission"));
+    assert!(paths.contains_key("/v1/awaken/sandbox-execution-policies"));
+    assert!(paths.contains_key("/v1/config/catalog"));
+
+    for (template, item) in paths {
+        // Retired/deprecated paths must stay hidden from public app OpenAPI.
+        for forbidden in [
+            "client-sessions",
+            "client-tokens",
+            "application-access-tokens",
+            "sandbox/suspend",
+            "/v1/client/",
+            "/v1/ai-sdk",
+            "/v1/ag-ui",
+        ] {
+            assert!(
+                !template.contains(forbidden),
+                "app-backend OpenAPI must not expose deprecated/browser path `{template}`"
+            );
+        }
+        if let Some(rest) = template.strip_prefix("/v1/awaken/") {
+            for segment in rest.split('/') {
+                if segment.starts_with('{') && segment.ends_with('}') {
+                    continue;
+                }
+                assert!(
+                    !segment.is_empty()
+                        && segment
+                            .bytes()
+                            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'),
+                    "app-backend static segment `{segment}` in `{template}` must be lowercase kebab-case"
+                );
+            }
+        }
+        for (_, operation) in item.as_object().expect("path item") {
+            assert_eq!(operation["x-awaken-surface"], "app-backend");
+            assert_eq!(operation["x-awaken-audience"], "server-only");
+        }
+    }
+    assert_all_refs_resolve(&doc);
+}
+
+#[test]
+fn browser_client_openapi_isolates_aat_data_plane_only() {
+    let doc = awaken_admin_config_api::app_openapi::browser_client_openapi_document();
+    assert_eq!(doc["openapi"], "3.1.0");
+    assert_eq!(doc["info"]["x-awaken-surface"], "browser-client");
+    assert_eq!(doc["info"]["x-awaken-audience"], "browser-aat");
+    let sec = doc["components"]["securitySchemes"]
+        .as_object()
+        .expect("securitySchemes");
+    assert_eq!(sec.len(), 1);
+    assert!(sec.contains_key("BrowserCapabilityToken"));
+    assert!(!sec.contains_key("WorkspaceApiKey"));
+
+    let paths = doc["paths"].as_object().expect("paths object");
+    assert!(paths.contains_key("/v1/ai-sdk/threads/{thread_id}/runs"));
+    assert!(paths.contains_key("/v1/ag-ui"));
+    assert!(paths.contains_key("/v1/client/threads/{thread_id}/attachments"));
+
+    for (template, item) in paths {
+        let allowed = template.starts_with("/v1/ai-sdk")
+            || template.starts_with("/v1/ag-ui")
+            || template.starts_with("/v1/client/");
+        assert!(
+            allowed,
+            "browser-client OpenAPI path `{template}` must belong to /v1/ai-sdk, /v1/ag-ui, or /v1/client"
+        );
+        assert!(
+            !template.starts_with("/v1/awaken/") && !template.starts_with("/v1/config/"),
+            "browser-client OpenAPI must never include server-only path `{template}`"
+        );
+        for (_, operation) in item.as_object().expect("path item") {
+            assert_eq!(operation["x-awaken-surface"], "browser-client");
+            assert_eq!(operation["x-awaken-audience"], "browser-aat");
+        }
+    }
+    assert_all_refs_resolve(&doc);
 }

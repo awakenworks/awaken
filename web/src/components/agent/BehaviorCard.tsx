@@ -3,7 +3,7 @@
 // @formal reason: transition proof.
 import { text as uiText, useTranslationUpdates } from "../../i18n";
 import { Sparkles, TriangleAlert } from "@awaken/ui/icons";
-import { InlineNotice, Card, Switch, Button } from "@awaken/ui";
+import { Button, Card, InlineNotice, Switch } from "@awaken/ui/core";
 // One runtime behavior as a named card (agent-editor Behavior section): a title +
 // description + enable toggle, and — when enabled — its config as a friendly
 // schema-driven form (reusing `SchemaForm`) with an "Advanced (raw JSON)" escape hatch

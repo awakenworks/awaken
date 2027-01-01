@@ -1,6 +1,8 @@
 // @formal entrypoint worker.placement_extension_cannot_widen_eligibility
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashSet};
 
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use crate::registry::{WorkerAssignment, WorkerIdentity, WorkerSnapshot, can_assign};
@@ -73,6 +75,80 @@ pub trait PlacementPolicy: Send + Sync {
     ) -> Result<Vec<RankedWorker>, PlacementError>;
 }
 
+/// Compare normalized utilization (`in_flight / max_concurrent`) using exact
+/// `u64` cross-multiplication (zero floating-point error, zero division by
+/// zero, and overflow-free because `u32::MAX * u32::MAX < u64::MAX`).
+/// Zero-capacity workers always rank after positive-capacity workers; equal
+/// ratios prefer lower absolute `in_flight` so homogeneous fleets retain
+/// identical load ordering while heterogeneous fleets avoid overloading small
+/// workers.
+#[must_use]
+const fn compare_worker_utilization(
+    left_in_flight: u32,
+    left_max_concurrent: u32,
+    right_in_flight: u32,
+    right_max_concurrent: u32,
+) -> Ordering {
+    match (left_max_concurrent == 0, right_max_concurrent == 0) {
+        (true, true) => {
+            if left_in_flight < right_in_flight {
+                Ordering::Less
+            } else if left_in_flight > right_in_flight {
+                Ordering::Greater
+            } else {
+                Ordering::Equal
+            }
+        }
+        (true, false) => Ordering::Greater,
+        (false, true) => Ordering::Less,
+        (false, false) => {
+            let left_num = (left_in_flight as u64) * (right_max_concurrent as u64);
+            let right_num = (right_in_flight as u64) * (left_max_concurrent as u64);
+            if left_num < right_num {
+                Ordering::Less
+            } else if left_num > right_num {
+                Ordering::Greater
+            } else if left_in_flight < right_in_flight {
+                Ordering::Less
+            } else if left_in_flight > right_in_flight {
+                Ordering::Greater
+            } else {
+                Ordering::Equal
+            }
+        }
+    }
+}
+
+/// Utilization penalty in basis points (`0..=10_000`) for `RankedWorker.score`.
+#[must_use]
+const fn utilization_basis_points(in_flight: u32, max_concurrent: u32) -> i64 {
+    if max_concurrent == 0 {
+        return 10_000;
+    }
+    let bps = ((in_flight as u64) * 10_000) / (max_concurrent as u64);
+    if bps > 10_000 { 10_000 } else { bps as i64 }
+}
+
+/// Stateless deterministic Highest Random Weight (Rendezvous Hash) tie-breaker
+/// keyed by `(run_id, worker_identity)`. Breaks equal-load ties evenly across
+/// healthy workers during failover bursts instead of piling onto the
+/// lexicographically smallest `worker_id`.
+#[must_use]
+fn hrw_tie_break_weight(run_id: &str, identity: &WorkerIdentity) -> u64 {
+    let mut hasher = Sha256::new();
+    hasher.update(run_id.as_bytes());
+    hasher.update([0u8]);
+    hasher.update(identity.worker_id.as_bytes());
+    hasher.update([0u8]);
+    hasher.update(identity.incarnation_id.as_bytes());
+    hasher.update([0u8]);
+    hasher.update(identity.generation.to_be_bytes());
+    let digest = hasher.finalize();
+    u64::from_be_bytes([
+        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+    ])
+}
+
 #[derive(Debug, Default, Clone, Copy)]
 pub struct LeastLoadedPolicy;
 
@@ -86,36 +162,50 @@ impl PlacementPolicy for LeastLoadedPolicy {
         context: &PlacementContext,
         eligible: &[WorkerSnapshot],
     ) -> Result<Vec<RankedWorker>, PlacementError> {
-        let mut workers = eligible.to_vec();
         let preferred = context
             .attributes
             .get(PREFERRED_ENVIRONMENT_SHAPE_ATTRIBUTE);
-        workers.sort_by(|left, right| {
-            let left_warm = preferred
-                .is_some_and(|shape| left.warm_environment_shapes.contains(shape.as_str()));
-            let right_warm = preferred
-                .is_some_and(|shape| right.warm_environment_shapes.contains(shape.as_str()));
-            right_warm.cmp(&left_warm).then_with(|| {
-                left.in_flight
-                    .cmp(&right.in_flight)
-                    .then_with(|| left.identity.cmp(&right.identity))
-            })
-        });
-        Ok(workers
-            .into_iter()
+        let mut workers = eligible
+            .iter()
+            .cloned()
             .map(|worker| {
                 let warm = preferred
                     .is_some_and(|shape| worker.warm_environment_shapes.contains(shape.as_str()));
-                RankedWorker {
-                    identity: worker.identity,
-                    score: if warm { 1_000_000 } else { 0 } - i64::from(worker.in_flight),
-                    reason: if warm {
-                        "ready Environment shape, then least in-flight work"
-                    } else {
-                        "least in-flight work"
-                    }
-                    .to_string(),
+                let weight = hrw_tie_break_weight(&context.run_id, &worker.identity);
+                (worker, warm, weight)
+            })
+            .collect::<Vec<_>>();
+        workers.sort_by(
+            |(left, left_warm, left_hrw), (right, right_warm, right_hrw)| {
+                right_warm
+                    .cmp(left_warm)
+                    .then_with(|| {
+                        compare_worker_utilization(
+                            left.in_flight,
+                            left.manifest.capacity.max_concurrent,
+                            right.in_flight,
+                            right.manifest.capacity.max_concurrent,
+                        )
+                    })
+                    .then_with(|| right_hrw.cmp(left_hrw))
+                    .then_with(|| left.identity.cmp(&right.identity))
+            },
+        );
+        Ok(workers
+            .into_iter()
+            .map(|(worker, warm, _)| RankedWorker {
+                score: if warm { 1_000_000 } else { 0 }
+                    - utilization_basis_points(
+                        worker.in_flight,
+                        worker.manifest.capacity.max_concurrent,
+                    ),
+                reason: if warm {
+                    "ready Environment shape, then lowest utilization"
+                } else {
+                    "lowest utilization, deterministic HRW tie-break"
                 }
+                .to_string(),
+                identity: worker.identity,
             })
             .collect())
     }
@@ -210,7 +300,12 @@ fn rank_eligible(
 
 #[cfg(test)]
 mod tests {
-    use super::{RankedCandidateAdmission, ranked_candidate_admission};
+    use std::cmp::Ordering;
+
+    use super::{
+        RankedCandidateAdmission, compare_worker_utilization, ranked_candidate_admission,
+        utilization_basis_points,
+    };
 
     #[test]
     fn ranking_extension_result_requires_allowed_unique_identity() {
@@ -227,6 +322,71 @@ mod tests {
             (true, true, RankedCandidateAdmission::Duplicate),
         ] {
             assert_eq!(ranked_candidate_admission(allowed, seen), expected);
+        }
+    }
+
+    #[test]
+    fn utilization_comparator_boundary_values_and_total_preorder() {
+        // Boundary Value Analysis + Metamorphic Total-Preorder check across
+        // heterogeneous capacities, equal ratios, zero capacity, and u32::MAX.
+        assert_eq!(
+            compare_worker_utilization(3, 32, 2, 4),
+            Ordering::Less,
+            "9.4% utilization beats 50% utilization even with higher absolute in_flight"
+        );
+        assert_eq!(
+            compare_worker_utilization(1, 4, 2, 8),
+            Ordering::Less,
+            "equal 25% ratio prefers lower absolute in_flight"
+        );
+        assert_eq!(
+            compare_worker_utilization(1, 0, 4, 4),
+            Ordering::Greater,
+            "zero-capacity worker ranks behind positive-capacity worker"
+        );
+        assert_eq!(
+            compare_worker_utilization(u32::MAX, u32::MAX, u32::MAX, u32::MAX),
+            Ordering::Equal
+        );
+        assert_eq!(utilization_basis_points(0, 4), 0);
+        assert_eq!(utilization_basis_points(2, 4), 5_000);
+        assert_eq!(utilization_basis_points(4, 4), 10_000);
+        assert_eq!(utilization_basis_points(0, 0), 10_000);
+        assert_eq!(utilization_basis_points(u32::MAX, 1), 10_000);
+
+        let samples = [
+            (0, 0),
+            (1, 0),
+            (0, 1),
+            (0, 4),
+            (1, 4),
+            (2, 8),
+            (2, 4),
+            (3, 32),
+            (4, 4),
+            (u32::MAX, u32::MAX),
+        ];
+        for &a in &samples {
+            assert_eq!(
+                compare_worker_utilization(a.0, a.1, a.0, a.1),
+                Ordering::Equal
+            );
+            for &b in &samples {
+                let ab = compare_worker_utilization(a.0, a.1, b.0, b.1);
+                let ba = compare_worker_utilization(b.0, b.1, a.0, a.1);
+                assert_eq!(ab, ba.reverse(), "antisymmetry for {a:?} vs {b:?}");
+                for &c in &samples {
+                    let bc = compare_worker_utilization(b.0, b.1, c.0, c.1);
+                    let ac = compare_worker_utilization(a.0, a.1, c.0, c.1);
+                    if ab != Ordering::Greater && bc != Ordering::Greater {
+                        assert_ne!(
+                            ac,
+                            Ordering::Greater,
+                            "transitivity for {a:?}, {b:?}, {c:?}"
+                        );
+                    }
+                }
+            }
         }
     }
 }
@@ -250,5 +410,53 @@ fn placement_extension_admits_only_allowed_unique_identity() {
         assert_eq!(admission, RankedCandidateAdmission::Ineligible);
     } else if was_already_seen {
         assert_eq!(admission, RankedCandidateAdmission::Duplicate);
+    }
+}
+
+#[cfg(kani)]
+/// @obligation worker.placement_extension_cannot_widen_eligibility
+#[kani::proof]
+fn utilization_comparator_is_strict_weak_ordering_without_overflow() {
+    // 1. Extreme u32 boundaries: prove overflow-freedom and basis-points bounds
+    //    at u32::MAX and 0.
+    let extremes = [0u32, 1, 2, u32::MAX - 1, u32::MAX];
+    let i = kani::any::<usize>();
+    let j = kani::any::<usize>();
+    kani::assume(i < extremes.len() && j < extremes.len());
+    let ex_load = extremes[i];
+    let ex_cap = extremes[j];
+    assert_eq!(
+        compare_worker_utilization(ex_load, ex_cap, ex_load, ex_cap),
+        Ordering::Equal
+    );
+    let bps = utilization_basis_points(ex_load, ex_cap);
+    assert!((0..=10_000).contains(&bps));
+
+    // 2. Bounded 4-bit symbolic domain (0..=15): prove reflexivity, antisymmetry,
+    //    and transitivity across all coprime, reducible, and zero-capacity ratios.
+    let a_load = u32::from(kani::any::<u8>() & 15);
+    let a_cap = u32::from(kani::any::<u8>() & 15);
+    let b_load = u32::from(kani::any::<u8>() & 15);
+    let b_cap = u32::from(kani::any::<u8>() & 15);
+    let c_load = u32::from(kani::any::<u8>() & 15);
+    let c_cap = u32::from(kani::any::<u8>() & 15);
+
+    assert_eq!(
+        compare_worker_utilization(a_load, a_cap, a_load, a_cap),
+        Ordering::Equal
+    );
+    assert!((0..=10_000).contains(&utilization_basis_points(a_load, a_cap)));
+
+    let ab = compare_worker_utilization(a_load, a_cap, b_load, b_cap);
+    let ba = compare_worker_utilization(b_load, b_cap, a_load, a_cap);
+    assert_eq!(ab, ba.reverse());
+
+    let bc = compare_worker_utilization(b_load, b_cap, c_load, c_cap);
+    let ac = compare_worker_utilization(a_load, a_cap, c_load, c_cap);
+    if ab != Ordering::Greater && bc != Ordering::Greater {
+        assert_ne!(ac, Ordering::Greater);
+        if ab == Ordering::Less || bc == Ordering::Less {
+            assert_eq!(ac, Ordering::Less);
+        }
     }
 }

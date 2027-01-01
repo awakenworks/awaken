@@ -1,7 +1,5 @@
 import { text as uiText } from "../../i18n";
-import {
-  useConfirm as useSharedConfirm,
-} from "@awaken/ui";
+import { useConfirm as useSharedConfirm } from "@awaken/ui/core";
 import { useCallback } from "react";
 import { useApp } from "../../lib/app-state";
 

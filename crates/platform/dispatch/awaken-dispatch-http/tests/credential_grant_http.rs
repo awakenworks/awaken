@@ -170,14 +170,14 @@ async fn serve(
 ) -> Coordinator {
     let dispatch_clock = Arc::new(awaken_lease_testkit::ManualClock::new(10));
     let mem = Arc::new(MemoryDispatchStore::new(dispatch_clock.clone()));
-    let base = worker_dispatch_dependencies(
-        mem,
-        ready_workers_with_manifest(
-            &["worker-1", "worker-2"],
-            &current_dispatch_codec_manifest(),
-        ),
-        Arc::new(ManualClock::new(10)),
+    let workers = ready_workers_with_manifest(
+        &["worker-1", "worker-2"],
+        &current_dispatch_codec_manifest(),
     );
+    // Keep worker-1 strictly least-loaded so HRW equal-load tie-breaking never
+    // routes the initial claim to the foreign-holder peer worker-2.
+    workers.set_in_flight("worker-2", 1);
+    let base = worker_dispatch_dependencies(mem, workers, Arc::new(ManualClock::new(10)));
     let service = Arc::new(WorkerDispatchService::new(RegisteredDispatchDependencies {
         lease_policy: Arc::new(FixedWorkerLeasePolicy::new(1_000)),
         credential_grants: issuers,

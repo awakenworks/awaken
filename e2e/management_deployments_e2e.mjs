@@ -10,6 +10,7 @@
 import assert from 'node:assert/strict';
 import Anthropic from '@anthropic-ai/sdk';
 import { withScenarioServer, pass, retryableReadStatus, waitForValue } from './harness.mjs';
+import { startCalcFixture } from './fixtures/mcp_calc_fixture.mjs';
 
 /**
  * Causal graph
@@ -66,6 +67,7 @@ async function drain(pagePromise) {
 }
 
 async function main() {
+  const calcFixture = await startCalcFixture('deployment-budget-e2e', { allowAnonymous: true });
   try {
     await withScenarioServer('management', 'mcp', Number(process.env.E2E_PORT), async (baseUrl) => {
       const client = new Anthropic({ apiKey: 'e2e-dummy', baseURL: baseUrl, maxRetries: 0 });
@@ -368,9 +370,25 @@ async function main() {
       assert.equal(thirdBudgetSession.budget, null, 'D12 null applies to later Session only');
       pass('Deployment budget create/update/null freezes independently onto each Session');
 
+      const budgetEnvironment = await client.beta.environments.create({
+        name: 'deployment-budget-e2e',
+        config: { type: 'cloud', networking: { type: 'unrestricted' } },
+        betas: BETAS,
+      });
+      const budgetGatedAgent = await client.beta.agents.create({
+        name: 'deployment-budget-gated-agent',
+        model: 'management',
+        mcp_servers: [{ name: 'calc', type: 'url', url: calcFixture.url }],
+        tools: [{
+          type: 'mcp_toolset',
+          mcp_server_name: 'calc',
+          default_config: { enabled: true, permission_policy: { type: 'always_ask' } },
+        }],
+        betas: BETAS,
+      });
       const lowBudgetDeployment = await client.beta.deployments.create({
-        agent: deploymentAgent.id,
-        environment_id: environment.id,
+        agent: budgetGatedAgent.id,
+        environment_id: budgetEnvironment.id,
         name: 'budget-reached',
         initial_events: [{ type: 'user.message', content: [{ type: 'text', text: 'add 2 3' }] }],
         budget: { type: 'limit', max_list_cost: { amount: '1', currency: 'USD' } },
@@ -483,6 +501,8 @@ async function main() {
   } catch (err) {
     console.error('E2E FAIL:', err);
     process.exitCode = 1;
+  } finally {
+    await calcFixture.close();
   }
 }
 

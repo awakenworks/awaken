@@ -99,6 +99,8 @@ impl ResolvedDeployment {
                 "config_file_exists": self.config_file_exists,
                 "no_browser": self.no_browser,
                 "ai_sdk_browser_origins": self.ai_sdk_browser_cors.origins(),
+                "browser_origins": self.ai_sdk_browser_cors.ag_ui_origins(),
+                "client_base_url": self.ai_sdk_browser_cors.client_base_url(),
                 "run_local_pool": self.run_local_pool,
                 "identity_mode": identity_mode_name(self.identity_mode),
                 "cloud_models": self.cloud_models.as_str(),

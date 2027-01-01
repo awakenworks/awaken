@@ -260,11 +260,64 @@ fn verified_closure(
             return Err(Gap::IdentityMismatch);
         }
         match fact {
-            AttemptPhysicalFact::IndependentClosure { record } => found = Some(record.clone()),
+            AttemptPhysicalFact::IndependentClosure { record } => match record.kind() {
+                awaken_dispatch_contract::AttemptClosureKind::AllExecutionStopped
+                | awaken_dispatch_contract::AttemptClosureKind::ControlledExecutionClosed => {
+                    found = Some(record.clone());
+                }
+                awaken_dispatch_contract::AttemptClosureKind::OperatorQuarantined => {
+                    // Explicit operator quarantine retires an unprovable slot
+                    // without asserting automated quiescence or effect safety.
+                    return Err(Gap::InventoryIncomplete);
+                }
+            },
             AttemptPhysicalFact::Acknowledgement { .. } => return Err(Gap::OrdinaryReturnOnly),
         }
     }
     found.ok_or(Gap::AttemptStillOpen)
+}
+
+async fn classify_unclosed_attempt<R>(
+    entry: &PhysicalAttempt,
+    reads: &R,
+    session_id: &awaken_session_types::SessionId,
+) -> Gap
+where
+    R: awaken_session_execution_contract::ThreadReads + ?Sized,
+{
+    if entry.binding.is_none() {
+        // Legacy unbound physical attempts on a terminal Session have no
+        // execution binding for any automated stop source to verify.
+        return Gap::UnprovableOccupiedAttempt;
+    }
+    let Some(thread_id) = entry.thread_id.as_ref() else {
+        return Gap::AttemptStillOpen;
+    };
+    let Ok(Some(snapshot)) = reads
+        .session_thread_recovery_snapshot(session_id, &thread_id.0)
+        .await
+    else {
+        return Gap::AttemptStillOpen;
+    };
+    let ended_indeterminate = snapshot
+        .run_record(&entry.claim.run_id)
+        .ok()
+        .flatten()
+        .is_some_and(|record| {
+            matches!(
+                record.state,
+                awaken_agent_contract::agent::run::RunState::Ended(
+                    awaken_agent_contract::agent::run::EndCause::Indeterminate
+                )
+            )
+        });
+    if ended_indeterminate
+        && crate::NativeAttemptFootprint::decode_for_run(&snapshot, &entry.claim.run_id)
+            .is_ok_and(|footprint| footprint.is_unspecified())
+    {
+        return Gap::UnprovableOccupiedAttempt;
+    }
+    Gap::AttemptStillOpen
 }
 
 async fn original_closure_records<
@@ -381,6 +434,9 @@ where
                     run_id: record.attempt().claim.run_id.0.clone(),
                     evidence_ref: record.evidence_ref().to_owned(),
                 });
+            }
+            Err(Gap::AttemptStillOpen) => {
+                return unknown(classify_unclosed_attempt(entry, reads, &session.session_id).await);
             }
             Err(gap) => return unknown(gap),
         }
@@ -1249,7 +1305,11 @@ mod tests {
                     vec![RunRecord {
                         id: run,
                         thread_id: thread.clone(),
-                        state: RunState::Ended(EndCause::Indeterminate),
+                        state: if rule == 6 && thread == child {
+                            RunState::Running
+                        } else {
+                            RunState::Ended(EndCause::Indeterminate)
+                        },
                     }],
                     Vec::new(),
                     Vec::new(),
@@ -1299,13 +1359,29 @@ mod tests {
                     .into_iter()
                     .enumerate()
             {
+                let (owner, binding) = if rule == 6 && index == 1 {
+                    let worker = awaken_worker_contract::WorkerIdentity::new(
+                        format!("worker-{index}"),
+                        "incarnation",
+                        1,
+                    );
+                    let binding = awaken_dispatch_contract::dispatch::AttemptExecutionBinding::new(
+                        worker.clone(),
+                        "local-process",
+                        "pid:4242",
+                    )
+                    .unwrap();
+                    (worker.lease_owner(), Some(binding))
+                } else {
+                    (format!("worker-{index}"), None)
+                };
                 let mut entry = PhysicalAttempt {
                     claim: RunClaim {
                         run_id: run,
-                        owner: format!("worker-{index}"),
+                        owner,
                         epoch: 1,
                     },
-                    binding: None,
+                    binding,
                     thread_id: Some(thread),
                     session_thread_id: Some(ThreadId(id.as_str().into())),
                     closing: false,
@@ -1487,6 +1563,107 @@ mod tests {
             }
         }
     }
+
+    #[tokio::test]
+    async fn unclosed_attempts_distinguish_unprovable_from_still_open() {
+        use awaken_agent_contract::agent::state::StateKey;
+        use awaken_dispatch_contract::dispatch::AttemptExecutionBinding;
+        use awaken_dispatch_contract::{
+            DispatchCursor, DispatchOperation, DispatchOperationalEvent,
+        };
+        use awaken_runtime_contract::attempt_termination::{
+            ActiveNativeAttemptCoverage, NativeAttemptCoverage,
+        };
+        use awaken_worker_contract::WorkerIdentity;
+
+        // Decision table for an admitted attempt with no closure fact on a
+        // frozen terminal Session:
+        // U1 legacy unbound (`binding: None`) -> UnprovableOccupiedAttempt
+        // U2 bound + Ended(Indeterminate) + Unspecified native coverage (opaque ACP) -> UnprovableOccupiedAttempt
+        // U3 bound + Running -> AttemptStillOpen
+        // U4 bound + Ended(Indeterminate) + JournalledV1 native coverage -> AttemptStillOpen
+        for case in [
+            "unbound",
+            "opaque-indeterminate",
+            "bound-running",
+            "native-indeterminate",
+        ] {
+            let session_id = SessionId::from(format!("unclosed-{case}"));
+            let run_id = RunId(format!("run-{case}"));
+            let thread = ThreadId(session_id.as_str().to_owned());
+            let mut session = recovery_session(session_id.as_str());
+            session.execution = awaken_session_contract::SessionExecutionState::Terminated;
+            session.ensure_terminal_cleanup_fence();
+            session.freeze_terminal_cleanup_targets([], 1, 17).unwrap();
+
+            let mut snapshot = recovery_snapshot(
+                &thread.0,
+                vec![RunRecord {
+                    id: run_id.clone(),
+                    thread_id: thread.clone(),
+                    state: if case == "bound-running" {
+                        RunState::Running
+                    } else {
+                        RunState::Ended(EndCause::Indeterminate)
+                    },
+                }],
+                Vec::new(),
+                Vec::new(),
+            );
+            if case == "native-indeterminate" {
+                let mut marker =
+                    ActiveNativeAttemptCoverage::write(&NativeAttemptCoverage::JournalledV1);
+                marker.run_id = Some(run_id.clone());
+                snapshot.state = vec![marker];
+                snapshot.state_commit_cursors = vec![1];
+            }
+            let runtime = Arc::new(RecoveryHistory::default());
+            runtime.set_recovery_snapshot(session_id.as_str(), &thread, snapshot);
+
+            let (owner, binding) = if case == "unbound" {
+                ("legacy-worker:1:dead".to_owned(), None)
+            } else {
+                let worker = WorkerIdentity::new("worker-a", "incarnation-1", 1);
+                let binding =
+                    AttemptExecutionBinding::new(worker.clone(), "local-process", "pid:9001")
+                        .unwrap();
+                (worker.lease_owner(), Some(binding))
+            };
+            let attempt = PhysicalAttempt {
+                claim: RunClaim {
+                    run_id,
+                    owner,
+                    epoch: 1,
+                },
+                binding,
+                thread_id: Some(thread.clone()),
+                session_thread_id: Some(thread),
+                closing: false,
+            };
+            let source = RecoverySource {
+                events: vec![DispatchOperationalEvent {
+                    cursor: DispatchCursor(1),
+                    recorded_at_ms: Some(1),
+                    operation: DispatchOperation::AttemptAdmitted { attempt },
+                }],
+                closures: Some(Vec::new()),
+                calls: 0.into(),
+                unavailable: false.into(),
+                on_closure_read: None,
+            };
+
+            let observed = read_execution_recovery(&source, runtime.as_ref(), &session).await;
+            let expected = match case {
+                "unbound" | "opaque-indeterminate" => Gap::UnprovableOccupiedAttempt,
+                _ => Gap::AttemptStillOpen,
+            };
+            assert_eq!(
+                observed,
+                Observation::NotProven { reason: expected },
+                "case={case}"
+            );
+        }
+    }
 }
 #[cfg(test)]
 mod fast_pending_tests {
@@ -1533,6 +1710,42 @@ mod fast_pending_tests {
         assert!(
             !exact_expired_slot_remains(&claim, Some(&replacement)),
             "P2/E2"
+        );
+    }
+
+    #[test]
+    fn operator_quarantined_closure_never_upgrades_to_effects_closed() {
+        // Q7 safety boundary: an explicit `OperatorQuarantined` closure fact
+        // retires an unprovable physical slot without asserting automated
+        // quiescence or safe effect replay. `verified_closure` must fail closed
+        // to `Gap::InventoryIncomplete` so recovery projects `NeedsDecision`,
+        // never `EffectsClosed`.
+        let entry = awaken_dispatch_contract::dispatch::PhysicalAttempt {
+            closing: false,
+            claim: awaken_worker_contract::RunClaim {
+                run_id: RunId("run-quarantined".into()),
+                owner: "flow-awaken-worker:21:b19a622b80c10adc81b64111c027cf8b".into(),
+                epoch: 1,
+            },
+            binding: None,
+            thread_id: Some(awaken_agent_contract::agent::thread::Id(
+                "sesn_quarantined".into(),
+            )),
+            session_thread_id: None,
+        };
+        let mut closed = entry.clone();
+        closed.closing = true;
+        let record = AttemptClosureRecord::try_new(
+            closed,
+            awaken_dispatch_contract::AttemptClosureKind::OperatorQuarantined,
+            "operator-quarantine:flow:run-quarantined:verified-dead",
+        )
+        .unwrap();
+        let facts = [AttemptPhysicalFact::IndependentClosure { record }];
+        assert_eq!(
+            verified_closure(&entry, &facts),
+            Err(Gap::InventoryIncomplete),
+            "Q7 OperatorQuarantined must never satisfy automated EffectsClosed"
         );
     }
 }

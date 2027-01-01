@@ -23,6 +23,16 @@ pub struct ClaimedCommitCommand {
     pub operation: awaken_agent_contract::thread::commit::operation::CommitOperation,
 }
 
+/// Recovery snapshot piggybacked inside a [`Claimed`] response so the Worker
+/// can initialize its local recovery projection without a separate
+/// `/v1/worker/recovery/snapshot` round-trip.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ClaimedRecoverySnapshot {
+    pub snapshot: Box<awaken_agent_contract::thread::read::recovery::RunRecoverySnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix: Option<awaken_agent_contract::thread::read::recovery::ThreadPrefixRef>,
+}
+
 /// A claimed, ready-to-run dispatch and the run's undelivered pending input.
 /// `pending` is normally empty for a fresh Run, but contains an immediate
 /// Run-bound input when an Outbox message atomically admitted that continuation.
@@ -76,6 +86,18 @@ pub struct Claimed {
     /// it; registered remote claims always persist and return it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assignment: Option<WorkerAssignment>,
+    /// Optional recovery snapshot piggybacked by the Coordinator inside the claim
+    /// response. Best-effort optimization: omitted when unavailable or for legacy
+    /// Coordinators, in which case the Worker falls back to `/v1/worker/recovery/snapshot`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_recovery_snapshot: Option<ClaimedRecoverySnapshot>,
+    /// Optional frozen Session realization directive piggybacked by the Coordinator
+    /// inside the claim response (opaque JSON to avoid a circular contract
+    /// dependency on `awaken-session-execution-contract`). Best-effort optimization:
+    /// omitted when unavailable, in which case the Worker falls back to
+    /// `/v1/worker/session/resume`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_session_directive: Option<serde_json::Value>,
 }
 
 /// One logical remote acquisition, retained independently of the transport.

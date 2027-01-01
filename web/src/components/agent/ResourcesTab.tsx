@@ -4,7 +4,7 @@
 import { text as uiText, useTranslationUpdates } from "../../i18n";
 import ApiProblemNotice from "../app/ApiProblemNotice";
 import { ArrowRight, Plus, TriangleAlert, X } from "@awaken/ui/icons";
-import { InlineNotice, Button } from "@awaken/ui";
+import { Button, InlineNotice } from "@awaken/ui/core";
 // Agent default inputs (ADR-0063): typed File/Memory/Repository identities composed
 // with temporary Session attachments. Skills are configured under Build / Skills & MCP and
 // outputs belong to the Environment, so neither appears in this input editor.

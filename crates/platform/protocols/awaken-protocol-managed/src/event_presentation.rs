@@ -122,6 +122,8 @@ mod tests {
             kind: OutboundKind::AgentCustomToolUse {
                 name: "propose_command".into(),
                 input: json!({"agent":{"system":"person's actual input"},"citations":["source"]}),
+                evaluated_permission: None,
+                evaluation: None,
                 session_thread_id: None,
             },
         };

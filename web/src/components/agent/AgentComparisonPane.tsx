@@ -1,6 +1,6 @@
 // @formal surface requirement=control.agent_profiles.immutable_profile
 // @formal reason: Side-by-side trial reads the Draft beside an immutable published Agent profile.
-import { Button, CheckboxField, InlineNotice, TextAreaField } from "@awaken/ui";
+import { Button, CheckboxField, InlineNotice, TextAreaField } from "@awaken/ui/core";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { isManagedSessionActiveStatus } from "@awaken/managed-session-projection";
 import { text as uiText, useTranslationUpdates } from "../../i18n";

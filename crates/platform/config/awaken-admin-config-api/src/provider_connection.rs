@@ -303,37 +303,62 @@ impl ProviderConnectionService {
             }
         };
 
-        let models = match &authentication {
-            ConnectionCredential::ApiKey(secret) => {
-                self.discovery
-                    .discover_with_secret(&discovery_endpoint, secret)
-                    .await
-            }
-            ConnectionCredential::OAuth(helper) => {
-                let probe = CredentialSource {
-                    id: CredentialSourceId("cred:provider-connection-probe".into()),
-                    replacement_of: None,
-                    workspace_id: command.workspace_id.clone(),
-                    kind: CredentialKind::Oauth,
-                    descriptor: None,
-                    provider_id: Some(command.provider_id.clone()),
-                    protocol_endpoint_id: Some(endpoint.id.0.clone()),
-                    env_key: None,
-                    material_ref: None,
-                    auxiliary_material_refs: Default::default(),
-                    oauth_command: Some(helper.command()),
-                    worker_local_binding: None,
-                    status: CredentialStatus::Active,
-                    version: 1,
-                };
-                self.discovery.discover(&discovery_endpoint, &probe).await
-            }
-            ConnectionCredential::Existing(credential) => {
-                self.discovery
-                    .discover(&discovery_endpoint, credential.as_ref())
-                    .await
-            }
-        }?;
+        let explicit_system_one_models: Vec<DiscoveredModel> =
+            if command.dialect == ApiDialect::SystemOne {
+                command
+                    .configuration
+                    .get("model_ids")
+                    .or_else(|| command.configuration.get("model_id"))
+                    .map(|raw| {
+                        raw.split(',')
+                            .map(str::trim)
+                            .filter(|id| !id.is_empty())
+                            .map(|id| DiscoveredModel {
+                                model_id: id.to_string(),
+                                upstream_model: None,
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+
+        let models = if !explicit_system_one_models.is_empty() {
+            explicit_system_one_models
+        } else {
+            match &authentication {
+                ConnectionCredential::ApiKey(secret) => {
+                    self.discovery
+                        .discover_with_secret(&discovery_endpoint, secret)
+                        .await
+                }
+                ConnectionCredential::OAuth(helper) => {
+                    let probe = CredentialSource {
+                        id: CredentialSourceId("cred:provider-connection-probe".into()),
+                        replacement_of: None,
+                        workspace_id: command.workspace_id.clone(),
+                        kind: CredentialKind::Oauth,
+                        descriptor: None,
+                        provider_id: Some(command.provider_id.clone()),
+                        protocol_endpoint_id: Some(endpoint.id.0.clone()),
+                        env_key: None,
+                        material_ref: None,
+                        auxiliary_material_refs: Default::default(),
+                        oauth_command: Some(helper.command()),
+                        worker_local_binding: None,
+                        status: CredentialStatus::Active,
+                        version: 1,
+                    };
+                    self.discovery.discover(&discovery_endpoint, &probe).await
+                }
+                ConnectionCredential::Existing(credential) => {
+                    self.discovery
+                        .discover(&discovery_endpoint, credential.as_ref())
+                        .await
+                }
+            }?
+        };
         let models = provider_compatible_models(
             command.dialect,
             command
@@ -579,7 +604,8 @@ fn installed_dialect_auth_methods(
         ApiDialect::AnthropicMessages
         | ApiDialect::OpenAiChat
         | ApiDialect::OpenAiResponses
-        | ApiDialect::Gemini => vec![awaken_model_catalog::ProviderAuthMethod::ApiKey],
+        | ApiDialect::Gemini
+        | ApiDialect::SystemOne => vec![awaken_model_catalog::ProviderAuthMethod::ApiKey],
     }
 }
 

@@ -169,37 +169,34 @@ impl FileContentSource<ResourceOperationFence> for HttpFileContentSource {
                 "Workspace and File identities must not be empty",
             ));
         }
-        let request = self
-            .upstream
-            .http_client()
-            .post(format!("{}{FILE_CONTENT_PATH}", self.upstream.base_url()))
-            .json(&FileContentRequest {
-                authority: authority.clone(),
-                identity: self.upstream.worker_identity().cloned(),
-                workspace_id: workspace_id.to_owned(),
-                file_id: file_id.to_owned(),
-                purpose: purpose.clone(),
-            });
-        let request = self
-            .upstream
-            .authorize_request("POST", FILE_CONTENT_PATH, request)
-            .map_err(FileContentSourceError::new)?;
-        let response = request
-            .send()
-            .await
-            .map_err(|error| FileContentSourceError::new(error.to_string()))?;
-        if response.status() == http::StatusCode::NOT_FOUND {
+        let payload = FileContentRequest {
+            authority: authority.clone(),
+            identity: self.upstream.worker_identity().cloned(),
+            workspace_id: workspace_id.to_owned(),
+            file_id: file_id.to_owned(),
+            purpose: purpose.clone(),
+        };
+        let response = crate::bounded_http::send_idempotent_worker_post_bounded(
+            &self.upstream,
+            FILE_CONTENT_PATH,
+            &payload,
+            crate::bounded_http::MAX_FILE_CONTENT_BYTES,
+            "File content response",
+        )
+        .await
+        .map_err(FileContentSourceError::new)?;
+        if response.status == http::StatusCode::NOT_FOUND {
             return Ok(None);
         }
-        if response.status() != http::StatusCode::OK {
+        if response.status != http::StatusCode::OK {
             return Err(FileContentSourceError::new(format!(
                 "File content authority returned HTTP {}",
-                response.status()
+                response.status
             )));
         }
         use base64::Engine as _;
         let metadata = response
-            .headers()
+            .headers
             .get(FILE_CONTENT_METADATA_HEADER)
             .and_then(|value| value.to_str().ok())
             .filter(|value| !value.trim().is_empty())
@@ -220,11 +217,7 @@ impl FileContentSource<ResourceOperationFence> for HttpFileContentSource {
                 "File response metadata does not match the requested File",
             ));
         }
-        let bytes = response
-            .bytes()
-            .await
-            .map_err(|error| FileContentSourceError::new(error.to_string()))?
-            .to_vec();
+        let bytes = response.body;
         let actual = content_id(&bytes);
         if actual != metadata.content_id {
             return Err(FileContentSourceError::new(format!(

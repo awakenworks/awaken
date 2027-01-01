@@ -107,6 +107,23 @@ mod tests {
         assert!(
             !policy.realizes_provider_server_tool("claude", &ProviderServerTool::OpenAiWebSearch,)
         );
+        let configured = ProviderServerTool::openai_web_search_with(
+            awaken_runtime_contract::resolved::OpenAiWebSearchParameters {
+                allowed_domains: vec!["docs.rs".into()],
+                ..Default::default()
+            },
+        );
+        for cli in ["codex", "claude", "gemini", unknown] {
+            assert!(
+                !policy.realizes_provider_server_tool(cli, &configured),
+                "ACP CLI `{cli}` must fail closed on OpenAiWebSearchConfigured with domain/location filters"
+            );
+        }
+        let empty_configured = ProviderServerTool::openai_web_search_with(Default::default());
+        assert!(
+            policy.realizes_provider_server_tool("codex", &empty_configured),
+            "empty OpenAiWebSearchParameters normalizes to OpenAiWebSearch for Codex ACP compatibility"
+        );
         let profile = awaken_acp_contract::AcpWorkerProfile::new(["codex".into()], policy)
             .expect("canonical id admits one exact Worker route");
         assert_eq!(profile.cli_ids().collect::<Vec<_>>(), vec!["codex"]);

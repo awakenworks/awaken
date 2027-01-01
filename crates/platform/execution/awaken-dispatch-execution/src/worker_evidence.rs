@@ -1,3 +1,5 @@
+// @formal surface obligation=session_execution.terminal_state_never_reopens
+// @formal reason: Boundary predicates deciding committed-terminal and quiescent-cancelled readiness plus Worker evidence retirement ports.
 //! Exact closed-idle Worker retirement port for the process maintenance scan.
 
 use awaken_dispatch_contract::dispatch::PhysicalAttempt;
@@ -51,6 +53,26 @@ pub fn committed_terminal_ready(
             "terminal closure names another committed Run or Thread",
         )),
     }
+}
+
+/// Whether a quiescent dispatch with an unapplied durable cancellation request
+/// is eligible for Environment-free boundary terminal settlement without
+/// invoking an executor.
+///
+/// Only `Pending` and `Awaiting` rows with `cancellation_requested == true`
+/// and no active physical attempt qualify: `Leased` or occupied rows may still
+/// have live or unclosed Worker execution, and uncancelled rows are ordinary
+/// queued work. Callers must still evaluate [`committed_terminal_ready`] first
+/// (so `IdentityConflict` fails closed and exact committed terminal causes win)
+/// and verify `load_physical_attempt` agrees before taking the terminal claim.
+#[must_use]
+pub fn cancelled_quiescent_terminal_ready(summary: &DispatchSummary) -> bool {
+    matches!(
+        summary.state,
+        awaken_dispatch_contract::DispatchState::Pending
+            | awaken_dispatch_contract::DispatchState::Awaiting
+    ) && summary.cancellation_requested
+        && !summary.physical_attempt_active
 }
 
 /// The Host scans and expires Registry records; Coordinator Ingress retains the

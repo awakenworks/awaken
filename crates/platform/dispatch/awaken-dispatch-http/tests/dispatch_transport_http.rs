@@ -1031,13 +1031,17 @@ async fn a_db_less_worker_claims_renews_and_settles_over_http() {
     // nothing.
     let mem = Arc::new(MemoryDispatchStore::new(awaken_time::system_clock()));
     let clock = Arc::new(ManualClock::new(0));
+    let workers = ready_workers(&["worker-1", "worker-2"]);
+    // Keep worker-1 strictly least-loaded so HRW equal-load tie-breaking never
+    // routes initial claims to the peer worker-2.
+    workers.set_in_flight("worker-2", 1);
     let router = dispatch_transport_router_with_service(Arc::new(WorkerDispatchService::new(
         RegisteredDispatchDependencies {
             lease_policy: Arc::new(FixedWorkerLeasePolicy::new(30_000)),
             recovery: Arc::new(CommittedRunRecovery(RunState::Ended(EndCause::NaturalEnd))),
             ..worker_dispatch_dependencies(
                 mem.clone() as Arc<dyn WorkerDispatchAuthority>,
-                ready_workers(&["worker-1", "worker-2"]),
+                workers,
                 clock.clone(),
             )
         },

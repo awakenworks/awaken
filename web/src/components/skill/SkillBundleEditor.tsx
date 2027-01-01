@@ -2,7 +2,7 @@
 // @formal reason: One ephemeral bundle editor submits only the canonical Skills API; the browser is not a content store.
 import { text as uiText, useTranslationUpdates } from "../../i18n";
 import { Box, FileText, Play } from "@awaken/ui/icons";
-import { InlineNotice, Button, Card } from "@awaken/ui";
+import { Button, Card, InlineNotice } from "@awaken/ui/core";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useLocation } from "react-router";
 import { useMutation } from "@tanstack/react-query";
@@ -13,6 +13,7 @@ import ApiProblemNotice from "../app/ApiProblemNotice";
 import { decoder, encoder, exactSkillVersion, multipart, sameBytes, skillFilesFromTar, skillNeedsSandbox, textFile, type DraftFile } from "../../lib/skill-bundle";
 import type { AssistantSkillProposal } from "../../lib/assistant-events";
 import { useUnsavedGuard } from "../../lib/useUnsavedGuard";
+import AgentInlineAssist, { normalizeSingleFieldProposal } from "../agent/AgentInlineAssist";
 
 export interface SavedSkillVersion { skillId: string; version: string }
 
@@ -200,7 +201,7 @@ export default function SkillBundleEditor({ path, skill, proposal, inline = fals
             }}>{uiText("New")}</Button>
           </div>
           {files.map((file) => (
-            <Button key={file.path} className="mono" variant={selected === file.path ? "primary" : "ghost"} style={{ width: "100%", textAlign: "left", marginBottom: 2 }} onClick={() => setSelected(file.path)}>{(file.executable ? <Play label={uiText("Executable")} /> : null)}{file.path}</Button>
+            <Button key={file.path} className="mono" variant={selected === file.path ? "primary" : "ghost"} style={{ width: "100%", textAlign: "start", marginBottom: 2 }} onClick={() => setSelected(file.path)}>{(file.executable ? <Play label={uiText("Executable")} /> : null)}{file.path}</Button>
           ))}
         </Card>
         <div className="stack">
@@ -226,7 +227,70 @@ export default function SkillBundleEditor({ path, skill, proposal, inline = fals
                 {uiText("Executable script")}
               </label>
               {(textFile(selectedFile) ? (
-                <TextAreaField label={uiText("File content")} mono style={{ minHeight: 350 }} value={decoder.decode(selectedFile.bytes)} onChange={(event) => replaceFile(selectedFile.path, (file) => ({ ...file, bytes: encoder.encode(event.target.value) }))} />
+                <>
+                  <AgentInlineAssist<"content">
+                    key={selectedFile.path}
+                    kind="skill_draft"
+                    targetField="content"
+                    current={{
+                      display_title: displayTitle || skill?.display_title || skill?.id || "",
+                      path: selectedFile.path,
+                      content: decoder.decode(selectedFile.bytes),
+                      files: files.map((file) => file.path),
+                    }}
+                    values={{ content: decoder.decode(selectedFile.bytes) }}
+                    hasContent={Boolean(decoder.decode(selectedFile.bytes).trim())}
+                    defaultEmptyInstruction={selectedFile.path === "SKILL.md"
+                      ? "Draft a complete SKILL.md from the Skill's display title with clear purpose, trigger criteria, step-by-step instructions, and constraints."
+                      : `Draft concise, well-structured content for ${selectedFile.path} supporting this Skill.`}
+                    presets={[
+                      {
+                        id: "structure_skill",
+                        label: uiText("Structure & clarify"),
+                        description: uiText("Organize purpose, triggers, steps, and constraints."),
+                        instruction: "Structure and clarify this Skill file with clear purpose, trigger criteria, workflow steps, and guardrails.",
+                      },
+                      {
+                        id: "add_examples",
+                        label: uiText("Add examples"),
+                        description: uiText("Include concise input/output examples and edge cases."),
+                        instruction: "Add concrete input/output examples and edge cases to this Skill file.",
+                      },
+                      {
+                        id: "make_concise",
+                        label: uiText("Make concise"),
+                        description: uiText("Tighten wording while keeping actionable rules."),
+                        instruction: "Make this Skill file more concise without removing essential instructions.",
+                      },
+                    ]}
+                    allowCustomInstruction
+                    triggerLabels={{
+                      generate: selectedFile.path === "SKILL.md" ? uiText("Generate SKILL.md") : uiText("Generate file"),
+                      optimize: uiText("AI Optimize"),
+                    }}
+                    normalizeProposal={(proposal) => normalizeSingleFieldProposal(
+                      proposal,
+                      "content",
+                      selectedFile.path,
+                      ["instructions", "markdown", "body", "skill_md"],
+                    )}
+                    onApply={(applied) => {
+                      if (applied.content !== undefined) {
+                        replaceFile(selectedFile.path, (file) => ({ ...file, bytes: encoder.encode(applied.content!) }));
+                      }
+                    }}
+                    onUndo={(previous) => {
+                      if (previous.content !== undefined) {
+                        replaceFile(selectedFile.path, (file) => ({ ...file, bytes: encoder.encode(previous.content!) }));
+                      }
+                    }}
+                    copilotContext={{
+                      buildMessage: ({ error }) =>
+                        `Help author Skill file "${selectedFile.path}" for "${displayTitle || skill?.display_title || skill?.id || "this Skill"}".${error ? ` Inline assist note: ${error}` : ""}`,
+                    }}
+                  />
+                  <TextAreaField label={uiText("File content")} mono style={{ minHeight: 350 }} value={decoder.decode(selectedFile.bytes)} onChange={(event) => replaceFile(selectedFile.path, (file) => ({ ...file, bytes: encoder.encode(event.target.value) }))} />
+                </>
               ) : (
                 <Card><span className="mut">{uiText("Binary file; preserved unchanged. Upload a file with the same path to replace it.")}</span></Card>
               ))}

@@ -23,9 +23,11 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use tokio::sync::mpsc;
 use tokio_stream::StreamExt;
-use tokio_stream::wrappers::UnboundedReceiverStream;
+use tokio_stream::wrappers::ReceiverStream;
 
-use awaken_runtime_contract::runs::scope::{ResolvedResourceId, WorkspaceScope};
+use awaken_runtime_contract::runs::scope::{
+    ResolvedParentSessionId, ResolvedResourceId, WorkspaceScope,
+};
 use awaken_runtime_contract::runs::{
     EventForwardingSink, OwnedRuns, Pending, RunError, RunMode, RunResume, Runs, StepOutcome,
     paginate_history,
@@ -54,6 +56,22 @@ impl RequestOwner {
 }
 
 const STREAM_KEEP_ALIVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
+const AI_SDK_LIVE_CHANNEL_CAPACITY: usize = 256;
+
+struct BoundedStreamSink(mpsc::Sender<AgentEvent>);
+
+#[async_trait::async_trait]
+impl StreamSink for BoundedStreamSink {
+    async fn send(
+        &self,
+        event: awaken_agent_contract::stream::Event,
+    ) -> Result<(), awaken_agent_contract::stream::sink::Error> {
+        self.0
+            .send(event.kind)
+            .await
+            .map_err(|_| awaken_agent_contract::stream::sink::Error::Closed)
+    }
+}
 
 /// The AI SDK v6 header `DefaultChatTransport` uses to identify the stream format.
 const AI_SDK_STREAM_HEADER: &str = "x-vercel-ai-ui-message-stream";
@@ -99,6 +117,12 @@ where
 fn router_with_ports(runtime: Runtime, mode: RunMode) -> Router {
     Router::new()
         .route("/v1/ai-sdk/chat", post(chat))
+        // Native Vercel AI SDK `DefaultChatTransport` reconnect convention
+        // (`${api}/${chatId}/stream` when `api` is `/v1/ai-sdk/chat`).
+        .route(
+            "/v1/ai-sdk/chat/{thread_id}/stream",
+            get(reconnect_threaded),
+        )
         .route(
             "/v1/ai-sdk/threads/{thread_id}/runs",
             post(chat_threaded).delete(interrupt_threaded),
@@ -107,6 +131,10 @@ fn router_with_ports(runtime: Runtime, mode: RunMode) -> Router {
         .route(
             "/v1/ai-sdk/threads/{thread_id}/messages",
             get(thread_messages),
+        )
+        .route(
+            "/v1/ai-sdk/threads/{thread_id}/children",
+            get(thread_children),
         )
         .route(
             "/v1/ai-sdk/threads/{thread_id}/stream",
@@ -142,10 +170,11 @@ async fn chat_threaded(
 /// The application guard has already bound the presented path Thread to this
 /// token's exact managed Session before the route sees `ResolvedResourceId`.
 async fn interrupt_threaded(
-    State((rt, _)): State<RuntimeState>,
+    State((rt, mode)): State<RuntimeState>,
     Path(thread_id): Path<String>,
     resolved: Option<Extension<ResolvedResourceId>>,
-    _owner: Extension<WorkspaceScope>,
+    parent_session: Option<Extension<ResolvedParentSessionId>>,
+    owner: Extension<WorkspaceScope>,
 ) -> Response {
     let thread = resolved
         .map(|Extension(thread)| thread.0)
@@ -153,7 +182,14 @@ async fn interrupt_threaded(
     if thread.trim().is_empty() {
         return query_error(RunError::bad_request("thread id is required"));
     }
-    match rt.stop(&thread).await {
+    let result = match (parent_session, &mode) {
+        (Some(Extension(parent)), RunMode::OwnerScoped(port)) => {
+            port.stop_child_thread_for_owner(&owner.0.0, &parent.0, &thread)
+                .await
+        }
+        _ => rt.stop(&thread).await,
+    };
+    match result {
         Ok(receipt) => (StatusCode::ACCEPTED, Json(receipt)).into_response(),
         Err(error) => query_error(error),
     }
@@ -205,17 +241,21 @@ async fn run(rt: Runtime, payload: AiSdkChatRequest, owner: RequestOwner) -> Res
             Err(response) => response,
         }
     } else if !processed.messages.is_empty() {
-        // A fresh turn: stream the engine's live progress as it runs, then append
-        // the committed authoritative tail. The message may be the known latest
-        // operation replay; Session Run admission owns its exact/conflict decision.
-        stream_turn(
-            rt,
-            operation_id,
-            thread,
-            processed.agent_id,
-            processed.messages,
-            owner,
-        )
+        // Admit the fresh turn against pending requires_action state BEFORE
+        // opening an SSE stream, so a follow-up message on a thread awaiting
+        // tool confirmation/client execution fails fast with an explicit error
+        // frame instead of hanging with 0 bytes.
+        match admit_turn_command(&rt, &thread, processed.agent_id, processed.messages).await {
+            Ok(command) => stream_command(
+                rt,
+                operation_id,
+                thread,
+                command,
+                owner,
+                STREAM_KEEP_ALIVE_INTERVAL,
+            ),
+            Err(response) => response,
+        }
     } else {
         sse_error(RunError::bad_request(
             "AI SDK request contains neither a turn nor a tool decision",
@@ -223,30 +263,40 @@ async fn run(rt: Runtime, payload: AiSdkChatRequest, owner: RequestOwner) -> Res
     }
 }
 
-/// Drive a turn while streaming the engine's best-effort live progress
-/// (`start`/`text-*`/`tool-input-*`) to a chunked SSE body as it happens, then
-/// append the committed authoritative tail (`tool-input-available` + `finish`).
-/// The committed step stays the source of truth: a runtime that streams nothing
-/// (durable/ACP/non-streaming) falls back to the full committed projection.
-fn stream_turn(
-    rt: Runtime,
-    operation_id: String,
-    thread: String,
+/// Compile-time proof that an AI SDK stream command passed pre-stream admission
+/// (either matching the awaiting tool for a resume, or verifying no pending
+/// `requires_action` blocks a new turn).
+struct AdmittedAiSdkCommand(StreamCommand);
+
+/// Verify that `thread` is not paused in `requires_action` before admitting a
+/// new turn into the SSE stream.
+async fn admit_turn_command(
+    rt: &Runtime,
+    thread: &str,
     agent: Option<String>,
     messages: Vec<Message>,
-    owner: RequestOwner,
-) -> Response {
-    stream_turn_with_keep_alive(
-        rt,
-        operation_id,
-        thread,
+) -> Result<AdmittedAiSdkCommand, Response> {
+    if let Some(pending) = rt.pending(thread).await.map_err(sse_error)? {
+        let kind = if pending.client_executed {
+            "client tool result"
+        } else {
+            "tool confirmation"
+        };
+        return Err(sse_error(RunError::conflict_classified(
+            "session_requires_action",
+            format!(
+                "thread `{thread}` requires action ({kind} for tool `{}` / `{}`) before starting a new turn",
+                pending.name, pending.tool_use_id
+            ),
+        )));
+    }
+    Ok(AdmittedAiSdkCommand(StreamCommand::Turn {
         agent,
         messages,
-        owner,
-        STREAM_KEEP_ALIVE_INTERVAL,
-    )
+    }))
 }
 
+#[cfg(test)]
 fn stream_turn_with_keep_alive(
     rt: Runtime,
     operation_id: String,
@@ -260,7 +310,7 @@ fn stream_turn_with_keep_alive(
         rt,
         operation_id,
         thread,
-        StreamCommand::Turn { agent, messages },
+        AdmittedAiSdkCommand(StreamCommand::Turn { agent, messages }),
         owner,
         keep_alive_interval,
     )
@@ -282,16 +332,13 @@ fn stream_command(
     rt: Runtime,
     operation_id: String,
     thread: String,
-    command: StreamCommand,
+    command: AdmittedAiSdkCommand,
     owner: RequestOwner,
     keep_alive_interval: std::time::Duration,
 ) -> Response {
-    let (live_tx, live_rx) = mpsc::unbounded_channel::<AgentEvent>();
-    let sink: Arc<dyn StreamSink> = Arc::new(EventForwardingSink::new(move |event| {
-        live_tx
-            .send(event)
-            .map_err(|_| awaken_agent_contract::stream::sink::Error::Closed)
-    }));
+    let command = command.0;
+    let (live_tx, live_rx) = mpsc::channel::<AgentEvent>(AI_SDK_LIVE_CHANNEL_CAPACITY);
+    let sink: Arc<dyn StreamSink> = Arc::new(BoundedStreamSink(live_tx));
     // Kept for the post-turn usage read (the turn future consumes `rt`/`thread`).
     let rt_usage = Arc::clone(&rt);
     let thread_usage = thread.clone();
@@ -365,7 +412,7 @@ struct LiveDrain {
     thread_usage: String,
     disconnect_mode: RunMode,
     turn: tokio::task::JoinHandle<Result<StepOutcome, RunError>>,
-    live_rx: mpsc::UnboundedReceiver<AgentEvent>,
+    live_rx: mpsc::Receiver<AgentEvent>,
     /// An event already taken from `live_rx` before the response was chosen.
     first: Option<AgentEvent>,
     /// A pure observer has nothing to settle once its client is gone.
@@ -375,7 +422,8 @@ struct LiveDrain {
 /// Project one Run's best-effort live events, then its committed outcome and
 /// usage, onto a chunked UI Message Stream response.
 fn drain_to_sse(drain: LiveDrain, keep_alive_interval: std::time::Duration) -> Response {
-    let (out_tx, out_rx) = mpsc::unbounded_channel::<String>();
+    const AI_SDK_SSE_CHANNEL_CAPACITY: usize = 256;
+    let (out_tx, out_rx) = mpsc::channel::<String>(AI_SDK_SSE_CHANNEL_CAPACITY);
     let LiveDrain {
         rt_usage,
         thread_usage,
@@ -393,9 +441,10 @@ fn drain_to_sse(drain: LiveDrain, keep_alive_interval: std::time::Duration) -> R
         let mut transcoder = AiSdkEncoder::new();
         let mut keep_alive = tokio::time::interval(keep_alive_interval);
         keep_alive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut disconnected = first
-            .as_ref()
-            .is_some_and(|event| !forward_live_event(&mut transcoder, &out_tx, event));
+        let mut disconnected = match first.as_ref() {
+            Some(event) => !forward_live_event(&mut transcoder, &out_tx, event).await,
+            None => false,
+        };
         let mut live_closed = false;
         let mut turn_result = None;
         'live: loop {
@@ -409,7 +458,7 @@ fn drain_to_sse(drain: LiveDrain, keep_alive_interval: std::time::Duration) -> R
                 },
                 event = live_rx.recv(), if !live_closed => match event {
                     Some(event) => {
-                        if !forward_live_event(&mut transcoder, &out_tx, &event) {
+                        if !forward_live_event(&mut transcoder, &out_tx, &event).await {
                             disconnected = true;
                             break 'live;
                         }
@@ -425,7 +474,7 @@ fn drain_to_sse(drain: LiveDrain, keep_alive_interval: std::time::Duration) -> R
                     // clone of the best-effort sink. The committed outcome below
                     // is authoritative and must always close the client stream.
                     while let Ok(event) = live_rx.try_recv() {
-                        if !forward_live_event(&mut transcoder, &out_tx, &event) {
+                        if !forward_live_event(&mut transcoder, &out_tx, &event).await {
                             disconnected = true;
                             break 'live;
                         }
@@ -433,13 +482,14 @@ fn drain_to_sse(drain: LiveDrain, keep_alive_interval: std::time::Duration) -> R
                     live_closed = true;
                 },
                 _ = keep_alive.tick() => {
-                    if out_tx.send(": keep-alive\n\n".to_string()).is_err() {
+                    if out_tx.send(": keep-alive\n\n".to_string()).await.is_err() {
                         disconnected = true;
                         break;
                     }
                 }
             }
         }
+        drop(live_rx);
         if disconnected {
             if abort_on_disconnect {
                 turn.abort();
@@ -464,11 +514,11 @@ fn drain_to_sse(drain: LiveDrain, keep_alive_interval: std::time::Duration) -> R
             Err(error) => close = transcoder.fail(driver_error_message(error)),
         }
         for event in close {
-            if out_tx.send(sse_line(&event)).is_err() {
+            if out_tx.send(sse_line(&event)).await.is_err() {
                 return;
             }
         }
-        let _ = out_tx.send("data: [DONE]\n\n".to_string());
+        let _ = out_tx.send("data: [DONE]\n\n".to_string()).await;
     });
     stream_response(out_rx)
 }
@@ -502,6 +552,7 @@ async fn reconnect_threaded(
     State((rt, mode)): State<RuntimeState>,
     Path(thread_id): Path<String>,
     resolved: Option<Extension<ResolvedResourceId>>,
+    parent_session: Option<Extension<ResolvedParentSessionId>>,
     Extension(owner): Extension<WorkspaceScope>,
     Query(query): Query<ReconnectQuery>,
 ) -> Response {
@@ -524,6 +575,7 @@ async fn reconnect_threaded(
             port,
             mode,
             owner.0,
+            parent_session.map(|Extension(parent)| parent.0),
             thread,
             after,
             STREAM_KEEP_ALIVE_INTERVAL,
@@ -532,25 +584,46 @@ async fn reconnect_threaded(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn reconnect_stream(
     rt: Runtime,
     port: ScopedRuntime,
     mode: RunMode,
     owner_scope: String,
+    parent_session_id: Option<String>,
     thread: String,
     after: Option<String>,
     keep_alive_interval: std::time::Duration,
 ) -> Response {
-    let (live_tx, mut live_rx) = mpsc::unbounded_channel::<AgentEvent>();
+    let (live_tx, mut live_rx) = mpsc::channel::<AgentEvent>(AI_SDK_LIVE_CHANNEL_CAPACITY);
     let observer = Arc::new(EventForwardingSink::new(move |event| {
-        live_tx
-            .send(event)
-            .map_err(|_| awaken_agent_contract::stream::sink::Error::Closed)
+        match live_tx.try_send(event) {
+            Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => Ok(()),
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                Err(awaken_agent_contract::stream::sink::Error::Closed)
+            }
+        }
     }));
     let observed_thread = thread.clone();
     let mut observe = tokio::spawn(async move {
-        port.observe_in_flight_for_owner(&owner_scope, &observed_thread, after.as_deref(), observer)
+        if let Some(parent_session_id) = parent_session_id {
+            port.observe_in_flight_child_thread_for_owner(
+                &owner_scope,
+                &parent_session_id,
+                &observed_thread,
+                after.as_deref(),
+                observer,
+            )
             .await
+        } else {
+            port.observe_in_flight_for_owner(
+                &owner_scope,
+                &observed_thread,
+                after.as_deref(),
+                observer,
+            )
+            .await
+        }
     });
     // The response status must be chosen before any body byte: the port's
     // first event proves an attachment, its early return proves none.
@@ -606,9 +679,9 @@ async fn reconnect_stream(
 /// The single live-event projection used by both concurrent receive and the
 /// finite completion drain. A retained sink can affect neither event semantics
 /// nor response termination by selecting a second forwarding path.
-fn forward_live_event(
+async fn forward_live_event(
     transcoder: &mut AiSdkEncoder,
-    out_tx: &mpsc::UnboundedSender<String>,
+    out_tx: &mpsc::Sender<String>,
     event: &AgentEvent,
 ) -> bool {
     let wires = match event {
@@ -616,9 +689,12 @@ fn forward_live_event(
         AgentEvent::Fact(fact @ Fact::RunStarted) => transcoder.fact(fact),
         AgentEvent::Fact(_) => Vec::new(),
     };
-    wires
-        .into_iter()
-        .all(|wire| out_tx.send(sse_line(&wire)).is_ok())
+    for wire in wires {
+        if out_tx.send(sse_line(&wire)).await.is_err() {
+            return false;
+        }
+    }
+    true
 }
 
 /// Translate the request's decisions into a resume against the awaiting tool and
@@ -630,7 +706,7 @@ async fn resume_command(
     rt: &Runtime,
     thread: &str,
     decisions: &crate::request::Decisions,
-) -> Result<StreamCommand, Response> {
+) -> Result<AdmittedAiSdkCommand, Response> {
     let Some(pending) = rt.pending(thread).await.map_err(sse_error)? else {
         return Err(sse_error(RunError::bad_request(
             "no awaiting run to resume",
@@ -646,10 +722,10 @@ async fn resume_command(
             )))
         })?;
     let resume = to_resume(&decision.kind, &pending);
-    Ok(StreamCommand::Resume {
+    Ok(AdmittedAiSdkCommand(StreamCommand::Resume {
         tool_use_id: pending.tool_use_id,
         resume,
-    })
+    }))
 }
 
 /// Map a client decision to a neutral resume, choosing the variant that matches
@@ -689,18 +765,51 @@ fn to_resume(kind: &DecisionKind, pending: &Pending) -> RunResume {
     }
 }
 
-async fn thread_messages(
-    State((rt, _)): State<RuntimeState>,
+async fn thread_children(
+    State((_, mode)): State<RuntimeState>,
     Path(thread_id): Path<String>,
     resolved: Option<Extension<ResolvedResourceId>>,
+    Extension(scope): Extension<WorkspaceScope>,
+) -> Response {
+    let session_id = resolved
+        .map(|Extension(thread)| thread.0)
+        .unwrap_or(thread_id);
+    let items = match &mode {
+        RunMode::OwnerScoped(port) => match port
+            .list_child_threads_for_owner(&scope.0, &session_id)
+            .await
+        {
+            Ok(items) => items,
+            Err(error) => return no_store(query_error(error)),
+        },
+        RunMode::Local => Vec::new(),
+    };
+    no_store(Json(serde_json::json!({ "items": items })).into_response())
+}
+
+async fn thread_messages(
+    State((rt, mode)): State<RuntimeState>,
+    Path(thread_id): Path<String>,
+    resolved: Option<Extension<ResolvedResourceId>>,
+    parent_session: Option<Extension<ResolvedParentSessionId>>,
+    Extension(scope): Extension<WorkspaceScope>,
     Query(params): Query<CursorParams>,
 ) -> Response {
     let thread_id = resolved
         .map(|Extension(thread)| thread.0)
         .unwrap_or(thread_id);
-    let history = match rt.history(&thread_id).await {
-        Ok(history) => history,
-        Err(error) => return no_store(query_error(error)),
+    let history = match (parent_session, &mode) {
+        (Some(Extension(parent)), RunMode::OwnerScoped(port)) => match port
+            .history_child_thread_for_owner(&scope.0, &parent.0, &thread_id)
+            .await
+        {
+            Ok(history) => history,
+            Err(error) => return no_store(query_error(error)),
+        },
+        _ => match rt.history(&thread_id).await {
+            Ok(history) => history,
+            Err(error) => return no_store(query_error(error)),
+        },
     };
     let pending = match rt.pending(&thread_id).await {
         Ok(pending) => pending,
@@ -727,8 +836,9 @@ fn no_store(mut response: Response) -> Response {
     response
 }
 
-/// The AI SDK UI Message Stream response headers (SSE + the transport marker).
-fn sse_headers() -> [(header::HeaderName, HeaderValue); 3] {
+/// The AI SDK UI Message Stream response headers (SSE + the transport marker +
+/// reverse-proxy anti-buffering header so Nginx/Ingress flushes chunks live).
+fn sse_headers() -> [(header::HeaderName, HeaderValue); 4] {
     [
         (
             header::CONTENT_TYPE,
@@ -742,6 +852,10 @@ fn sse_headers() -> [(header::HeaderName, HeaderValue); 3] {
             header::CACHE_CONTROL,
             HeaderValue::from_static("no-cache, no-transform"),
         ),
+        (
+            header::HeaderName::from_static("x-accel-buffering"),
+            HeaderValue::from_static("no"),
+        ),
     ]
 }
 
@@ -753,8 +867,8 @@ fn sse_line(event: &UIStreamEvent) -> String {
 
 /// A chunked SSE body fed from `out_rx`: each frame is flushed as the producer
 /// sends it, so `useChat` paints in-flight instead of awaiting for the whole turn.
-fn stream_response(out_rx: mpsc::UnboundedReceiver<String>) -> Response {
-    let stream = UnboundedReceiverStream::new(out_rx).map(Ok::<String, Infallible>);
+fn stream_response(out_rx: mpsc::Receiver<String>) -> Response {
+    let stream = ReceiverStream::new(out_rx).map(Ok::<String, Infallible>);
     (StatusCode::OK, sse_headers(), Body::from_stream(stream)).into_response()
 }
 

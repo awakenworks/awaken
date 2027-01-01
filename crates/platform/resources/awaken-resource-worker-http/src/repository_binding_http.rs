@@ -175,34 +175,27 @@ impl HttpRepositoryBindingVerifier {
                 detail: "Workspace and Repository identities must not be empty".into(),
             });
         }
-        let request = self
-            .upstream
-            .http_client()
-            .post(format!(
-                "{}{REPOSITORY_BINDING_PATH}",
-                self.upstream.base_url()
-            ))
-            .json(&RepositoryBindingRequest {
-                authority,
-                identity: self.upstream.worker_identity().cloned(),
-                workspace_id: workspace_id.to_owned(),
-                repository_id: repository_id.to_owned(),
-                config_version,
-            });
-        let request = self
-            .upstream
-            .authorize_request("POST", REPOSITORY_BINDING_PATH, request)
-            .map_err(|detail| RepositoryBindingVerifierError::AuthorityUnavailable { detail })?;
-        let response = request.send().await.map_err(|error| {
-            RepositoryBindingVerifierError::AuthorityUnavailable {
-                detail: error.to_string(),
-            }
-        })?;
-        if response.status() == http::StatusCode::NO_CONTENT {
+        let payload = RepositoryBindingRequest {
+            authority,
+            identity: self.upstream.worker_identity().cloned(),
+            workspace_id: workspace_id.to_owned(),
+            repository_id: repository_id.to_owned(),
+            config_version,
+        };
+        let response = crate::bounded_http::send_idempotent_worker_post_bounded(
+            &self.upstream,
+            REPOSITORY_BINDING_PATH,
+            &payload,
+            crate::bounded_http::MAX_REPOSITORY_BINDING_BYTES,
+            "Repository binding response",
+        )
+        .await
+        .map_err(|detail| RepositoryBindingVerifierError::AuthorityUnavailable { detail })?;
+        if response.status == http::StatusCode::NO_CONTENT {
             return Ok(RepositoryTransport::Direct);
         }
-        if response.status() != http::StatusCode::OK {
-            let status = response.status();
+        if response.status != http::StatusCode::OK {
+            let status = response.status;
             let detail = format!("Repository binding authority returned HTTP {status}");
             return Err(match status {
                 http::StatusCode::BAD_REQUEST => {
@@ -218,7 +211,7 @@ impl HttpRepositoryBindingVerifier {
                 _ => RepositoryBindingVerifierError::Indeterminate { detail },
             });
         }
-        response.json::<RepositoryTransport>().await.map_err(|_| {
+        serde_json::from_slice::<RepositoryTransport>(&response.body).map_err(|_| {
             RepositoryBindingVerifierError::CorruptAuthority {
                 detail: "Repository binding authority returned an invalid transport".into(),
             }

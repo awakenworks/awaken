@@ -150,14 +150,24 @@ def validate_and_merge(
                     f"conflicting formal scopes: cannot mix unsharded 'tla' with sharded TLA+ scopes "
                     f"({', '.join(sorted(seen_scope_set))})"
                 )
-            target_partition = (
-                frozenset({"kani", "tla-1", "tla-2"})
-                if ({"tla-1", "tla-2"} & seen_scope_set)
-                else frozenset({"kani", "tla"})
+            if "kani" in seen_scope_set and ({"kani-1", "kani-2"} & seen_scope_set):
+                raise ValueError(
+                    f"conflicting formal scopes: cannot mix unsharded 'kani' with sharded Kani scopes "
+                    f"({', '.join(sorted(seen_scope_set))})"
+                )
+            kani_target = (
+                frozenset({"kani-1", "kani-2"})
+                if ({"kani-1", "kani-2"} & seen_scope_set)
+                else frozenset({"kani"})
             )
-            missing_scopes = sorted(target_partition - seen_scope_set)
+            tla_target = (
+                frozenset({"tla-1", "tla-2"})
+                if ({"tla-1", "tla-2"} & seen_scope_set)
+                else frozenset({"tla"})
+            )
+            missing_scopes = sorted((kani_target | tla_target) - seen_scope_set)
             raise ValueError(f"incomplete formal scopes: missing {', '.join(missing_scopes)}")
-        seen_groups["formal"] = seen_formal_scopes["kani"]
+        seen_groups["formal"] = seen_formal_scopes.get("kani") or seen_formal_scopes["kani-1"]
 
     missing = [group for group in expected_groups if group not in seen_groups]
     if missing:
@@ -444,6 +454,51 @@ def self_test() -> None:
                 formal_scope_evidence_paths=[ev_kani, ev_tla, ev_tla1], root=root, verify_formal_repository=False,
             )
             raise AssertionError("S12b should fail on mixed tla and tla-1")
+        except ValueError as err:
+            assert "conflicting formal scopes" in str(err)
+
+        # S13: 4-way sharded formal (kani-1 + kani-2 + tla-1 + tla-2) passes and merges cleanly
+        r_kani1 = write_stage("formal-kani-1", ["formal"], formal_scope="kani-1", check_suffix="kani-1")
+        r_kani2 = write_stage("formal-kani-2", ["formal"], formal_scope="kani-2", check_suffix="kani-2")
+        ev_kani1 = write_scoped_formal("kani-1")
+        ev_kani2 = write_scoped_formal("kani-2")
+        merged_formal_4 = timings / "formal-run-merged-4.json"
+        summary = validate_and_merge(
+            [r1, r_kani1, r_kani2, r_tla1, r_tla2, r3],
+            commit,
+            expected_groups,
+            merged,
+            merged_formal_4,
+            formal_scope_evidence_paths=[ev_kani1, ev_kani2, ev_tla1, ev_tla2],
+            root=root,
+            verify_formal_repository=False,
+        )
+        assert summary["checks"] == 7, summary
+        merged_doc_4 = json.loads(merged_formal_4.read_text(encoding="utf-8"))
+        assert merged_doc_4["status"] == "passed"
+        assert merged_doc_4["constituent_runs"] == {
+            "kani-1": "run-kani-1",
+            "kani-2": "run-kani-2",
+            "tla-1": "run-tla-1",
+            "tla-2": "run-tla-2",
+        }
+
+        # S14: missing kani-2 or mixed kani + kani-1 fails closed
+        try:
+            validate_and_merge(
+                [r1, r_kani1, r_tla1, r_tla2, r3], commit, expected_groups, merged, merged_formal_4,
+                formal_scope_evidence_paths=[ev_kani1, ev_tla1, ev_tla2], root=root, verify_formal_repository=False,
+            )
+            raise AssertionError("S14a should fail on missing kani-2")
+        except ValueError as err:
+            assert "incomplete formal scopes: missing kani-2" in str(err)
+
+        try:
+            validate_and_merge(
+                [r1, r_kani, r_kani1, r_tla1, r_tla2, r3], commit, expected_groups, merged, merged_formal_4,
+                formal_scope_evidence_paths=[ev_kani, ev_kani1, ev_tla1, ev_tla2], root=root, verify_formal_repository=False,
+            )
+            raise AssertionError("S14b should fail on mixed kani and kani-1")
         except ValueError as err:
             assert "conflicting formal scopes" in str(err)
 

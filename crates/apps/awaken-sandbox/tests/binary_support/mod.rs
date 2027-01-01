@@ -1,4 +1,5 @@
 //! Canonical runtime lookup for the package binary exercised by integration tests.
+#![allow(unreachable_pub)]
 
 pub fn awaken_sandbox() -> &'static str {
     // The runner states the path; the test never guesses it. Each runner uses

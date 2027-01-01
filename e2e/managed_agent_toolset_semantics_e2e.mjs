@@ -51,7 +51,15 @@ try {
   symlinkSync('/etc/passwd', join(workdir, 'outside-link'));
   await assert.rejects(
     () => byName.read.run({ file_path: 'outside-link' }),
-    /outside the session's working directory/,
+    (error) => {
+      // K2: bind the semantic confinement error boundary (structured SecureFSError
+      // code in SDK >= 1.25.0 or legacy confinement phrase), not one retired string.
+      const code = error?.cause?.code ?? error?.code;
+      if (code === 'escapes-root') return true;
+      return /(?:path leads outside the root|outside the session's working directory)/u.test(
+        String(error?.message ?? error),
+      );
+    },
   );
   await byName.write.run({ file_path: 'large.txt', content: 'x'.repeat(65) });
   await assert.rejects(() => byName.read.run({ file_path: 'large.txt' }), /exceeds 64-byte limit/);

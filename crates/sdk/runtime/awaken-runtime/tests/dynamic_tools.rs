@@ -405,12 +405,17 @@ async fn an_on_demand_tool_is_hidden_until_tool_search_then_callable_and_persist
         }
         let search_id = awaken_runtime_contract::resolved::TOOL_SEARCH_ID.to_string();
         // C1+C3=>E1: only `tool_search` is shown; the full schema is withheld.
-        assert!(seen[0].contains(&search_id), "tool_search is offered");
+        assert_eq!(seen[0], vec![search_id.clone()], "tool_search is offered");
         assert!(
             !seen[0].contains(&"create_issue".to_string()),
             "the on-demand tool is withheld until revealed"
         );
-        // C4+C5+C6=>E4: the schema is visible on the next request.
+        // C4+C5+C6=>E4: revealed schemas are appended after `tool_search`,
+        // keeping the leading tool prefix stable for prompt caching.
+        assert_eq!(
+            seen[1][0], search_id,
+            "tool_search stays pinned at the stable prefix position"
+        );
         assert!(
             seen[1].contains(&"create_issue".to_string()),
             "the revealed tool appears on the next step"

@@ -1,0 +1,92 @@
+# Awaken Agents — Machine-Readable Documentation Index (`llms.txt`)
+
+> - **Product Version**: `1.0` (`current`) · **Versioning**: `/agents/llms.txt` always tracks `current`; future breaking majors freeze prior contracts at `/agents/v1/llms.txt`
+> - **Protocol Contracts**: Anthropic Managed Agents (`managed-agents-2026-04-01`, 139 ops) · Awaken Web Extensions `v1` (`/v1/awaken/*`) · Vercel AI SDK `v5/v6/v7` · AG-UI `v1` · MCP · A2A · OpenAI/Anthropic LLM Gateway
+> - **Canonical Web Mirror**: `https://awakenworks.com/agents/llms.txt` ([中文](https://awakenworks.com/zh/agents/llms.txt)) · **Company Portal**: `https://awakenworks.com/llms.txt`
+>
+> Pick your integration track first so you only load relevant context (`< 20 KB` total, zero source inspection needed):
+>
+> | What you are building | Load ONLY these file(s) |
+> |---|---|
+> | **Web / Mobile / SaaS / IM / Enterprise App (Server Track A)** | [llms-app-starter.en.md](llms-app-starter.en.md) ([中文](llms-app-starter.zh.md)) + 1 matching L2 protocol below |
+> | **Browser Streaming Chat (Vercel AI SDK)** | Above L1 + [protocols/ai-sdk.md](protocols/ai-sdk.md) ([中文](protocols/ai-sdk.zh.md)) |
+> | **Shared-State Canvas / CopilotKit (AG-UI)** | Above L1 + [protocols/ag-ui.md](protocols/ag-ui.md) ([中文](protocols/ag-ui.zh.md)) |
+> | **Backend-Only Managed Agents (Node / Python / Go / Java)** | [protocols/managed-agents.md](protocols/managed-agents.md) ([中文](protocols/managed-agents.zh.md)) |
+> | **Embedded Rust CLI / TUI / Local Binary (No Server, Track B)** | [guides/rust-embedded-agent.md](guides/rust-embedded-agent.md) ([中文](guides/rust-embedded-agent.zh.md)) |
+
+## 0. Get, Install & Boot from Zero (Blank Machine Quickstart)
+
+### Track A · Awaken Agents Server (Single Binary, Zero Runtime Toolchain Required)
+- **Install binary**:
+  - macOS / Linux: `curl -fsSL https://awakenworks.com/install.sh | sh`
+  - Windows (PowerShell): `irm https://awakenworks.com/install.ps1 | iex`
+  - Container / Kubernetes production: `oci://ghcr.io/awakenworks/charts/awaken` (Helm chart, `topology=split`) or `git clone https://github.com/AwakenWorks/awaken`
+- **Boot locally & verify readiness** (default `http://127.0.0.1:8080`, SQLite + OS sandbox, zero-login dev mode):
+  ```bash
+  awaken all-in-one --no-browser
+  curl -fsS http://127.0.0.1:8080/readyz
+  ```
+- **Verify or connect at least one active model**:
+  ```bash
+  curl -fsS http://127.0.0.1:8080/v1/config/catalog   # check offerings[].status === "active"
+  ```
+  If no offering has `"status": "active"`, either configure a BYOK provider via Console (`http://127.0.0.1:8080/w/default/models`) / `POST /v1/config/provider-connections`, or enable an already-logged-in local ACP CLI (`claude`, `codex`, `agy`). See [guides/provider-byok-and-acp.md](guides/provider-byok-and-acp.md).
+- **Production auth switch**: start with `identity_mode = "self-managed"` and mint a Workspace Service API Key (`AWAKEN_API_KEY`) in Console → Access (`/w/default/access`).
+
+### Track B · Rust Embedded SDK (No Server Process Needed)
+- Add `awaken-sdk` (and `awaken-store-fs` for durable crash-recoverable local files) from `https://github.com/AwakenWorks/awaken` (`crates/sdk/runtime/awaken-sdk`), then see [guides/rust-embedded-agent.md](guides/rust-embedded-agent.md).
+
+## API v1 Grouping & Anthropic Managed Agents SDK Differences (At a Glance)
+- **Tier 1 · Standard External Protocols (100% standard SDKs, no custom glue)**:
+  - **Managed Agents (`/v1/agents*`, `/v1/environments*`, `/v1/sessions*`, `/v1/files*`, `/v1/skills*`, `/v1/vaults*`, `/v1/deployments*`, `/v1/dreams*`, `/v1/memory_stores*`)** — use official `@anthropic-ai/sdk` / `anthropic` (`baseURL: AWAKEN_BASE_URL`, `maxRetries: 0`).
+  - **Browser Streaming Data-Plane** — Vercel AI SDK (`POST /v1/ai-sdk/chat`, `GET /v1/ai-sdk/chat/:tid/stream`, `GET .../messages`, `GET .../children`, `DELETE .../runs`) & AG-UI (`POST /v1/ag-ui`, `GET /v1/ag-ui/threads/:tid/children`) using `Bearer aat_*`.
+  - **Stateless Gateway & Interop** — `/v1/messages`, `/v1/chat/completions`, `/v1/responses`, `/v1/mcp`, `/v1/a2a`.
+- **Tier 2 · Awaken Web & Runtime Extensions (`/v1/awaken/*`, NO `anthropic-beta` header, user-blind)**:
+  - `GET/PATCH /v1/awaken/agents/:id/extensions` (layer `state_machine`, failover `model_candidates`, `max_steps`, `recovery_policies` without overwriting official SDK core fields).
+  - `POST/DELETE /v1/awaken/sessions/:id/tokens[/:token_id]` (mint/revoke `<= 900s` `allowed_origin`-locked `aat_*` browser tokens).
+  - `POST /v1/awaken/sessions/:id/suspend` (idle sandbox hibernation) & `GET/PATCH /v1/awaken/sessions/:id/retention` (per-Session `idle_suspend_after_secs`, `idle_archive_after_secs`, `archived_delete_after_secs`).
+  - `POST /v1/awaken/sessions/:id/live-inbox` (mid-run steering) & `/v1/awaken/sessions/:id/execution-evidence`.
+- **Tier 3 · Console & Admin Plane (`/v1/config/*`, self-hosted ops)**:
+  - `GET /v1/config/catalog` (read-only active BYOK/ACP model discovery — the only `/v1/config/*` endpoint app backends call), plus provider connections, IAM keys, webhooks, and Console drafts (`PUT /v1/config/agents/:id` → `/publish`).
+- **Key Differences vs Anthropic Hosted Managed Agents**:
+  1. **Self-hostable & BYOK/ACP model-agnostic** (`GET /v1/config/catalog` discovers active DeepSeek/OpenAI/Anthropic/Gemini/local ACP models instead of hardcoded Anthropic-only models).
+  2. **Public browser data-plane + origin-locked `aat_*` tokens** (Anthropic SDK is backend-only; Awaken adds `/v1/awaken/sessions/:id/tokens` + zero-glue AI SDK / AG-UI + flat sub-thread `/children` observation & isolated stop).
+  3. **In-sandbox `sandbox_stdio` MCP + Fine-Grained Sandbox Control** (beyond remote URL MCP, Awaken launches local stdio MCP servers inside the Session sandbox via `type: "sandbox_stdio"` with last-mile Vault secrets; supports 5 `sandbox_tier` levels (`local`/`namespace`/`docker`/`podman`/`k8s`), versioned `SandboxExecutionPolicy` (`eager` vs `on_tool_use`, CPU/memory/disk `requests`/`limits`, `checkpoint_and_release` idle hibernation), network `allowed_hosts` allowlists, and declarative `apt`/`npm`/`pip`/`cargo` packages).
+  4. **Per-Session retention & Awaken runtime extensions** (`/retention`, `/suspend`, `/live-inbox`, `state_machine` / `model_candidates` via `/extensions`).
+  5. **Strict platform blindness to end-users** (your app DB owns `user`/`owner`/`tenant` ACL; retired `/v1/awaken/client-sessions*` emits RFC 8594 `Deprecation: true` + `Link: rel="successor-version"`).
+
+## Model & Underlying Agent (`executor=acp:*`) Selector Syntax
+Pass `model.id` (on official SDK `beta.agents.create`, `/v1/config/agents/:id`, or per-Session `agent: { type: "agent_with_overrides", id, model: { id } }`) to pick **Native LLM** vs **external ACP Agent CLI** (`agy`, `claude`, `codex`, `gemini`, `opencode`, `hermes`) without changing app code (Awaken keeps Sandbox, Vault, Approvals & Session commit authority):
+- `<model-id>` — unique active Native offering from `GET /v1/config/catalog`
+- `<model-id>;provider=<provider>;api=<dialect>;endpoint=<endpoint>` — pinned Native provider route
+- `<model-id>;provider=<provider>;api=<dialect>;endpoint=<endpoint>;executor=acp:<runtime>` — ACP CLI backed by an Awaken-managed provider model
+- `executor=acp:<runtime>` — ACP CLI using its own login & default model (e.g. `executor=acp:agy`, `executor=acp:claude`, `executor=acp:codex`, `executor=acp:gemini`, `executor=acp:opencode`, `executor=acp:hermes`)
+- `profile=<profile-id>` — configured inference profile (`api` requires `provider`; `endpoint` requires both; runtime IDs match strictly — no fuzzy fallback)
+
+## Token Types, Allowed APIs & Security Requirements (Mandatory)
+| Credential / Token | Allowed API Scope | Explicitly Rejected | Mandatory Security Rules |
+|---|---|---|---|
+| **Workspace Service API Key** (`AWAKEN_API_KEY`, `Bearer` or `x-api-key`) | Tier 1 backend (`/v1/agents*`, `/v1/sessions*`, `/v1/files*`, `/v1/messages`, etc.), Tier 2 (`/v1/awaken/*`), `GET /v1/config/catalog`, role-permitted `/v1/config/*` | `403` on IAM admin routes without `TokenAdmin`; **NEVER for browsers** | Server-only env/KMS; never in frontend code or `VITE_*`; shown once at mint; instant revoke (`401`); distinct from upstream LLM keys |
+| **Browser Capability Token** (`Bearer aat_*`, minted via `POST /v1/awaken/sessions/:id/tokens`, `<= 900s`) | **Bound Session only** on browser data-plane: `POST /v1/ai-sdk/chat`, `GET .../stream`, `/v1/ai-sdk/threads/:tid/{runs,messages,children}`, flat `sthr_*` read/stream/stop, `POST /v1/ag-ui` | **`401`** on ALL `/v1/awaken/*`, `/v1/config/*`, `/v1/sessions*`, `/v1/agents*`; **`403`** on write with read-only ops, free-form `POST` on `sthr_*`, cross-Session access, or `Origin != allowed_origin` | Mint response MUST send `Cache-Control: no-store`; keep strictly in JS memory (never `localStorage`/`sessionStorage`/URL); bind `allowed_origin` + `ai_sdk_browser_origins` in production; revoke on logout (`DELETE .../tokens/:token_id`) |
+| **Console Session Cookie / OIDC** | Embedded Console & `/v1/config/*` operator plane | Not for backend automation (use scoped Service API Key) | `HttpOnly` + `SameSite`; require TLS + `identity_mode = "self-managed"` on public networks (never expose `no-login`) |
+| **MCP / A2A Scoped Token** (`mcp_bearer_token` / workspace-scoped) | Inbound `/v1/mcp` & `/v1/a2a*` | Cannot escalate to `/v1/config/*` or unbound Sessions | Least-privilege tool export; keep outbound/stdio MCP secrets write-only in Vaults |
+| **Ops / Infrastructure Boundary** | `/readyz`, `/metrics`, `/admin/drain`, `/v1/durable/threads/:t/*` | Never expose `/admin/drain` or `/v1/durable/*` to public internet | Restrict at K8s/Ingress/mTLS boundary; provider & Vault secrets are write-only (never echoed) |
+
+## Track A · L1 Core Application Contract (Server Apps)
+- [Core Application Contract (English)](llms-app-starter.en.md) | [中文](llms-app-starter.zh.md): Zero-to-running bootstrap, platform blindness to app `user`/`owner`/`tenant`, shared auth responsibility, official `@anthropic-ai/sdk` usage, minimal Awaken extensions (`GET /v1/config/catalog`, `/v1/awaken/agents/:id/extensions`, `/v1/awaken/sessions/:id/{tokens,suspend,retention}`), and direct browser data-plane (`POST /v1/ai-sdk/chat`, flat sub-threads `/children`).
+
+## Track A · L2 Protocol & API Surface Contracts (Load Only What You Use)
+- [Three-Tier API Surface & Extension Naming](protocols/api-surface.md): Mirror symmetry between official Managed Agents and `/v1/awaken/*`, Platform vs Console split, RFC 8594 deprecated routes, and frozen naming rules.
+- [Anthropic Managed Agents API (English)](protocols/managed-agents.md) | [中文](protocols/managed-agents.zh.md): 139 compatible operations (`agents`, `environments`, `sessions`, `events`, `vaults`, `deployments`, `dreams`, `files`, `skills`, `memory_stores`) in Node, Python, Go, Java, and .NET.
+- [Vercel AI SDK v5/v6/v7 (English)](protocols/ai-sdk.md) | [中文](protocols/ai-sdk.zh.md): Zero-glue native `POST /v1/ai-sdk/chat`, `GET /v1/ai-sdk/chat/:tid/stream`, flat sub-thread `/children` observation & isolated stop, `GET .../messages` lossless F5 restore, native tool approvals, and `DELETE .../runs` stop.
+- [AG-UI Protocol (English)](protocols/ag-ui.md) | [中文](protocols/ag-ui.zh.md): `@ag-ui/client` `HttpAgent`, `POST /v1/ag-ui`, flat sub-thread `/children`, history recovery, and explicit stop.
+- [Stateless LLM Gateway](protocols/llm-gateway.md): Anthropic Messages (`/v1/messages`) and OpenAI Chat/Responses (`/v1/chat/completions`, `/v1/responses`, `/v1/openai/*`).
+- [MCP & A2A Protocols](protocols/mcp-a2a.md): Streamable HTTP MCP tool export and Agent-to-Agent delegation.
+
+## Track B · Embedded Rust Runtime (No Server)
+- [Rust Embedded Agent Guide (English)](guides/rust-embedded-agent.md) | [中文](guides/rust-embedded-agent.zh.md): Single-dependency Apache-2.0 `awaken-sdk` facade (`coding_runtime`, `CodingToolset`, `events`, `providers`, `awaken-store-fs`).
+
+## L3 · Security, Providers & Production Operations
+- [Authentication, BFF & Forward Auth](guides/auth-and-forward-auth.md): `no-login` vs `self-managed`, Gateway Forward Auth, `allowed_origin`-locked `aat_*` browser tokens, and per-Session `/retention` lifecycle policies.
+- [BYOK Providers & Local ACP Login](guides/provider-byok-and-acp.md): `POST /v1/config/provider-connections`, ambient env-var prohibition, and local ACP CLIs.
+- [Production & Verification Checklist (English)](guides/production-checklist.md) | [中文](guides/production-checklist.zh.md): Static security gates, Dual-Origin Artifact Preview, and runtime hygiene.

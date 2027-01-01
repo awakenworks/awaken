@@ -22,6 +22,67 @@ use crate::resolved::{ModelBinding, ToolDescriptor};
 mod inference_budget;
 pub use inference_budget::{ModelAttemptTiming, ModelInferenceBudget, ModelInferenceBudgetError};
 
+/// Scoped per-call inference controls carried alongside a [`ChatRequest`]
+/// without breaking its frozen struct layout.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct InferenceCallControls {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_format: Option<crate::agent_bindings::ResponseFormat>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_cache: Option<crate::agent_bindings::PromptCacheControl>,
+}
+
+impl InferenceCallControls {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.response_format.is_none() && self.prompt_cache.is_none()
+    }
+
+    #[must_use]
+    pub fn with_response_format(
+        mut self,
+        response_format: crate::agent_bindings::ResponseFormat,
+    ) -> Self {
+        self.response_format = Some(response_format);
+        self
+    }
+
+    #[must_use]
+    pub fn with_prompt_cache(
+        mut self,
+        prompt_cache: crate::agent_bindings::PromptCacheControl,
+    ) -> Self {
+        self.prompt_cache = Some(prompt_cache);
+        self
+    }
+}
+
+tokio::task_local! {
+    static CURRENT_INFERENCE_CALL_CONTROLS: InferenceCallControls;
+}
+
+/// Bind [`InferenceCallControls`] for the duration of an async model call.
+pub async fn scope_inference_call_controls<F>(
+    controls: InferenceCallControls,
+    future: F,
+) -> F::Output
+where
+    F: std::future::Future,
+{
+    CURRENT_INFERENCE_CALL_CONTROLS
+        .scope(controls, future)
+        .await
+}
+
+/// Read the active [`InferenceCallControls`] for the current task, or defaults
+/// when invoked outside a scoped call.
+#[must_use]
+pub fn current_inference_call_controls() -> InferenceCallControls {
+    CURRENT_INFERENCE_CALL_CONTROLS
+        .try_with(Clone::clone)
+        .unwrap_or_default()
+}
+
 /// One model invocation request. Pure data so it can be logged, replayed, and
 /// snapshotted without holding a live provider handle (G3).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

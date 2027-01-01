@@ -324,7 +324,7 @@ fn decode_snapshot(snapshot: &str) -> Result<DispatchSnapshot, DispatchError> {
 }
 
 impl MemoryDispatchStore {
-    pub(crate) fn from_snapshot(
+    pub fn from_snapshot(
         snapshot: Option<&str>,
         clock: Arc<dyn awaken_time::WallClock>,
     ) -> Result<Self, DispatchError> {
@@ -342,7 +342,7 @@ impl MemoryDispatchStore {
         }
         Ok(store)
     }
-    pub(crate) fn snapshot(&self) -> Result<String, DispatchError> {
+    pub fn snapshot(&self) -> Result<String, DispatchError> {
         let state = lock(&self.state)?;
         serde_json::to_string(&DispatchSnapshot {
             format: SNAPSHOT_FORMAT,
@@ -369,7 +369,7 @@ pub(super) struct ObjectClaimReceipt {
 impl MemoryDispatchStore {
     /// A conservative lower bound. Exact eligibility (peer runs, cancellation,
     /// Worker eligibility and physical ownership) remains at the claim kernel.
-    pub(crate) fn next_claim_at(&self) -> Result<Option<u64>, DispatchError> {
+    pub fn next_claim_at(&self) -> Result<Option<u64>, DispatchError> {
         let state = lock(&self.state)?;
         Ok(state
             .rows
@@ -401,7 +401,7 @@ impl MemoryDispatchStore {
             .min())
     }
 
-    pub(crate) fn requested_claim(
+    pub fn requested_claim(
         &self,
         identity: &str,
         request: &awaken_dispatch_contract::ClaimRequest,
@@ -428,7 +428,7 @@ impl MemoryDispatchStore {
         Ok(Some(live.then(|| receipt.claimed.clone())))
     }
 
-    pub(crate) fn record_claim_request(
+    pub fn record_claim_request(
         &self,
         identity: String,
         request: awaken_dispatch_contract::ClaimRequest,
@@ -487,7 +487,7 @@ pub(super) mod state_codec {
 }
 
 impl MemoryDispatchStore {
-    pub(crate) fn accepted_since(&self, before: &str) -> Result<Vec<RunDispatch>, DispatchError> {
+    pub fn accepted_since(&self, before: &str) -> Result<Vec<RunDispatch>, DispatchError> {
         let before: DispatchSnapshot =
             serde_json::from_str(before).map_err(DispatchError::unavailable)?;
         let mut known = before
@@ -513,16 +513,19 @@ impl MemoryDispatchStore {
 }
 
 impl MemoryDispatchStore {
-    pub(crate) fn publication_markers(
+    pub fn publication_markers(
         &self,
-    ) -> Result<BTreeMap<String, awaken_object_storage::PublicationMarker>, DispatchError> {
+    ) -> Result<
+        BTreeMap<String, crate::session_dispatch_state::DispatchPublicationMarker>,
+        DispatchError,
+    > {
         let state = lock(&self.state)?;
         let mut markers = BTreeMap::new();
         for row in state.rows.values() {
             if row.lease.is_some() || row.physical_attempt()?.is_some() {
                 markers.insert(
                     format!("history-blocked:{}", row.request.thread_id().0),
-                    awaken_object_storage::PublicationMarker {
+                    crate::session_dispatch_state::DispatchPublicationMarker {
                         value: "active_writer".into(),
                         expires_ms: u64::MAX,
                     },
@@ -551,7 +554,7 @@ impl MemoryDispatchStore {
                         "active"
                     }
                 ),
-                awaken_object_storage::PublicationMarker {
+                crate::session_dispatch_state::DispatchPublicationMarker {
                     value: serde_json::to_string(&authority).map_err(DispatchError::unavailable)?,
                     expires_ms: lease.expires_ms(),
                 },
@@ -562,7 +565,7 @@ impl MemoryDispatchStore {
 }
 
 impl MemoryDispatchStore {
-    pub(crate) fn conditional_claim_authority(
+    pub fn conditional_claim_authority(
         &self,
         claim: &RunClaim,
         reservation: bool,
@@ -604,7 +607,7 @@ impl MemoryDispatchStore {
         })
     }
 
-    pub(crate) fn exact_claim_operator_physical(
+    pub fn exact_claim_operator_physical(
         &self,
         claim: &RunClaim,
         reservation: bool,
@@ -613,7 +616,7 @@ impl MemoryDispatchStore {
         Self::exact_operator_claim(&state, claim, reservation)?.physical_attempt()
     }
 
-    pub(crate) fn exact_claim_operator_input(
+    pub fn exact_claim_operator_input(
         &self,
         claim: &RunClaim,
         reservation: bool,
@@ -626,12 +629,12 @@ impl MemoryDispatchStore {
 }
 
 impl MemoryDispatchStore {
-    pub(crate) fn identity_records_since(
+    pub fn identity_records_since(
         &self,
         before: &str,
         session: &str,
-    ) -> Result<Vec<awaken_object_storage::ImmutableSessionRecord>, DispatchError> {
-        use awaken_object_storage::ImmutableSessionRecord;
+    ) -> Result<Vec<crate::session_dispatch_state::DispatchIdentityRecord>, DispatchError> {
+        use crate::session_dispatch_state::DispatchIdentityRecord as ImmutableSessionRecord;
         let accepted = self.accepted_since(before)?;
         let before: DispatchSnapshot =
             serde_json::from_str(before).map_err(DispatchError::unavailable)?;
@@ -706,15 +709,15 @@ impl MemoryDispatchStore {
     /// Read-only cross-Session discovery through the same selection kernel.
     /// The resulting transient leases are discarded; only the target Session's
     /// subsequent CAS can issue a durable claim.
-    pub(crate) fn discovery_snapshot(
-        snapshots: &[awaken_object_storage::SessionObject],
+    pub fn discovery_snapshot(
+        snapshots: &[Option<&str>],
         clock: Arc<dyn awaken_time::WallClock>,
     ) -> Result<Self, DispatchError> {
         let store = Self::new(clock);
         {
             let mut state = lock(&store.state)?;
-            for object in snapshots {
-                let snapshot = decode_snapshot(object.payload.as_deref().ok_or_else(|| {
+            for payload in snapshots {
+                let snapshot = decode_snapshot(payload.ok_or_else(|| {
                     DispatchError::Rejected("discovery component is absent".into())
                 })?)?;
                 state.order.extend(snapshot.order);

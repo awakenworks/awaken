@@ -364,15 +364,16 @@ async fn immediate_environment_binding_sink_is_durable_and_idempotent() {
 
 #[tokio::test]
 async fn immediate_binding_cas_retries_once_then_fails_closed_at_the_bound() {
-    // Cause/effect table: C1 conflict count below the three-attempt bound,
-    // C2 conflict count reaches the bound. R1 C1 -> retry then persist;
-    // R2 C2 -> error and leave the binding absent. These are the two
-    // equivalence classes for the moved application-owned CAS loop.
+    // Cause/effect table: C1 conflict count below the six-attempt bound
+    // (`ROOT_CAS_ATTEMPTS = 6`), C2 conflict count reaches the bound.
+    // R1 C1 -> retry then persist (boundary 1 and 5); R2 C2 -> error and leave
+    // the binding absent (boundary 6).
     use awaken_session_execution_contract::SessionEnvironmentBindingSink;
 
     for (case, conflicts, accepted) in [
         ("one conflict then success", 1, true),
-        ("three conflicts exhaust bound", 3, false),
+        ("five conflicts (bound - 1) then success", 5, true),
+        ("six conflicts exhaust bound", 6, false),
     ] {
         let inner = Arc::new(ephemeral_session_repo().await);
         create_session_fixture(
@@ -531,6 +532,7 @@ async fn rehydrated_session_restores_persisted_config() {
                 serde_json::json!({"type": "object"}),
             )
             .unwrap(),
+            permission_policy: None,
         }])
         .expect("valid durable client tool fixture");
     let session = state

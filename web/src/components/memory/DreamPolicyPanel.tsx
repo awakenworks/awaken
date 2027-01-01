@@ -3,7 +3,7 @@
 import { useCapabilities } from "../../lib/useCapabilities";
 import { text as uiText, useTranslationUpdates } from "../../i18n";
 import ApiProblemNotice from "../app/ApiProblemNotice";
-import { Button, Card, InlineNotice, Switch } from "@awaken/ui";
+import { Button, Card, InlineNotice, Switch } from "@awaken/ui/core";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
 import type { DreamPolicy, DreamPolicyConfig } from "../../lib/api/types";

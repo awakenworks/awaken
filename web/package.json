@@ -5,7 +5,8 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc --noEmit && node ../scripts/ci/check_react_render_refs.mjs",
+    "check:ui": "awaken-ui-doctor src index.html --strict && awaken-ui-codemod src --check",
     "docs:integration": "node scripts/export-integration-guides.mjs",
     "test": "vitest run",
     "test:e2e": "playwright test",
@@ -22,17 +23,19 @@
   },
   "dependencies": {
     "@awaken/application-example": "workspace:*",
-    "@ag-ui/client": "^0.0.57",
+    "@ag-ui/client": "^1.0.6",
     "@ai-sdk/react": "^4.0.39",
+    "@awaken/ai-sdk-react": "workspace:*",
+    "@awaken/client-auth": "workspace:*",
     "@awaken/managed-sdk-oracle": "workspace:*",
     "@awaken/managed-session-projection": "workspace:*",
-    "@awaken/ui": "git+https://github.com/awakenworks/awaken-ui.git#8e8076df3f92cceb6a3324f5d507d017b600cd80",
+    "@awaken/ui": "git+https://github.com/awakenworks/awaken-ui.git#621f83117be9176920b93ba0ed877f9998fee118",
     "@tanstack/react-query": "^5.62.0",
     "ai": "^7.0.36",
     "eventsource": "3.0.7",
     "react": "^19.2.0",
     "react-dom": "^19.2.0",
-    "react-router": "^7.1.0"
+    "react-router": "^7.18.8"
   },
   "devDependencies": {
     "@axe-core/playwright": "4.12.1",
@@ -42,7 +45,7 @@
     "@types/react-dom": "^19.0.0",
     "@vitejs/plugin-react": "^4.3.4",
     "typescript": "^5.7.0",
-    "vite": "^6.0.0",
-    "vitest": "^3.2.7"
+    "vite": "^6.4.6",
+    "vitest": "^4.1.12"
   }
 }

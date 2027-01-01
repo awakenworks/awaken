@@ -43,6 +43,7 @@ pub struct VaultCreateParams {
 #[derive(Debug, Clone, Serialize)]
 pub struct DeletedVault {
     pub id: String,
+    pub vault_id: String,
     #[serde(rename = "type")]
     pub object_type: &'static str,
 }
@@ -51,6 +52,7 @@ pub struct DeletedVault {
 #[derive(Debug, Clone, Serialize)]
 pub struct DeletedCredential {
     pub id: String,
+    pub vault_credential_id: String,
     #[serde(rename = "type")]
     pub object_type: &'static str,
 }

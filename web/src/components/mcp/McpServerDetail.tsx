@@ -6,7 +6,7 @@ import { text as uiText, useTranslationUpdates } from "../../i18n";
 import ApiProblemNotice from "../app/ApiProblemNotice";
 import { useId, useState } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
-import { Button, Card, InlineNotice } from "@awaken/ui";
+import { Button, Card, InlineNotice } from "@awaken/ui/core";
 import { useNavigate } from "react-router";
 import { api, ws } from "../../lib/api/client";
 import { useApp } from "../../lib/app-state";

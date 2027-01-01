@@ -792,6 +792,7 @@ pub(super) fn session_from_persisted_root(
         id: persisted.session_id.to_string(),
         kind: "session",
         agent: session_agent_from_configuration(configuration)?,
+        async_tools: crate::types::SessionAsyncTools::Disabled {},
         budget: persisted
             .budget
             .max_list_cost_minor()

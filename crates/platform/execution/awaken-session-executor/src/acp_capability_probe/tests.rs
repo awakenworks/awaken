@@ -286,7 +286,9 @@ async fn a_cancelled_probe_strands_an_environment_that_its_own_scope_still_names
     // Same derived name still cannot grant adoption or destructive cleanup.
     std::fs::create_dir(stranded_base.path().join(&scope)).unwrap();
     std::fs::write(stranded_base.path().join(&scope).join("foreign"), "retain").unwrap();
-    let refusal = AcpCapabilityNegotiator::negotiate(&later, &argv, probe_cwd(), None)
+    let after_restart =
+        probe_negotiator(stranded_base.path(), "ws-alpha", Arc::new(ReadyHandshake)).await;
+    let refusal = AcpCapabilityNegotiator::negotiate(&after_restart, &argv, probe_cwd(), None)
         .await
         .unwrap_err();
     assert!(refusal.contains(&scope));
@@ -817,11 +819,11 @@ async fn a_probe_whose_disposal_removed_the_environment_recovers_on_the_next_rea
 
     // Next probe reaps the already-removed handle idempotently, settles the
     // strand, advances generation to a fresh scope, creates a fresh
-    // environment, and verifies capabilities.
+    // environment, verifies capabilities, and retires that disposed generation.
     AcpCapabilityNegotiator::negotiate(&negotiator, &argv, probe_cwd(), None)
         .await
         .expect("subsequent probe settles the already-removed strand and recovers");
-    assert_eq!(negotiator.probe.stranded.current_generation(&scope), 1);
+    assert_eq!(negotiator.probe.stranded.current_generation(&scope), 2);
     let next_scope = SessionAcpCapabilityNegotiator::probe_scope_for_generation(&scope, 1);
     assert_ne!(next_scope, scope);
     assert!(!base.path().join(&scope).exists());
@@ -899,6 +901,13 @@ async fn failed_probe_with_proved_disposal_advances_generation_and_respects_boun
             .contains("exceeded maximum bounded retry generations"),
         "{overflow}"
     );
+    assert_eq!(
+        negotiator
+            .probe
+            .stranded
+            .current_generation_state(&base_scope),
+        ProbeGenerationState::Exhausted
+    );
     assert!(
         negotiator.probe.stranded.current_generation(&base_scope) > MAX_PROBE_RETRY_GENERATIONS,
         "exhausted sentinel must persist after advance_generation overflow"
@@ -918,6 +927,329 @@ async fn failed_probe_with_proved_disposal_advances_generation_and_respects_boun
     assert!(
         !base.path().join(&gen_max).exists(),
         "post-exhaustion call must not create any provider sandbox"
+    );
+}
+
+/// Strict one-shot Create contract harness modeling the Kubernetes Create
+/// Broker's single-use ticket law: once a scope is realized, even after
+/// disposal, any subsequent Create for that same scope fails with a Conflict/503
+/// replay refusal.
+struct OneShotCreateProvider {
+    inner: awaken_session_environment_contract::SandboxProviderRoles,
+    created_scopes: awaken_sync::LeafLock<Vec<String>>,
+    retired_scopes: awaken_sync::LeafLock<std::collections::BTreeSet<String>>,
+    duplicate_scope_creates: std::sync::atomic::AtomicUsize,
+    post_commit_create_failures: std::sync::atomic::AtomicUsize,
+}
+
+impl OneShotCreateProvider {
+    fn wrap(inner: awaken_session_environment_contract::SandboxProviderRoles) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            created_scopes: awaken_sync::LeafLock::new(Vec::new()),
+            retired_scopes: awaken_sync::LeafLock::new(std::collections::BTreeSet::new()),
+            duplicate_scope_creates: std::sync::atomic::AtomicUsize::new(0),
+            post_commit_create_failures: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+
+    fn inject_post_commit_create_failures(&self, count: usize) {
+        self.post_commit_create_failures
+            .store(count, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn create_count(&self) -> usize {
+        self.created_scopes.lock().len()
+    }
+
+    fn duplicate_creates(&self) -> usize {
+        self.duplicate_scope_creates
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn created_scopes(&self) -> Vec<String> {
+        self.created_scopes.lock().clone()
+    }
+}
+
+#[async_trait]
+impl pc::SandboxReadiness for OneShotCreateProvider {
+    fn capabilities(&self) -> pc::SandboxCapabilities {
+        self.inner.readiness().capabilities()
+    }
+
+    fn checkpoint_formats(&self) -> Vec<String> {
+        self.inner.readiness().checkpoint_formats()
+    }
+
+    fn supports_resident_quiescence(&self) -> bool {
+        self.inner.readiness().supports_resident_quiescence()
+    }
+
+    async fn probe_ready(&self) -> Result<(), pc::SandboxError> {
+        self.inner.readiness().probe_ready().await
+    }
+}
+
+impl pc::SandboxInstallation for OneShotCreateProvider {
+    fn install_memory_mounter(&self, mounter: Arc<dyn pc::MemoryMounter>) {
+        self.inner.installation().install_memory_mounter(mounter);
+    }
+
+    fn install_secret_broker(&self, broker: Arc<dyn pc::SecretBroker>) {
+        self.inner.installation().install_secret_broker(broker);
+    }
+}
+
+#[async_trait]
+impl awaken_session_environment_contract::EnvironmentRealizer for OneShotCreateProvider {
+    fn supports_host_identity(&self) -> bool {
+        self.inner.realizer().supports_host_identity()
+    }
+
+    fn effective_spec(&self, spec: &pc::SandboxSpec) -> Result<pc::SandboxSpec, pc::SandboxError> {
+        self.inner.realizer().effective_spec(spec)
+    }
+
+    async fn prewarm_images(&self, specs: &[pc::SandboxSpec]) -> Result<(), pc::SandboxError> {
+        self.inner.realizer().prewarm_images(specs).await
+    }
+
+    async fn create_effective_for_effect(
+        &self,
+        spec: &pc::SandboxSpec,
+        effect: pc::SandboxEffect<'_>,
+        source_handle: Option<&pc::SandboxHandle>,
+        kind: awaken_session_environment_contract::EnvironmentRealizationKind,
+    ) -> Result<awaken_session_environment_contract::SessionEnvironment, pc::SandboxError> {
+        let scope = spec.scope.clone();
+        self.created_scopes.lock().push(scope.clone());
+        if !self.retired_scopes.lock().insert(scope.clone()) {
+            self.duplicate_scope_creates
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            return Err(pc::SandboxError::backend(
+                "one-shot K8s Create ledger",
+                format!(
+                    "Kubernetes broker refused replay for already-retired scope `{scope}`: 409 Conflict"
+                ),
+            ));
+        }
+        if self
+            .post_commit_create_failures
+            .fetch_update(
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+                |n| n.checked_sub(1),
+            )
+            .is_ok()
+        {
+            return Err(pc::SandboxError::backend(
+                "simulated post-create failure",
+                "pod readiness timed out after one-shot Create committed",
+            ));
+        }
+        self.inner
+            .realizer()
+            .create_effective_for_effect(spec, effect, source_handle, kind)
+            .await
+    }
+}
+
+#[async_trait]
+impl awaken_session_environment_contract::EnvironmentAdoption for OneShotCreateProvider {
+    fn effective_adoption_layout(
+        &self,
+        spec: &pc::SandboxSpec,
+        handle: &pc::SandboxHandle,
+    ) -> Result<awaken_session_environment_contract::EnvironmentAdoptionLayout, pc::SandboxError>
+    {
+        self.inner
+            .adoption()
+            .effective_adoption_layout(spec, handle)
+    }
+
+    async fn observe_effective(
+        &self,
+        spec: &pc::SandboxSpec,
+        handle: &pc::SandboxHandle,
+        retained: Option<&awaken_session_environment_contract::SessionEnvironment>,
+        basis: pc::SandboxObservationBasis<'_>,
+        purpose: pc::SandboxObservationPurpose,
+    ) -> Result<pc::SandboxObservation, pc::SandboxError> {
+        self.inner
+            .adoption()
+            .observe_effective(spec, handle, retained, basis, purpose)
+            .await
+    }
+
+    fn validate_closed_observation(
+        &self,
+        handle: &pc::SandboxHandle,
+        observation: &pc::SandboxObservation,
+    ) -> Result<(), pc::SandboxError> {
+        self.inner
+            .adoption()
+            .validate_closed_observation(handle, observation)
+    }
+
+    async fn adopt_effective_for_effect(
+        &self,
+        spec: &pc::SandboxSpec,
+        handle: &pc::SandboxHandle,
+        effect: pc::SandboxEffect<'_>,
+    ) -> Result<awaken_session_environment_contract::SessionEnvironment, pc::SandboxError> {
+        self.inner
+            .adoption()
+            .adopt_effective_for_effect(spec, handle, effect)
+            .await
+    }
+
+    async fn rebind_retained(
+        &self,
+        spec: &pc::SandboxSpec,
+        handle: &pc::SandboxHandle,
+        retained: &awaken_session_environment_contract::SessionEnvironment,
+        effect: pc::SandboxEffect<'_>,
+    ) -> Result<awaken_session_environment_contract::SessionEnvironment, pc::SandboxError> {
+        self.inner
+            .adoption()
+            .rebind_retained(spec, handle, retained, effect)
+            .await
+    }
+}
+
+#[async_trait]
+impl awaken_session_environment_contract::EnvironmentTerminalRealization for OneShotCreateProvider {
+    fn terminal_data_is_readable(&self) -> bool {
+        self.inner.terminal().terminal_data_is_readable()
+    }
+
+    async fn prepare_terminal_effective_for_effect(
+        &self,
+        spec: &pc::SandboxSpec,
+        handle: Option<&pc::SandboxHandle>,
+        expected_effect_fence: Option<&pc::SandboxEffectFence>,
+        terminal_effect_fence: &pc::SandboxEffectFence,
+        authority: &dyn pc::CurrentExecutionAuthority,
+    ) -> Result<Option<awaken_session_environment_contract::SessionEnvironment>, pc::SandboxError>
+    {
+        self.inner
+            .terminal()
+            .prepare_terminal_effective_for_effect(
+                spec,
+                handle,
+                expected_effect_fence,
+                terminal_effect_fence,
+                authority,
+            )
+            .await
+    }
+
+    async fn restore(
+        &self,
+        spec: &pc::SandboxSpec,
+        request: &pc::SandboxRestoreRequest,
+        store: &dyn pc::SandboxCheckpointStore,
+        effect: pc::SandboxEffect<'_>,
+    ) -> Result<pc::SandboxHandle, pc::SandboxError> {
+        self.inner
+            .terminal()
+            .restore(spec, request, store, effect)
+            .await
+    }
+
+    async fn dispose_restored(
+        &self,
+        spec: &pc::SandboxSpec,
+        request: &pc::SandboxRestoreRequest,
+        authorization: &pc::SandboxDisposalAuthorization,
+        authority: &dyn pc::CurrentExecutionAuthority,
+    ) -> Result<(), pc::SandboxError> {
+        self.inner
+            .terminal()
+            .dispose_restored(spec, request, authorization, authority)
+            .await
+    }
+}
+
+struct AlwaysFailHandshake;
+#[async_trait]
+impl AcpCapabilityHandshake for AlwaysFailHandshake {
+    async fn negotiate(
+        &self,
+        _channel: &mut dyn awaken_agent_channel::AgentChannel,
+        _config: &AcpCapabilityProbeConfig,
+    ) -> Result<NegotiatedAcpCapabilities, String> {
+        Err("agent stream ended before turn end".into())
+    }
+}
+
+#[tokio::test]
+async fn exhausted_failing_probe_stops_creating_after_bounded_generations() {
+    // L1+L2 end-to-end regression against a strict one-shot Create harness:
+    // Driving public negotiate() past MAX_PROBE_RETRY_GENERATIONS + 1 must
+    // transition into Exhausted on the final disposed generation and emit
+    // zero provider Create calls on all subsequent retries (no -r8 storm).
+    let base = tempfile::tempdir().unwrap();
+    let mut negotiator = probe_negotiator(
+        base.path(),
+        "probe-exhausted-loop",
+        Arc::new(AlwaysFailHandshake),
+    )
+    .await;
+    let one_shot = OneShotCreateProvider::wrap(negotiator.probe.provider.clone());
+    negotiator.probe.provider =
+        awaken_session_environment_contract::SandboxProviderRoles::new(one_shot.clone());
+
+    let argv = probe_argv();
+    let base_scope =
+        SessionAcpCapabilityNegotiator::probe_scope("probe-exhausted-loop", &argv, None);
+    let max_creates = (MAX_PROBE_RETRY_GENERATIONS as usize) + 1;
+
+    for attempt in 0..max_creates {
+        let err = AcpCapabilityNegotiator::negotiate(&negotiator, &argv, probe_cwd(), None)
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("agent stream ended before turn end"),
+            "attempt {attempt} should report real handshake failure: {err}"
+        );
+        assert_eq!(one_shot.create_count(), attempt + 1);
+        assert_eq!(one_shot.duplicate_creates(), 0);
+    }
+
+    assert_eq!(
+        negotiator
+            .probe
+            .stranded
+            .current_generation_state(&base_scope),
+        ProbeGenerationState::Exhausted,
+        "retiring MAX_PROBE_RETRY_GENERATIONS must persist Exhausted"
+    );
+
+    // Every subsequent retry must fail closed locally with zero provider calls.
+    for extra in 0..4 {
+        let err = AcpCapabilityNegotiator::negotiate(&negotiator, &argv, probe_cwd(), None)
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("exceeded maximum bounded retry generations"),
+            "post-exhaustion attempt {extra} must fail closed: {err}"
+        );
+        assert_eq!(
+            one_shot.create_count(),
+            max_creates,
+            "post-exhaustion attempt {extra} must never call create_unattached"
+        );
+        assert_eq!(one_shot.duplicate_creates(), 0);
+    }
+
+    let scopes = one_shot.created_scopes();
+    let unique: std::collections::BTreeSet<_> = scopes.iter().collect();
+    assert_eq!(
+        unique.len(),
+        max_creates,
+        "all created scopes must be distinct"
     );
 }
 
@@ -979,4 +1311,356 @@ async fn failed_create_unattached_without_strand_advances_generation_to_avoid_bu
         .await
         .expect("gen-1 succeeds cleanly");
     assert_eq!(caps.protocol_version, "1");
+}
+
+#[tokio::test]
+async fn succeeded_probe_advances_generation_so_subsequent_refresh_never_collides_with_oneshot_ledger()
+ {
+    // L1+L2: Even after a healthy probe succeeds and disposes its Pod, a later
+    // uncached refresh must advance to a fresh generation instead of reusing
+    // the retired generation-0 one-shot Create ticket.
+    let base = tempfile::tempdir().unwrap();
+    let mut negotiator = probe_negotiator(
+        base.path(),
+        "probe-healthy-refresh",
+        Arc::new(ReadyHandshake),
+    )
+    .await;
+    let one_shot = OneShotCreateProvider::wrap(negotiator.probe.provider.clone());
+    negotiator.probe.provider =
+        awaken_session_environment_contract::SandboxProviderRoles::new(one_shot.clone());
+
+    let argv = probe_argv();
+    for round in 0..3 {
+        AcpCapabilityNegotiator::negotiate(&negotiator, &argv, probe_cwd(), None)
+            .await
+            .unwrap_or_else(|err| panic!("healthy refresh round {round} failed: {err}"));
+        assert_eq!(one_shot.create_count(), round + 1);
+        assert_eq!(one_shot.duplicate_creates(), 0);
+    }
+    let scopes = one_shot.created_scopes();
+    let unique: std::collections::BTreeSet<_> = scopes.iter().collect();
+    assert_eq!(unique.len(), 3, "each refresh must use a distinct scope");
+}
+
+#[tokio::test]
+async fn stranded_dispose_at_max_generation_reaps_then_exhausts_without_creating() {
+    // L1+L2: When disposal fails at MAX_PROBE_RETRY_GENERATIONS, state stays
+    // Active(8) so the next probe can reap the retained handle; once reaped,
+    // generation transitions to Exhausted with zero new Create calls.
+    let base = tempfile::tempdir().unwrap();
+    let mut negotiator =
+        probe_negotiator(base.path(), "probe-max-strand", Arc::new(ReadyHandshake)).await;
+    let one_shot = OneShotCreateProvider::wrap(negotiator.probe.provider.clone());
+    negotiator.probe.provider =
+        awaken_session_environment_contract::SandboxProviderRoles::new(one_shot.clone());
+
+    let argv = probe_argv();
+    let base_scope = SessionAcpCapabilityNegotiator::probe_scope("probe-max-strand", &argv, None);
+    let stranded = Arc::clone(&negotiator.probe.stranded);
+
+    // Advance directly to Active(MAX_PROBE_RETRY_GENERATIONS) and simulate a
+    // stranded environment at -r8 whose first disposal failed.
+    for generation in 0..MAX_PROBE_RETRY_GENERATIONS {
+        assert_eq!(
+            stranded
+                .advance_generation(&base_scope, generation)
+                .unwrap(),
+            generation + 1
+        );
+    }
+    let max_scope = SessionAcpCapabilityNegotiator::probe_scope_for_generation(
+        &base_scope,
+        MAX_PROBE_RETRY_GENERATIONS,
+    );
+    let spec = crate::sandbox_layout::agent_run_sandbox_spec(&max_scope);
+    let env = negotiator
+        .probe
+        .provider
+        .realizer()
+        .create_unattached(&spec)
+        .await
+        .expect("max-generation probe realized");
+    assert_eq!(one_shot.create_count(), 1);
+    stranded
+        .dispose_within(
+            &max_scope,
+            Arc::new(RemovedWithSkippedHarvestOnce {
+                inner: env.lifecycle().clone(),
+                failed_once: std::sync::atomic::AtomicBool::new(false),
+            }),
+            negotiator.probe.dispose_bound,
+        )
+        .await
+        .expect_err("first dispose fails and retains handle");
+
+    // Next negotiate() reaps the stranded -r8 handle, transitions to Exhausted,
+    // and refuses without creating a new Pod.
+    let err = AcpCapabilityNegotiator::negotiate(&negotiator, &argv, probe_cwd(), None)
+        .await
+        .unwrap_err();
+    assert!(
+        err.contains("exceeded maximum bounded retry generations"),
+        "{err}"
+    );
+    assert!(!stranded.contains(&max_scope), "strand must be settled");
+    assert_eq!(
+        one_shot.create_count(),
+        1,
+        "reap at max gen must not create"
+    );
+    assert_eq!(one_shot.duplicate_creates(), 0);
+
+    // Subsequent call stays Exhausted with zero creates.
+    let err2 = AcpCapabilityNegotiator::negotiate(&negotiator, &argv, probe_cwd(), None)
+        .await
+        .unwrap_err();
+    assert!(
+        err2.contains("exceeded maximum bounded retry generations"),
+        "{err2}"
+    );
+    assert_eq!(one_shot.create_count(), 1);
+    assert_eq!(one_shot.duplicate_creates(), 0);
+}
+
+#[tokio::test]
+async fn deterministic_state_machine_fuzz_never_reuses_retired_oneshot_scopes_or_exceeds_bound() {
+    // L4 deterministic state-machine fuzzing across 12 seeds x 16 steps mixing
+    // HandshakeOk / HandshakeFail outcomes against OneShotCreateProvider.
+    struct ScriptedHandshake {
+        outcomes: Vec<bool>,
+        cursor: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl AcpCapabilityHandshake for ScriptedHandshake {
+        async fn negotiate(
+            &self,
+            channel: &mut dyn awaken_agent_channel::AgentChannel,
+            config: &AcpCapabilityProbeConfig,
+        ) -> Result<NegotiatedAcpCapabilities, String> {
+            let idx = self
+                .cursor
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.outcomes.get(idx).copied().unwrap_or(false) {
+                ReadyHandshake.negotiate(channel, config).await
+            } else {
+                Err(format!("seeded handshake failure #{idx}"))
+            }
+        }
+    }
+
+    let max_creates = (MAX_PROBE_RETRY_GENERATIONS as usize) + 1;
+    let argv = probe_argv();
+    for seed in 1_u64..=12 {
+        let mut rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let mut outcomes = Vec::with_capacity(16);
+        for _ in 0..16 {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            outcomes.push((rng >> 63) == 1);
+        }
+        let base = tempfile::tempdir().unwrap();
+        let owner = format!("probe-fuzz-seed-{seed}");
+        let mut negotiator = probe_negotiator(
+            base.path(),
+            &owner,
+            Arc::new(ScriptedHandshake {
+                outcomes,
+                cursor: std::sync::atomic::AtomicUsize::new(0),
+            }),
+        )
+        .await;
+        let one_shot = OneShotCreateProvider::wrap(negotiator.probe.provider.clone());
+        negotiator.probe.provider =
+            awaken_session_environment_contract::SandboxProviderRoles::new(one_shot.clone());
+        let base_scope = SessionAcpCapabilityNegotiator::probe_scope(&owner, &argv, None);
+
+        for step in 0..16 {
+            let before_creates = one_shot.create_count();
+            let was_exhausted = negotiator
+                .probe
+                .stranded
+                .current_generation_state(&base_scope)
+                == ProbeGenerationState::Exhausted;
+            let res =
+                AcpCapabilityNegotiator::negotiate(&negotiator, &argv, probe_cwd(), None).await;
+            let after_creates = one_shot.create_count();
+            assert_eq!(
+                one_shot.duplicate_creates(),
+                0,
+                "seed={seed} step={step}: duplicate one-shot scope create forbidden"
+            );
+            assert!(
+                after_creates <= max_creates,
+                "seed={seed} step={step}: creates {after_creates} exceeded bound {max_creates}"
+            );
+            if was_exhausted {
+                assert_eq!(
+                    after_creates, before_creates,
+                    "seed={seed} step={step}: exhausted probe must perform zero creates"
+                );
+                assert!(
+                    res.unwrap_err()
+                        .contains("exceeded maximum bounded retry generations"),
+                    "seed={seed} step={step}: exhausted probe must return bounded-exhaustion error"
+                );
+            }
+        }
+        assert_eq!(one_shot.create_count(), max_creates);
+        assert_eq!(
+            negotiator
+                .probe
+                .stranded
+                .current_generation_state(&base_scope),
+            ProbeGenerationState::Exhausted
+        );
+    }
+}
+
+#[tokio::test]
+async fn create_failure_after_oneshot_ticket_advances_generation_without_replay_storm() {
+    // FMECA regression test (r21 live ACK finding):
+    // When `create_unattached` fails AFTER the one-shot broker ledger already
+    // recorded `scope_0` (e.g., readiness timeout or transient Chaos network
+    // fault), the probe MUST retire `Active(0) -> Active(1)` so the next tick
+    // uses `scope_0-r1` (`duplicate_creates == 0`) instead of replaying
+    // `scope_0` with fresh attempt bytes forever.
+    let base = tempfile::tempdir().unwrap();
+    let mut negotiator = probe_negotiator(
+        base.path(),
+        "probe-failed-create-advance",
+        Arc::new(ReadyHandshake),
+    )
+    .await;
+    let one_shot = OneShotCreateProvider::wrap(negotiator.probe.provider.clone());
+    one_shot.inject_post_commit_create_failures(1);
+    negotiator.probe.provider =
+        awaken_session_environment_contract::SandboxProviderRoles::new(one_shot.clone());
+
+    let argv = probe_argv();
+    let base_scope =
+        SessionAcpCapabilityNegotiator::probe_scope("probe-failed-create-advance", &argv, None);
+
+    // Round 0 fails after committing generation 0's ticket -> must advance to generation 1.
+    let err = AcpCapabilityNegotiator::negotiate(&negotiator, &argv, probe_cwd(), None)
+        .await
+        .expect_err("first create fails post-ticket");
+    assert!(err.contains("post-create failure"), "{err}");
+    assert_eq!(
+        negotiator.probe.stranded.current_generation(&base_scope),
+        1,
+        "failed create must retire generation 0 so next attempt uses -r1"
+    );
+
+    // Round 1 uses generation 1 (-r1) with ZERO duplicate one-shot creates and succeeds!
+    AcpCapabilityNegotiator::negotiate(&negotiator, &argv, probe_cwd(), None)
+        .await
+        .expect("second attempt on -r1 must succeed cleanly");
+    assert_eq!(one_shot.create_count(), 2);
+    assert_eq!(one_shot.duplicate_creates(), 0);
+}
+
+#[tokio::test]
+async fn probe_interleaved_create_and_dispose_faults_never_collide_on_oneshot_broker_scope() {
+    // T1 cross-component state-machine fault amplifier:
+    // Interleaves post-commit Create failures (where the broker ledger already
+    // recorded generation g's request_scope with immutable attempt bytes) and
+    // successful Creates across the entire bounded generation budget, verifying
+    // ZERO duplicate scope collisions and clean exhaustion at MAX_PROBE_RETRY_GENERATIONS.
+    let base = tempfile::tempdir().unwrap();
+    let mut negotiator = probe_negotiator(
+        base.path(),
+        "probe-t1-interleaved",
+        Arc::new(ReadyHandshake),
+    )
+    .await;
+    let one_shot = OneShotCreateProvider::wrap(negotiator.probe.provider.clone());
+    negotiator.probe.provider =
+        awaken_session_environment_contract::SandboxProviderRoles::new(one_shot.clone());
+
+    let argv = probe_argv();
+    let base_scope =
+        SessionAcpCapabilityNegotiator::probe_scope("probe-t1-interleaved", &argv, None);
+    let max_creates = usize::try_from(MAX_PROBE_RETRY_GENERATIONS).unwrap() + 1;
+
+    for step in 0..(max_creates + 4) {
+        if step % 2 == 0 && step < max_creates {
+            one_shot.inject_post_commit_create_failures(1);
+        }
+        let outcome =
+            AcpCapabilityNegotiator::negotiate(&negotiator, &argv, probe_cwd(), None).await;
+        assert_eq!(
+            one_shot.duplicate_creates(),
+            0,
+            "T1 step={step}: broker one-shot scope collision is forbidden"
+        );
+        if step >= max_creates {
+            let err =
+                outcome.expect_err("T1 exhausted budget must fail closed without broker call");
+            assert!(
+                err.contains("exceeded maximum bounded retry generations"),
+                "T1 step={step}: {err}"
+            );
+        }
+    }
+    assert_eq!(one_shot.create_count(), max_creates);
+    assert_eq!(
+        negotiator
+            .probe
+            .stranded
+            .current_generation_state(&base_scope),
+        ProbeGenerationState::Exhausted
+    );
+}
+
+#[tokio::test]
+async fn probe_retry_generations_emit_distinct_scoped_errors_until_exhausted() {
+    // Generation-advance observability contract: each disposed failure advances
+    // the retry generation (`r0` -> `r1` -> ...) and embeds its exact realized
+    // probe scope in the returned error so `ProbeFailureLogGate` emits every
+    // generation transition once, while repeated `Exhausted` ticks remain
+    // byte-identical so steady-state noise stays deduplicated.
+    let base = tempfile::tempdir().unwrap();
+    let mut negotiator = probe_negotiator(
+        base.path(),
+        "probe-scope-errors",
+        Arc::new(StalledHandshake),
+    )
+    .await;
+    negotiator.probe.timeout = Duration::from_millis(20);
+    let argv = probe_argv();
+    let max_creates = usize::try_from(MAX_PROBE_RETRY_GENERATIONS).unwrap() + 1;
+
+    let mut generation_errors = Vec::new();
+    for _ in 0..max_creates {
+        let err = AcpCapabilityNegotiator::negotiate(&negotiator, &argv, probe_cwd(), None)
+            .await
+            .expect_err("stalled probe must fail");
+        assert!(err.contains("probe timed out"), "{err}");
+        generation_errors.push(err);
+    }
+    let unique: std::collections::BTreeSet<&str> =
+        generation_errors.iter().map(String::as_str).collect();
+    assert_eq!(
+        unique.len(),
+        max_creates,
+        "each retry generation must carry its own distinct realized scope: {generation_errors:?}"
+    );
+    assert!(
+        generation_errors[1].contains("-r1)"),
+        "second generation must name -r1 scope: {}",
+        generation_errors[1]
+    );
+
+    let exhausted_1 = AcpCapabilityNegotiator::negotiate(&negotiator, &argv, probe_cwd(), None)
+        .await
+        .expect_err("exhausted probe 1");
+    let exhausted_2 = AcpCapabilityNegotiator::negotiate(&negotiator, &argv, probe_cwd(), None)
+        .await
+        .expect_err("exhausted probe 2");
+    assert!(exhausted_1.contains("exceeded maximum bounded retry generations"));
+    assert_eq!(
+        exhausted_1, exhausted_2,
+        "steady-state exhausted errors stay identical for ProbeFailureLogGate deduplication"
+    );
 }

@@ -3907,6 +3907,7 @@ async fn minting_namespace_cannot_alias_committed_truth() {
         .create_session(
             awaken_protocol_managed::types::SessionCreateParams {
                 agent: awaken_protocol_managed::types::AgentRef::Id("assistant".into()),
+                async_tools: None,
                 budget: None,
                 initial_events: Vec::new(),
                 environment_id: "env_default".into(),
@@ -3942,6 +3943,7 @@ async fn create_session_commits_the_owned_fact_then_notifies_once() {
         .create_session(
             awaken_protocol_managed::types::SessionCreateParams {
                 agent: awaken_protocol_managed::types::AgentRef::Id("assistant".into()),
+                async_tools: None,
                 budget: None,
                 initial_events: Vec::new(),
                 environment_id: "env_default".into(),
@@ -3985,6 +3987,7 @@ async fn archive_session_commits_the_terminated_fact_once() {
         .create_session(
             awaken_protocol_managed::types::SessionCreateParams {
                 agent: awaken_protocol_managed::types::AgentRef::Id("assistant".into()),
+                async_tools: None,
                 budget: None,
                 initial_events: Vec::new(),
                 environment_id: "env_default".into(),
@@ -4043,6 +4046,7 @@ async fn delete_session_commits_the_deleted_fact_with_the_owner() {
         .create_session(
             awaken_protocol_managed::types::SessionCreateParams {
                 agent: awaken_protocol_managed::types::AgentRef::Id("assistant".into()),
+                async_tools: None,
                 budget: None,
                 initial_events: Vec::new(),
                 environment_id: "env_default".into(),

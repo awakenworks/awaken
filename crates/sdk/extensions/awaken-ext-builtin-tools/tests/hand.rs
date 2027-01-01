@@ -1264,3 +1264,70 @@ async fn mutation_receipts_keep_the_resolved_logical_path_after_bash_changes_dir
         }
     }
 }
+
+#[tokio::test]
+async fn large_file_ranged_read_glob_truncation_and_grep_long_line_cap() {
+    use awaken_ext_builtin_tools::ReadTool;
+
+    let dir = tempfile::tempdir().unwrap();
+    // 1. Multi-line file >256KB (e.g. spilled tool output): full read refuses
+    // with view_range advice, while bounded view_range succeeds!
+    let mut big = String::new();
+    for i in 1..=4000 {
+        big.push_str(&format!("line-{i:04}: {}\n", "x".repeat(80)));
+    }
+    assert!(big.len() as u64 > ReadTool::DEFAULT_MAX_FILE_BYTES);
+    std::fs::write(dir.path().join("spilled.log"), &big).unwrap();
+
+    let reader = tool_at("read", dir.path());
+    let full_err = reader
+        .invoke(call(
+            "read",
+            serde_json::json!({"file_path": "spilled.log"}),
+        ))
+        .await
+        .unwrap_err();
+    assert!(full_err.to_string().contains("view_range"));
+
+    let tail_slice = reader
+        .invoke(call(
+            "read",
+            serde_json::json!({"file_path": "spilled.log", "view_range": [3998, 4000]}),
+        ))
+        .await
+        .unwrap()
+        .text();
+    assert!(tail_slice.contains("line-3998:"));
+    assert!(tail_slice.contains("line-4000:"));
+    assert!(!tail_slice.contains("line-0001:"));
+
+    // 2. Glob truncation notice when >200 files match.
+    let many = dir.path().join("many");
+    std::fs::create_dir(&many).unwrap();
+    for i in 0..205 {
+        std::fs::write(many.join(format!("f_{i:03}.txt")), "ok").unwrap();
+    }
+    let glob_out = tool_at("glob", dir.path())
+        .invoke(call("glob", serde_json::json!({"pattern": "many/*.txt"})))
+        .await
+        .unwrap()
+        .text();
+    assert!(glob_out.contains("showing 199 of 205 matches"));
+    assert_eq!(glob_out.lines().count(), 200);
+
+    // 3. Grep caps minified long lines so subsequent file matches still appear.
+    let minified = format!("TARGET_TOKEN_{}", "a".repeat(5000));
+    std::fs::write(dir.path().join("a_min.js"), &minified).unwrap();
+    std::fs::write(
+        dir.path().join("b_clean.rs"),
+        "let x = \"TARGET_TOKEN_CLEAN\";\n",
+    )
+    .unwrap();
+    let grep_out = tool_at("grep", dir.path())
+        .invoke(call("grep", serde_json::json!({"pattern": "TARGET_TOKEN"})))
+        .await
+        .unwrap()
+        .text();
+    assert!(grep_out.contains("[line truncated]"));
+    assert!(grep_out.contains("TARGET_TOKEN_CLEAN"));
+}

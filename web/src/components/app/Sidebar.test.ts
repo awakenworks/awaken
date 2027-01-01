@@ -37,3 +37,18 @@ test("does not mark an unrelated prefix or unavailable runtime route active", ()
   expect(html).not.toContain('value="/w/default/files"');
   expect(html).toContain('href="/w/default/agents"');
 });
+
+test("renders live status badges and desktop collapse control without breaking static links", () => {
+  const html = renderToStaticMarkup(createElement(AgentsI18nProvider, {
+    initialLocale: "en",
+    children: createElement(MemoryRouter, {
+      initialEntries: ["/w/default/overview"],
+      children: createElement(Sidebar, { badges: { sessions: 3, agents: 2 } }),
+    }),
+  }));
+  expect(html).toContain('class="nav-badge"');
+  expect(html).toContain(">3</span>");
+  expect(html).toContain(">2</span>");
+  expect(html).toContain('class="sidebar-collapse-btn"');
+  expect(html).toContain('aria-expanded="true"');
+});

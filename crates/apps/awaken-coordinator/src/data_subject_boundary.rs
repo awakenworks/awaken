@@ -186,33 +186,46 @@ impl HttpCoordinatorContentEraser {
                 )
                 .await
             {
-                Ok(response) if response.is_success() => {
-                    return serde_json::from_str::<Result<usize, String>>(response.body())
-                        .map_err(|error| ErasureError(format!("decode erasure response: {error}")))?
-                        .map_err(ErasureError);
-                }
-                Ok(response) if response.is_unauthorized() => {
-                    let rotated = awaken_service_auth_contract::service_bearer_token_rotated(
-                        self.token_source.as_ref(),
-                        bearer_token.as_ref(),
-                    )
-                    .map_err(ErasureError)?;
-                    if attempt + 1 < ATTEMPTS && rotated {
-                        continue;
-                    }
-                    return Err(ErasureError(
-                        "Coordinator erasure credentials were rejected".into(),
-                    ));
-                }
-                Ok(response) if response.is_client_error() => {
-                    return Err(ErasureError(format!(
-                        "Coordinator erasure command rejected: {}",
-                        response.status()
-                    )));
-                }
                 Ok(response) => {
-                    last_error =
-                        format!("Coordinator erasure service returned {}", response.status())
+                    match crate::internal_http_retry::classify_internal_http_status(
+                        response.status(),
+                        false,
+                    ) {
+                        crate::internal_http_retry::InternalHttpStatusDecision::Success => {
+                            return serde_json::from_str::<Result<usize, String>>(response.body())
+                                .map_err(|error| {
+                                    ErasureError(format!("decode erasure response: {error}"))
+                                })?
+                                .map_err(ErasureError);
+                        }
+                        crate::internal_http_retry::InternalHttpStatusDecision::Unauthorized => {
+                            let rotated =
+                                awaken_service_auth_contract::service_bearer_token_rotated(
+                                    self.token_source.as_ref(),
+                                    bearer_token.as_ref(),
+                                )
+                                .map_err(ErasureError)?;
+                            if attempt + 1 < ATTEMPTS && rotated {
+                                continue;
+                            }
+                            return Err(ErasureError(
+                                "Coordinator erasure credentials were rejected".into(),
+                            ));
+                        }
+                        crate::internal_http_retry::InternalHttpStatusDecision::TerminalClientError
+                        | crate::internal_http_retry::InternalHttpStatusDecision::AbsentConflict => {
+                            return Err(ErasureError(format!(
+                                "Coordinator erasure command rejected: {}",
+                                response.status()
+                            )));
+                        }
+                        crate::internal_http_retry::InternalHttpStatusDecision::RetryServerError => {
+                            last_error = format!(
+                                "Coordinator erasure service returned {}",
+                                response.status()
+                            )
+                        }
+                    }
                 }
                 Err(error) => last_error = format!("call Coordinator erasure service: {error}"),
             }

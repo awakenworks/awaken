@@ -14,6 +14,8 @@ pub(super) fn session(id: &str, revision: SessionRevision) -> PersistedSession {
 
     PersistedSession {
         private_binding: None,
+        retention_policy: None,
+        permission_configuration: None,
         created_at_unix_ms: None,
         updated_at_unix_ms: None,
         session_id: id.into(),

@@ -1,0 +1,16 @@
+claim_scope = "repository_safety"
+proof_grade = "production_kernel_proved"
+status = "kernel_proved"
+run_evidence = "needs_rerun"
+tcb_assumptions = [
+  "external.eventual_network_delivery",
+  "external.orchestrator_correctness",
+]
+evidence = []
+production_entrypoints = []
+
+[[bounds]]
+text = '''The shared production status classifier in awaken-dispatch-contract exhausts every HTTP status code 100..=599, fresh/retained pending state, and retry attempt 1..=3 under Kani: 501 Not Implemented always falls back to legacy /claim and releases the pending request id (eliminating absorbing deadlocks after transient transport resets on SQLite or non-replayable stores), 404 Not Found falls back only on a fresh first attempt and retains the request id after any prior ambiguity (preserving rolling-upgrade safety), 5xx errors retain the request id, and 4xx client rejections release the request id.'''
+
+[[bounds]]
+text = '''Kani proves the exact production status classification and disposition mapping; real TCP drop recovery, reqwest retry transport, and PendingClaims async locking remain covered by awaken-coordinator-client executable tests and TCB.'''

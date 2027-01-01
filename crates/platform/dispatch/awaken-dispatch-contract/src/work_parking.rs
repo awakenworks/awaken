@@ -20,6 +20,18 @@ pub struct CommitEpochObservation {
     pub physical_attempt: Option<PhysicalAttempt>,
 }
 
+impl CommitEpochObservation {
+    #[must_use]
+    pub fn is_live_at(&self, now_ms: u64) -> bool {
+        now_ms < self.expires_ms
+    }
+
+    #[must_use]
+    pub fn permits_settlement(&self) -> bool {
+        self.physical_slot.permits_settlement()
+    }
+}
+
 /// The one parking rule, shared by independent-store and same-transaction
 /// adapters. Only the original Coordinator's committed footprint or its exact
 /// frozen A2A observation can prove containment outside the Environment.

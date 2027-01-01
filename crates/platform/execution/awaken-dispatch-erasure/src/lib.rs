@@ -171,8 +171,6 @@ impl AnyCoordinatorDispatch {
         self.owner.as_ref()
     }
 }
-#[cfg(test)]
-mod capability_tests;
 macro_rules! delegate {
     ($self:ident, $method:ident ($($arg:expr),*)) => { $self.dispatch_handle().$method($($arg),*).await };
 }
@@ -402,6 +400,8 @@ macro_rules! worker_roles {
 }
 worker_roles!(AnyDispatchStore);
 worker_roles!(AnyCoordinatorDispatch);
+#[cfg(test)]
+mod capability_tests;
 #[async_trait]
 impl DispatchAdministration for AnyCoordinatorDispatch {
     async fn cancel(&self, run_id: &RunId) -> Result<Option<ThreadId>, DispatchError> {
@@ -428,6 +428,12 @@ impl DispatchCommitAuthority for AnyCoordinatorDispatch {
     ) -> Result<Option<awaken_dispatch_contract::ClaimAuthority>, DispatchError> {
         delegate_owner!(self, acquire_commit_authority(claim))
     }
+    async fn observe_commit_epoch(
+        &self,
+        claim: &RunClaim,
+    ) -> Result<Option<awaken_dispatch_contract::CommitEpochObservation>, DispatchError> {
+        delegate_owner!(self, observe_commit_epoch(claim))
+    }
     async fn lock_commit_epoch(
         &self,
         claim: &RunClaim,
@@ -447,6 +453,13 @@ impl DispatchReads for AnyCoordinatorDispatch {
 
     async fn list_dispatches(&self) -> Result<Vec<DispatchSummary>, DispatchError> {
         delegate_owner!(self, list_dispatches())
+    }
+
+    async fn list_dispatches_for_session(
+        &self,
+        session_thread_id: &ThreadId,
+    ) -> Result<Vec<DispatchSummary>, DispatchError> {
+        delegate_owner!(self, list_dispatches_for_session(session_thread_id))
     }
 }
 #[async_trait]
@@ -809,3 +822,451 @@ impl awaken_dispatch_contract::DispatchAttemptRecordReads for AnyCoordinatorDisp
 
 mod runtime_persistence;
 pub use runtime_persistence::runtime_persistence_transport;
+
+#[cfg(test)]
+mod scoped_read_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct SpyDurableDispatch {
+        inner: Arc<awaken_dispatch::MemoryDispatchStore>,
+        list_all_calls: AtomicUsize,
+        list_session_calls: AtomicUsize,
+    }
+
+    impl SpyDurableDispatch {
+        fn dispatch_handle(&self) -> &dyn Dispatch {
+            self.inner.as_ref()
+        }
+    }
+
+    worker_roles!(SpyDurableDispatch);
+
+    #[async_trait]
+    impl DispatchAdministration for SpyDurableDispatch {
+        async fn cancel(&self, run_id: &RunId) -> Result<Option<ThreadId>, DispatchError> {
+            self.inner.cancel(run_id).await
+        }
+        async fn requeue(&self, run_id: &RunId) -> Result<bool, DispatchError> {
+            self.inner.requeue(run_id).await
+        }
+    }
+    #[async_trait]
+    impl DispatchCommitAuthority for SpyDurableDispatch {
+        async fn worker_owns_run(
+            &self,
+            identity: &awaken_worker_contract::WorkerIdentity,
+            run_id: &RunId,
+        ) -> Result<Option<RunClaim>, DispatchError> {
+            self.inner.worker_owns_run(identity, run_id).await
+        }
+        async fn acquire_commit_authority(
+            &self,
+            claim: &RunClaim,
+        ) -> Result<Option<awaken_dispatch_contract::ClaimAuthority>, DispatchError> {
+            self.inner.acquire_commit_authority(claim).await
+        }
+        async fn observe_commit_epoch(
+            &self,
+            claim: &RunClaim,
+        ) -> Result<Option<awaken_dispatch_contract::CommitEpochObservation>, DispatchError>
+        {
+            self.inner.observe_commit_epoch(claim).await
+        }
+        async fn lock_commit_epoch(
+            &self,
+            claim: &RunClaim,
+        ) -> Result<Option<CommitEpochGuard>, DispatchError> {
+            self.inner.lock_commit_epoch(claim).await
+        }
+    }
+    #[async_trait]
+    impl DispatchReads for SpyDurableDispatch {
+        async fn dead_letters(&self) -> Result<Vec<RunId>, DispatchError> {
+            self.inner.dead_letters().await
+        }
+        async fn superseded(&self) -> Result<Vec<RunId>, DispatchError> {
+            self.inner.superseded().await
+        }
+        async fn list_dispatches(&self) -> Result<Vec<DispatchSummary>, DispatchError> {
+            self.list_all_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.list_dispatches().await
+        }
+        async fn list_dispatches_for_session(
+            &self,
+            session_thread_id: &ThreadId,
+        ) -> Result<Vec<DispatchSummary>, DispatchError> {
+            self.list_session_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner
+                .list_dispatches_for_session(session_thread_id)
+                .await
+        }
+    }
+    #[async_trait]
+    impl DispatchMaintenance for SpyDurableDispatch {
+        async fn quarantine_retry_exhausted(
+            &self,
+            max_attempts: u64,
+            expired_before_ms: u64,
+        ) -> Result<usize, DispatchError> {
+            self.inner
+                .quarantine_retry_exhausted(max_attempts, expired_before_ms)
+                .await
+        }
+        async fn purge_dead_letters(&self) -> Result<usize, DispatchError> {
+            self.inner.purge_dead_letters().await
+        }
+        async fn purge_dead_letters_before(&self, cutoff_ms: u64) -> Result<usize, DispatchError> {
+            self.inner.purge_dead_letters_before(cutoff_ms).await
+        }
+    }
+    #[async_trait]
+    impl SessionRunAdmissionReads for SpyDurableDispatch {
+        async fn observe_session_operator_input(
+            &self,
+            run_id: &RunId,
+            message_id: &str,
+        ) -> Result<awaken_dispatch_contract::SessionOperatorInputObservation, DispatchError>
+        {
+            self.inner
+                .observe_session_operator_input(run_id, message_id)
+                .await
+        }
+        async fn observe_session_resume_input(
+            &self,
+            run_id: &RunId,
+            correlation_id: &str,
+            message_id: &str,
+        ) -> Result<Option<awaken_dispatch_contract::SessionResumeInputObservation>, DispatchError>
+        {
+            self.inner
+                .observe_session_resume_input(run_id, correlation_id, message_id)
+                .await
+        }
+        async fn observe_session_run_admission(
+            &self,
+            run_id: &RunId,
+        ) -> Result<awaken_dispatch_contract::SessionRunAdmissionObservation, DispatchError>
+        {
+            self.inner.observe_session_run_admission(run_id).await
+        }
+    }
+    #[async_trait]
+    impl awaken_dispatch_contract::SessionReservationAuthority for SpyDurableDispatch {
+        async fn acquire_session_run_reservation_authority(
+            &self,
+            claim: &RunClaim,
+        ) -> Result<Option<awaken_dispatch_contract::ClaimAuthority>, DispatchError> {
+            self.inner
+                .acquire_session_run_reservation_authority(claim)
+                .await
+        }
+        async fn lock_session_run_reservation_epoch(
+            &self,
+            claim: &RunClaim,
+        ) -> Result<Option<CommitEpochGuard>, DispatchError> {
+            self.inner.lock_session_run_reservation_epoch(claim).await
+        }
+    }
+    #[async_trait]
+    impl awaken_dispatch_contract::DispatchAttemptRecordReads for SpyDurableDispatch {
+        async fn attempt_admissions_after(
+            &self,
+            cursor: DispatchCursor,
+            limit: usize,
+            session_thread: &ThreadId,
+            member_threads: &[ThreadId],
+        ) -> Result<DispatchPage, DispatchError> {
+            self.inner
+                .attempt_admissions_after(cursor, limit, session_thread, member_threads)
+                .await
+        }
+        async fn attempt_closure_records_after(
+            &self,
+            cursor: DispatchCursor,
+            limit: usize,
+            run: Option<&RunId>,
+        ) -> Result<awaken_dispatch_contract::AttemptClosurePage, DispatchError> {
+            self.inner
+                .attempt_closure_records_after(cursor, limit, run)
+                .await
+        }
+    }
+    #[async_trait]
+    impl SessionRunReservations for SpyDurableDispatch {
+        async fn adopt_pending_session_run(
+            &self,
+            expected_original: RunDispatch,
+            command_fingerprint: awaken_session_types::SessionRunCommandFingerprint,
+            owner: &str,
+            lease_ms: u64,
+        ) -> Result<Option<RunClaim>, DispatchError> {
+            self.inner
+                .adopt_pending_session_run(expected_original, command_fingerprint, owner, lease_ms)
+                .await
+        }
+        async fn reserve_session_run(
+            &self,
+            request: RunDispatch,
+            reservation_ttl_ms: u64,
+        ) -> Result<SessionRunReservationOutcome, DispatchError> {
+            self.inner
+                .reserve_session_run(request, reservation_ttl_ms)
+                .await
+        }
+        async fn activate_session_run_reservation(
+            &self,
+            run_id: &RunId,
+            session_thread_id: &ThreadId,
+            activity: u64,
+        ) -> Result<SessionRunReservationActivation, DispatchError> {
+            self.inner
+                .activate_session_run_reservation(run_id, session_thread_id, activity)
+                .await
+        }
+        async fn reject_session_run_reservation(
+            &self,
+            run_id: &RunId,
+        ) -> Result<bool, DispatchError> {
+            self.inner.reject_session_run_reservation(run_id).await
+        }
+        async fn enqueue_session_child(
+            &self,
+            request: RunDispatch,
+            admission: SessionChildAdmission,
+        ) -> Result<(), DispatchError> {
+            self.inner.enqueue_session_child(request, admission).await
+        }
+    }
+    #[async_trait]
+    impl DispatchAttemptControl for SpyDurableDispatch {
+        async fn finish_attempt_closure(
+            &self,
+            record: &awaken_dispatch_contract::AttemptClosureRecord,
+        ) -> Result<SettleOutcome, DispatchError> {
+            self.inner.finish_attempt_closure(record).await
+        }
+        async fn admit_attempt_guarded(
+            &self,
+            claim: &RunClaim,
+            binding: Option<&awaken_dispatch_contract::dispatch::AttemptExecutionBinding>,
+            guard: awaken_worker_contract::WorkerIncarnationGuard,
+            handoff: bool,
+        ) -> Result<awaken_dispatch_contract::AttemptAdmission, DispatchError> {
+            self.inner
+                .admit_attempt_guarded(claim, binding, guard, handoff)
+                .await
+        }
+    }
+    #[async_trait]
+    impl DispatchControlClaims for SpyDurableDispatch {
+        async fn search_claim_request(
+            &self,
+            request: &awaken_dispatch_contract::ClaimRequest,
+            requester: &WorkerSnapshot,
+            workers: Vec<WorkerSnapshot>,
+            policy: Arc<dyn PlacementPolicy>,
+            lease_ms: u64,
+            search: awaken_dispatch_contract::ClaimSearch,
+        ) -> Result<awaken_dispatch_contract::ClaimRequestOutcome, DispatchError> {
+            self.inner
+                .search_claim_request(request, requester, workers, policy, lease_ms, search)
+                .await
+        }
+        async fn claimable_shards(&self) -> Result<Option<Vec<u8>>, DispatchError> {
+            self.inner.claimable_shards().await
+        }
+        async fn dispatch_shard_for_run(&self, run: &RunId) -> Result<Option<u8>, DispatchError> {
+            self.inner.dispatch_shard_for_run(run).await
+        }
+        async fn claim_placed(
+            &self,
+            requester: &WorkerSnapshot,
+            workers: Vec<WorkerSnapshot>,
+            policy: Arc<dyn PlacementPolicy>,
+            lease_ms: u64,
+        ) -> Result<Option<Claimed>, DispatchError> {
+            self.inner
+                .claim_placed(requester, workers, policy, lease_ms)
+                .await
+        }
+        async fn claim_for_terminal_recovery(
+            &self,
+            run_id: &RunId,
+            owner: &str,
+            lease_ms: u64,
+        ) -> Result<Option<Claimed>, DispatchError> {
+            self.inner
+                .claim_for_terminal_recovery(run_id, owner, lease_ms)
+                .await
+        }
+    }
+    #[async_trait]
+    impl DispatchControlReads for SpyDurableDispatch {
+        async fn current_credential_binding(
+            &self,
+            claim: &RunClaim,
+            candidate: &CandidateFingerprint,
+        ) -> Result<Option<AttemptCredentialBinding>, DispatchError> {
+            self.inner
+                .current_credential_binding(claim, candidate)
+                .await
+        }
+        async fn load_physical_attempt(
+            &self,
+            run_id: &RunId,
+        ) -> Result<Option<awaken_dispatch_contract::dispatch::PhysicalAttempt>, DispatchError>
+        {
+            self.inner.load_physical_attempt(run_id).await
+        }
+        async fn physical_slot_occupied_guarded(
+            &self,
+            guard: &mut awaken_worker_contract::WorkerIncarnationGuard,
+        ) -> Result<bool, DispatchError> {
+            self.inner.physical_slot_occupied_guarded(guard).await
+        }
+        async fn completion_for_run(
+            &self,
+            run: &RunId,
+        ) -> Result<Option<DispatchCompletion>, DispatchError> {
+            self.inner.completion_for_run(run).await
+        }
+        async fn scan_completions(
+            &self,
+            cursor: Option<&awaken_dispatch_contract::DispatchScanCursor>,
+            limit: usize,
+        ) -> Result<awaken_dispatch_contract::DispatchScanPage<DispatchCompletion>, DispatchError>
+        {
+            self.inner.scan_completions(cursor, limit).await
+        }
+        async fn completion_events_after(
+            &self,
+            after_sequence: u64,
+            limit: usize,
+        ) -> Result<Vec<DispatchCompletion>, DispatchError> {
+            self.inner
+                .completion_events_after(after_sequence, limit)
+                .await
+        }
+        async fn dispatch_depths(&self) -> Result<Option<DispatchDepths>, DispatchError> {
+            self.inner.dispatch_depths().await
+        }
+        async fn scan_dispatch_ids(
+            &self,
+            after: Option<&RunId>,
+            limit: usize,
+        ) -> Result<Vec<RunId>, DispatchError> {
+            self.inner.scan_dispatch_ids(after, limit).await
+        }
+        async fn dispatch_summary(
+            &self,
+            run_id: &RunId,
+        ) -> Result<Option<DispatchSummary>, DispatchError> {
+            self.inner.dispatch_summary(run_id).await
+        }
+    }
+    #[async_trait]
+    impl Inbox for SpyDurableDispatch {
+        async fn append(&self, input: PendingInput) -> Result<bool, DispatchError> {
+            self.inner.append(input).await
+        }
+        async fn retract(
+            &self,
+            message_id: &str,
+            expected_revision: u64,
+        ) -> Result<CasOutcome, DispatchError> {
+            self.inner.retract(message_id, expected_revision).await
+        }
+        async fn edit(
+            &self,
+            message_id: &str,
+            expected_revision: u64,
+            result: ResumeResult,
+        ) -> Result<CasOutcome, DispatchError> {
+            self.inner.edit(message_id, expected_revision, result).await
+        }
+    }
+    #[async_trait]
+    impl Outbox for SpyDurableDispatch {
+        async fn stage(&self, input: PendingInput) -> Result<bool, DispatchError> {
+            self.inner.stage(input).await
+        }
+        async fn relay(&self) -> Result<usize, DispatchError> {
+            self.inner.relay().await
+        }
+    }
+    #[async_trait]
+    impl SessionContinuationOutbox for SpyDurableDispatch {
+        async fn stage_session_resume(
+            &self,
+            input: PendingInput,
+            thread: &ThreadId,
+            prior: Option<u64>,
+            generation: Option<u64>,
+        ) -> Result<bool, DispatchError> {
+            self.inner
+                .stage_session_resume(input, thread, prior, generation)
+                .await
+        }
+        async fn relay_and_enqueue(
+            &self,
+            input: PendingInput,
+            request: RunDispatch,
+            admission: ContinuationAdmission,
+        ) -> Result<(), DispatchError> {
+            self.inner
+                .relay_and_enqueue(input, request, admission)
+                .await
+        }
+    }
+    #[async_trait]
+    impl DispatchOperationalFeed for SpyDurableDispatch {
+        async fn scan_events(
+            &self,
+            cursor: Option<&awaken_dispatch_contract::DispatchScanCursor>,
+            limit: usize,
+            run: Option<&RunId>,
+        ) -> Result<
+            awaken_dispatch_contract::DispatchScanPage<
+                awaken_dispatch_contract::DispatchOperationalEvent,
+            >,
+            DispatchError,
+        > {
+            self.inner.scan_events(cursor, limit, run).await
+        }
+        async fn events_after(
+            &self,
+            after: DispatchCursor,
+            limit: usize,
+            run_id: Option<&RunId>,
+        ) -> Result<DispatchPage, DispatchError> {
+            self.inner.events_after(after, limit, run_id).await
+        }
+    }
+
+    #[tokio::test]
+    async fn erased_coordinator_dispatch_forwards_session_scoped_list_dispatches() {
+        let spy = Arc::new(SpyDurableDispatch {
+            inner: Arc::new(awaken_dispatch::MemoryDispatchStore::new(
+                awaken_time::system_clock(),
+            )),
+            list_all_calls: AtomicUsize::new(0),
+            list_session_calls: AtomicUsize::new(0),
+        });
+        let coordinator = AnyCoordinatorDispatch::from_durable_dispatch(spy.clone());
+        let _ = coordinator
+            .list_dispatches_for_session(&ThreadId("session-scoped-target".into()))
+            .await
+            .unwrap();
+        assert_eq!(
+            spy.list_all_calls.load(Ordering::SeqCst),
+            0,
+            "AnyCoordinatorDispatch::list_dispatches_for_session must NEVER fall back to cluster-wide list_dispatches()"
+        );
+        assert_eq!(
+            spy.list_session_calls.load(Ordering::SeqCst),
+            1,
+            "AnyCoordinatorDispatch must forward list_dispatches_for_session directly to its owner"
+        );
+    }
+}

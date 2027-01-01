@@ -95,6 +95,16 @@ export const TOP_LEVEL_PAGE_INTENTS: Record<string, PageIntent> = {
     get description() { return uiText("Store credentials used by tools, MCP servers, and Sandbox processes. Model provider keys are managed separately under Models."); },
     get outcome() { return uiText("Create a clearly named Vault category, then add credentials of the matching runtime type."); },
   },
+  permissions: {
+    get title() { return uiText("Permissions"); },
+    get description() { return uiText("Configure how Auto tool permissions are evaluated across this Workspace, add 0ms deterministic or AI semantic guardrails, set per-Session override ceilings, and simulate decisions before saving."); },
+    get outcome() { return uiText("Choose an evaluation tier, add guardrails for sensitive commands or files, then test your draft in the dry-run simulator."); },
+  },
+  telemetry: {
+    get title() { return uiText("Telemetry & privacy"); },
+    get description() { return uiText("Tighten how much prompt, reply, and tool content is recorded for Runs in this Workspace, bounded monotonically by the deployment ceiling."); },
+    get outcome() { return uiText("Keep Structured for operational metadata without raw prompts, or select Off for strict privacy compliance."); },
+  },
 };
 
 const DYNAMIC_PAGE_INTENTS: Array<[RegExp, PageIntent]> = [

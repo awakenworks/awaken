@@ -409,6 +409,45 @@ fn interval_start(
     )
 }
 
+/// Latest Runtime commit cursor settled by an earlier activity that settled
+/// BEFORE any runtime interval existed (not active, and absent from every
+/// closed/running interval's observations). Prevents legacy roots persisted
+/// with `admitted_after_commit_cursor: Some(0)` from retroactively swallowing
+/// pre-realization settled fallback boundaries.
+fn pre_interval_settled_floor(persisted: &PersistedSession, upper_bound: u64) -> u64 {
+    let is_observed = |receipt: &awaken_session_contract::SessionEventDispatchSettlementReceipt| {
+        persisted
+            .closed_runtime_intervals
+            .iter()
+            .flat_map(|interval| &interval.observations)
+            .chain(
+                persisted
+                    .running_interval
+                    .iter()
+                    .flat_map(|interval| &interval.observations),
+            )
+            .any(|obs| {
+                obs.activity_epoch == receipt.session_activity_epoch
+                    && obs.source_commit_cursor
+                        == receipt.commit_observation_anchor.source_commit_cursor
+            })
+    };
+    persisted
+        .event_batches
+        .iter()
+        .flat_map(|batch| &batch.events)
+        .filter_map(|entry| entry.dispatch_settlement.as_ref())
+        .filter(|receipt| {
+            receipt.session_activity_epoch < upper_bound
+                && !persisted
+                    .active_activity_epochs
+                    .contains(&receipt.session_activity_epoch)
+                && !is_observed(receipt)
+        })
+        .map(|receipt| receipt.commit_observation_anchor.source_commit_cursor)
+        .fold(0, u64::max)
+}
+
 /// How the admitted intervals of `persisted` hold the boundaries of
 /// `lifecycle_events` (see [`IntervalHold`]).
 #[must_use]
@@ -422,12 +461,16 @@ pub fn interval_hold(
     // interval starts.
     let mut spans = Vec::<(u64, Option<u64>, bool)>::new();
     for interval in &closed {
+        let floor = prior_close.max(pre_interval_settled_floor(
+            persisted,
+            interval.interval.activity_epoch,
+        ));
         let start = interval_start(
             interval.interval.admitted_after_commit_cursor,
             interval.opening,
             interval.interval.opened_revision,
             &persisted.event_batches,
-            prior_close,
+            floor,
         );
         let observed = !interval.interval.observations.is_empty();
         if let Some(previous) = spans.last_mut()
@@ -446,12 +489,16 @@ pub fn interval_hold(
             &persisted.event_batches,
             lifecycle_events,
         );
+        let floor = prior_close.max(pre_interval_settled_floor(
+            persisted,
+            interval.activity_epoch,
+        ));
         let start = interval_start(
             interval.admitted_after_commit_cursor,
             opening,
             interval.opened_revision,
             &persisted.event_batches,
-            prior_close,
+            floor,
         );
         if let Some(previous) = spans.last_mut()
             && previous.1.is_none()

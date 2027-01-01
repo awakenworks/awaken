@@ -4,8 +4,8 @@
 // Product adapters for copy, domain projections, and page composition.
 // Product-neutral primitives are imported directly from @awaken/ui.
 export { cx, type Tone, type ClassValue } from "./cx";
-export { CardHeader } from "./Card";
-export { Pill, Badge } from "./Pill";
+export { CodeBlock, type CodeBlockProps } from "./CodeBlock";
+export { Pill } from "./Pill";
 export { TextField, TextAreaField, SelectField } from "./Field";
 export { SchemaForm, type JsonSchema } from "./SchemaForm";
 export { default as Drawer } from "./Drawer";

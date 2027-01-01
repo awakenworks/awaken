@@ -4,10 +4,10 @@
 //! Automatic MCP requests share the committed Runtime ToolBatch authority.
 use super::{bind_runtime_execution, owned_tool_result_context};
 use crate::{
-    AcpRunExecutor, AgentSession, Error, Message, OpaqueTurnGuard, PermissionAsk, PermissionResume,
-    RawAcpError, Result, RunActivation, RunState, RuntimeRunContext, Stage, StateCommand, ToolCall,
-    assistant_step_base, classify_error, commit, ensure_pending_tool_use, finish_failure,
-    prompt_of, verify_attempt_ownership,
+    AcpRunExecutor, AgentSession, EndCause, Error, Message, OpaqueTurnGuard, PermissionAsk,
+    PermissionResume, RawAcpError, Result, RunActivation, RunState, RuntimeRunContext, Stage,
+    StateCommand, ToolCall, assistant_step_base, cancellation_requested, classify_error, commit,
+    ensure_pending_tool_use, finish_failure, prompt_of, verify_attempt_ownership,
 };
 
 impl AcpRunExecutor {
@@ -139,6 +139,25 @@ impl AcpRunExecutor {
             .ok_or_else(|| Error::Execution("automatic handoff has no committed result".into()))?;
         *next_assistant_step = (*next_assistant_step).max(assistant_step_base(context, activation));
         verify_attempt_ownership(context.ownership.as_deref()).await?;
+        if cancellation_requested(context) {
+            let disposition = awaken_agent_contract::thread::commit::RunDisposition::ended(
+                activation.run_id.clone(),
+                EndCause::Cancelled,
+            );
+            let state = disposition.state();
+            commit(
+                context,
+                Vec::new(),
+                None,
+                &activation.thread_id,
+                disposition,
+                Vec::new(),
+                Vec::new(),
+                None,
+            )
+            .await?;
+            return Ok((state, None));
+        }
         let reopen_started = awaken_time::mono::Stopwatch::start();
         let (mut session, guard) =
             match crate::cleanup::open_guarded_session(self.source.as_ref(), activation, context)

@@ -1,4 +1,4 @@
-import { Button, InlineNotice, SelectField } from "@awaken/ui";
+import { Button, InlineNotice, SelectField } from "@awaken/ui/core";
 import type { Environment } from "../../lib/api/types";
 import { DEFAULT_ENVIRONMENT_ID } from "../../lib/api/client";
 import { environmentNeedsPackages, sessionEnvironmentAvailable, useDefaultEnvironment } from "../../lib/session-environments";

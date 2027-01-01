@@ -1,6 +1,6 @@
 [package]
 name = "awaken-ext-builtin-tools"
-version.workspace = true
+version = "2.0.0"
 edition.workspace = true
 license.workspace = true
 description = "Built-in filesystem, search, shell, and web tools extension for Awaken."
@@ -19,7 +19,12 @@ layer = "infrastructure"
 authority = "ext-builtin-tools"
 separation = "publish"
 
+[features]
+default = []
+test-support = ["awaken-outbound-http/test-support"]
+
 [dependencies]
+awaken-outbound-http.workspace = true
 awaken-web-policy-contract.workspace = true
 awaken-tool-contract.workspace = true
 awaken-agent-contract.workspace = true
@@ -27,6 +32,7 @@ awaken-runtime-contract.workspace = true
 async-trait.workspace = true
 base64 = "0.22"
 cap-std = "4"
+encoding_rs = "0.8"
 glob = "0.3"
 image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 ignore = "0.4"
@@ -35,7 +41,6 @@ schemars = "1"
 serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["io-util", "process", "rt", "sync", "time"] }
-ureq = { version = "2", features = ["json"] }
 uuid = { version = "1", features = ["v4"] }
 url.workspace = true
 
@@ -47,6 +52,8 @@ awaken-sync.workspace = true
 awaken-process-win32.workspace = true
 
 [dev-dependencies]
+awaken-ext-builtin-tools = { path = ".", features = ["test-support"] }
+proptest.workspace = true
 tempfile = "3"
 tokio = { workspace = true, features = ["net", "io-util"] }
 

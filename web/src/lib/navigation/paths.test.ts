@@ -75,7 +75,7 @@ describe("console information architecture", () => {
     expect(byGroup("workspace")).toEqual(["overview", "agents", "sessions", "environments", "deployments"]);
     expect(byGroup("resources")).toEqual(["skills", "files", "memory", "artifacts"]);
     expect(byGroup("integrations")).toEqual(["models", "mcp", "webhooks", "protocols"]);
-    expect(byGroup("governance")).toEqual(["access", "vaults"]);
+    expect(byGroup("governance")).toEqual(["access", "vaults", "permissions", "telemetry"]);
     expect(NAV.find((item) => item.key === "deployments")?.label).toBe("Scheduled runs");
     expect(NAV.find((item) => item.key === "models")?.label).toBe("Models & credentials");
     expect(NAV.find((item) => item.key === "protocols")?.label).toBe("Developer integrations");

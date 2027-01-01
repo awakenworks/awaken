@@ -33,6 +33,7 @@ fn grant() -> ApplicationGrant {
                 agent_id: "support".into(),
             },
         )]),
+        allowed_origin: None,
     }
 }
 
@@ -117,6 +118,14 @@ impl ApplicationAccessRepository for RetentionProbeRepository {
         token_hash: &ApplicationAccessTokenHash,
     ) -> Result<ApplicationAccessRecord, ApplicationAccessRepositoryError> {
         self.inner()?.find_by_token_hash(token_hash).await
+    }
+
+    async fn find_by_id(
+        &self,
+        workspace_id: &str,
+        id: &ApplicationAccessTokenId,
+    ) -> Result<ApplicationAccessRecord, ApplicationAccessRepositoryError> {
+        self.inner()?.find_by_id(workspace_id, id).await
     }
 
     async fn revoke(
@@ -812,6 +821,260 @@ async fn postgres_repository_conforms_when_available() {
 /// fail this test; only P4 a provisioned backend passing the shared two-instance
 /// decision table succeeds. `scripts/ci/pg_tests.sh --require-docker` is the
 /// single owner that provisions the URL and invokes this ignored gate exactly.
+#[tokio::test]
+async fn sqlite_delete_terminal_before_short_circuits_cleanly_when_no_rows_are_expired() {
+    let repo = SqliteApplicationAccessRepository::open_in_memory()
+        .await
+        .expect("open in-memory SQLite application access store");
+
+    // Empty table: read-only EXISTS fast path returns 0 cleanly.
+    assert_eq!(
+        repo.delete_terminal_before(1_000, 100)
+            .await
+            .expect("empty delete_terminal_before"),
+        0
+    );
+
+    // Active non-expired row only: fast path still returns 0 and preserves row.
+    let active_id = ApplicationAccessTokenId::new();
+    let expired_id = ApplicationAccessTokenId::new();
+    repo.create(record_at(active_id.clone(), "tok-active", 100, 5_000))
+        .await
+        .expect("insert active");
+    assert_eq!(
+        repo.delete_terminal_before(1_000, 100)
+            .await
+            .expect("active-only delete_terminal_before"),
+        0
+    );
+    assert!(
+        repo.find_by_token_hash(&ApplicationAccessTokenHash::from_presented("tok-active"))
+            .await
+            .is_ok()
+    );
+
+    // Once an expired row exists, only that row is deleted while active remains.
+    repo.create(record_at(expired_id, "tok-expired", 100, 500))
+        .await
+        .expect("insert expired");
+    assert_eq!(
+        repo.delete_terminal_before(1_000, 100)
+            .await
+            .expect("expired delete_terminal_before"),
+        1
+    );
+    assert!(
+        repo.find_by_token_hash(&ApplicationAccessTokenHash::from_presented("tok-expired"))
+            .await
+            .is_err()
+    );
+    assert!(
+        repo.find_by_token_hash(&ApplicationAccessTokenHash::from_presented("tok-active"))
+            .await
+            .is_ok()
+    );
+}
+
+#[tokio::test]
+async fn sqlite_concurrent_writers_readers_and_idle_gc_incur_zero_busy_errors() {
+    // Non-LLM F5 (Method 6: Concurrency & SQLite contention stress):
+    // 1 writer task issuing 60 creates/revokes, 4 concurrent reader tasks doing
+    // continuous hash lookups, and 1 aggressive GC task calling
+    // `delete_terminal_before` across both empty and non-empty windows must
+    // complete with ZERO SQLITE_BUSY / storage errors and exact row accounting.
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("sessions-contention.db");
+    let repo = Arc::new(
+        SqliteApplicationAccessRepository::open(db_path.to_str().expect("utf8 db path"))
+            .await
+            .expect("open sqlite application access repo"),
+    );
+
+    let seed = record_at(
+        ApplicationAccessTokenId::new(),
+        "tok-seed-live",
+        100,
+        999_999,
+    );
+    let seed_hash = seed.token_hash.clone();
+    repo.create(seed).await.expect("seed active row");
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let reader_ops = Arc::new(AtomicUsize::new(0));
+    let gc_deleted = Arc::new(AtomicUsize::new(0));
+
+    let mut readers = Vec::new();
+    for _ in 0..4 {
+        let repo = Arc::clone(&repo);
+        let stop = Arc::clone(&stop);
+        let hash = seed_hash.clone();
+        let ops = Arc::clone(&reader_ops);
+        readers.push(tokio::spawn(async move {
+            while !stop.load(Ordering::Relaxed) {
+                repo.find_by_token_hash(&hash)
+                    .await
+                    .expect("concurrent reader must never hit SQLITE_BUSY");
+                ops.fetch_add(1, Ordering::Relaxed);
+            }
+        }));
+    }
+
+    let gc_repo = Arc::clone(&repo);
+    let gc_stop = Arc::clone(&stop);
+    let gc_del = Arc::clone(&gc_deleted);
+    let gc = tokio::spawn(async move {
+        let mut tick = 0u64;
+        while !gc_stop.load(Ordering::Relaxed) {
+            // Alternate between an empty window (cutoff=50 -> 0 rows) and an
+            // active cleanup window (cutoff=500 -> reaps expired rows).
+            let cutoff = if tick.is_multiple_of(2) { 50 } else { 500 };
+            let n = gc_repo
+                .delete_terminal_before(cutoff, 25)
+                .await
+                .expect("concurrent GC must never hit SQLITE_BUSY");
+            gc_del.fetch_add(usize::try_from(n).unwrap_or(0), Ordering::Relaxed);
+            tick += 1;
+            tokio::task::yield_now().await;
+        }
+    });
+
+    for i in 0..60u64 {
+        let id = ApplicationAccessTokenId::new();
+        let expires = if i.is_multiple_of(2) { 200 } else { 999_999 };
+        repo.create(record_at(
+            id.clone(),
+            &format!("tok-batch-{i}"),
+            100,
+            expires,
+        ))
+        .await
+        .expect("concurrent writer create must never hit SQLITE_BUSY");
+        if i.is_multiple_of(3) && expires > 500 {
+            repo.revoke("workspace-a", &id, 250)
+                .await
+                .expect("concurrent writer revoke must never hit SQLITE_BUSY");
+        }
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    for reader in readers {
+        reader.await.expect("reader task clean");
+    }
+    gc.await.expect("gc task clean");
+
+    // Final drain to verify exact accounting: 30 expired + 10 revoked = 40 terminal rows.
+    let tail = repo
+        .delete_terminal_before(500, 100)
+        .await
+        .expect("final drain succeeds");
+    assert_eq!(
+        gc_deleted.load(Ordering::Relaxed) + usize::try_from(tail).unwrap_or(0),
+        40,
+        "exact conservation of terminal rows across concurrent writer + GC"
+    );
+    assert!(
+        reader_ops.load(Ordering::Relaxed) > 0,
+        "concurrent readers executed lookups"
+    );
+    assert!(
+        repo.find_by_token_hash(&seed_hash).await.is_ok(),
+        "live seed row preserved untouched"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sqlite_write_io_failure_preserves_integrity_and_prior_rows() {
+    // #6 Storage I/O / Read-Only / ENOSPC Failure Atomicity Oracle:
+    // After seeding committed records on disk, revoke write permission on the
+    // SQLite DB file & directory (simulating read-only mount / write I/O error).
+    // Mutations must fail cleanly with explicit storage error (never panic), and
+    // restoring write permission must preserve 100% of prior data intact.
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("readonly-fault.db");
+    let repo = SqliteApplicationAccessRepository::open(db_path.to_str().expect("utf8"))
+        .await
+        .expect("open sqlite repo");
+
+    let seed = record_at(
+        ApplicationAccessTokenId::new(),
+        "tok-before-fault",
+        100,
+        999_999,
+    );
+    let seed_hash = seed.token_hash.clone();
+    repo.create(seed.clone()).await.expect("seed committed");
+    drop(repo);
+    // Wait for the initial writer's WAL checkpoint/teardown to complete before
+    // simulating a read-only remount at rest; intentionally do NOT call
+    // `settled()` after the read-only fault probe below so this test also
+    // verifies `EmbeddedSqlite::open()` automatically settles dropped handles.
+    awaken_sqlite_pool::EmbeddedSqlite::file(&db_path)
+        .settled()
+        .await;
+
+    // Flip DB files + directory to read-only so any write attempt hits EACCES/EROFS.
+    let mut modified_paths = Vec::new();
+    for entry in std::fs::read_dir(dir.path()).unwrap().flatten() {
+        let p = entry.path();
+        if p.is_file() {
+            let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o444));
+            modified_paths.push(p);
+        }
+    }
+    let _ = std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555));
+
+    // Reopening or writing against read-only storage must fail closed cleanly, never panic.
+    if let Ok(ro_repo) =
+        SqliteApplicationAccessRepository::open(db_path.to_str().expect("utf8")).await
+    {
+        let extra = record_at(
+            ApplicationAccessTokenId::new(),
+            "tok-during-fault",
+            100,
+            999_999,
+        );
+        assert!(
+            ro_repo.create(extra).await.is_err(),
+            "write against read-only SQLite must fail closed"
+        );
+        // Reads of previously committed truth remain intact.
+        assert_eq!(
+            ro_repo.find_by_token_hash(&seed_hash).await,
+            Ok(seed.clone())
+        );
+    }
+
+    // Restore permissions and verify zero corruption + prior row intact.
+    let _ = std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755));
+    for p in modified_paths {
+        let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644));
+    }
+    let recovered = SqliteApplicationAccessRepository::open(db_path.to_str().expect("utf8"))
+        .await
+        .expect("reopen after storage recovery");
+    assert_eq!(
+        recovered.find_by_token_hash(&seed_hash).await,
+        Ok(seed),
+        "committed truth before I/O fault must remain 100% intact"
+    );
+    let after = record_at(
+        ApplicationAccessTokenId::new(),
+        "tok-after-recovery",
+        100,
+        999_999,
+    );
+    recovered
+        .create(after)
+        .await
+        .expect("writes resume cleanly after storage recovers");
+}
+
 #[tokio::test]
 #[ignore = "requires Postgres provisioned by scripts/ci/pg_tests.sh"]
 async fn provisioned_postgres_application_access_durability_release_gate() {

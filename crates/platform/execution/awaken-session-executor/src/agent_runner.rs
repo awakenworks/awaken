@@ -201,6 +201,7 @@ mod tests {
             EndCause::Error(awaken_agent_contract::agent::run::Failure::Inference {
                 code: "a2a_task_failed".into(),
                 message: "remote failed".into(),
+                retry_after_secs: None,
             }),
         ] {
             assert!(

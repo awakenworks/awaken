@@ -157,6 +157,10 @@ impl NativeAttemptFootprint {
         self.response_only
     }
 
+    pub(crate) fn is_unspecified(&self) -> bool {
+        self.profile == NativeAttemptCoverage::Unspecified
+    }
+
     /// Whether this attempt entered nothing but model invocations: a closed
     /// coverage marker was committed before every entry, and no ToolBatch was
     /// ever recorded under it. No tool, process or Sandbox participant of this

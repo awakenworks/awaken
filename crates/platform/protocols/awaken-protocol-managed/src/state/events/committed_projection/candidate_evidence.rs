@@ -150,7 +150,12 @@ impl CandidateEvidence {
                 .collect::<Vec<_>>();
             ManagedState::assistant_response_coordinates(&snapshot.messages, &run_ids)
         });
-        let durable_inbound = durable_inbound_projections(session_id, &persisted.event_batches);
+        let inbound_limit =
+            awaken_managed_session_events::withheld_session_update_batch_cutoff(persisted)
+                .map_err(projection_error)?
+                .unwrap_or(persisted.event_batches.len());
+        let durable_inbound =
+            durable_inbound_projections(session_id, &persisted.event_batches[..inbound_limit]);
         let usage = committed_session_usage(persisted, session_id, root.as_ref(), &children);
         let primary_thread_usage = usage_projection::project_committed_thread_usage(
             root.as_ref(),

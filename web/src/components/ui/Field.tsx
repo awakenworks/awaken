@@ -2,7 +2,7 @@ import {
   SelectField as SharedSelectField,
   TextAreaField as SharedTextAreaField,
   TextField as SharedTextField,
-} from "@awaken/ui";
+} from "@awaken/ui/core";
 import type {
   InputHTMLAttributes,
   ReactNode,
@@ -17,6 +17,8 @@ export interface TextFieldProps extends InputHTMLAttributes<HTMLInputElement> {
   readonly action?: ReactNode;
   readonly hint?: ReactNode;
   readonly mono?: boolean;
+  readonly controlSize?: "sm" | "md" | "lg";
+  readonly inline?: boolean;
 }
 
 export function TextField({
@@ -43,6 +45,8 @@ export interface TextAreaFieldProps extends TextareaHTMLAttributes<HTMLTextAreaE
   readonly error?: ReactNode;
   readonly hint?: ReactNode;
   readonly mono?: boolean;
+  readonly controlSize?: "sm" | "md" | "lg";
+  readonly inline?: boolean;
 }
 
 export function TextAreaField({ hint, mono, className, ...props }: TextAreaFieldProps) {
@@ -61,6 +65,8 @@ export interface SelectFieldProps extends SelectHTMLAttributes<HTMLSelectElement
   readonly error?: ReactNode;
   readonly action?: ReactNode;
   readonly mono?: boolean;
+  readonly controlSize?: "sm" | "md" | "lg";
+  readonly inline?: boolean;
   readonly children: ReactNode;
 }
 

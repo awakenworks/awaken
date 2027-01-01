@@ -2531,3 +2531,436 @@ async fn run_without_commit_coordinator_still_completes() {
         .expect("runs");
     assert_eq!(outcome, RunState::Ended(EndCause::NaturalEnd));
 }
+
+#[tokio::test]
+async fn last_prompt_usage_persists_across_steps_and_is_visible_to_before_inference_hooks() {
+    use awaken_agent_contract::agent::state::{StateKey, Store};
+    use awaken_agent_contract::audit::model_request::TokenUsage;
+    use awaken_runtime_contract::plugin::{
+        CapabilityBound, Contributions, HookReaction, LastPromptUsage, LastPromptUsageSnapshot,
+        PhaseContext, PhaseHook, PhaseHookPoint, Plugin, PluginManifest,
+    };
+    use awaken_tool_contract::tool::{RawTool, ToolOutput};
+    use std::sync::Mutex;
+
+    struct TwoStepBillingLlm {
+        step: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl LlmExecutor for TwoStepBillingLlm {
+        async fn infer(
+            &self,
+            _req: ChatRequest,
+        ) -> awaken_runtime_contract::llm::Result<ChatResponse> {
+            let n = self.step.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                Ok(ChatResponse {
+                    output: AssistantOutput::from_tool_calls(vec![ToolCall {
+                        call_id: "c-cal-1".into(),
+                        tool_id: "echo".into(),
+                        arguments: serde_json::json!({}),
+                    }]),
+                    usage: Some(TokenUsage {
+                        prompt_tokens: 9_500,
+                        completion_tokens: 40,
+                        cache_read_tokens: 0,
+                        cache_creation_tokens: 0,
+                    }),
+                    stop_reason: Some(StopReason::ToolUse),
+                })
+            } else {
+                Ok(ChatResponse {
+                    output: AssistantOutput::text("calibrated-done"),
+                    usage: Some(TokenUsage {
+                        prompt_tokens: 9_800,
+                        completion_tokens: 20,
+                        cache_read_tokens: 0,
+                        cache_creation_tokens: 0,
+                    }),
+                    stop_reason: Some(StopReason::NaturalEnd),
+                })
+            }
+        }
+    }
+
+    struct LocalEchoTool;
+
+    #[async_trait::async_trait]
+    impl RawTool for LocalEchoTool {
+        fn id(&self) -> &str {
+            "echo"
+        }
+        async fn invoke(
+            &self,
+            call: ToolCall,
+        ) -> Result<ToolOutput, awaken_tool_contract::tool::ToolError> {
+            Ok(ToolOutput::ok(&call.call_id, "echoed"))
+        }
+    }
+
+    type ObservedUsageLog = Arc<Mutex<Vec<(usize, Option<LastPromptUsageSnapshot>)>>>;
+
+    struct UsageObserverHook {
+        seen: ObservedUsageLog,
+    }
+
+    #[async_trait::async_trait]
+    impl PhaseHook for UsageObserverHook {
+        fn point(&self) -> PhaseHookPoint {
+            PhaseHookPoint::BeforeInference
+        }
+        async fn on_phase(
+            &self,
+            ctx: &PhaseContext,
+            _conversation: &[Message],
+            state: &Store,
+        ) -> awaken_runtime_contract::diagnostic::Result<HookReaction> {
+            let snap = LastPromptUsage::load(state)
+                .ok()
+                .filter(|s| s.prompt_tokens > 0);
+            self.seen.lock().unwrap().push((ctx.step, snap));
+            Ok(HookReaction::default())
+        }
+    }
+
+    struct UsageObserverPlugin {
+        seen: ObservedUsageLog,
+    }
+
+    impl Plugin for UsageObserverPlugin {
+        fn manifest(&self) -> PluginManifest {
+            PluginManifest {
+                id: "usage-observer".into(),
+                requires: Vec::new(),
+                config_sections: Vec::new(),
+                bound: CapabilityBound {
+                    phase_hooks: vec![PhaseHookPoint::BeforeInference],
+                    ..Default::default()
+                },
+            }
+        }
+        fn resolve(&self) -> Contributions {
+            let mut c = Contributions::new("usage-observer");
+            c.phase_hooks.push(Arc::new(UsageObserverHook {
+                seen: self.seen.clone(),
+            }));
+            c
+        }
+    }
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let commit = Arc::new(MemoryCommitCoordinator::new(awaken_time::system_clock()));
+    let runtime = Runtime::new()
+        .with_llm(Arc::new(TwoStepBillingLlm {
+            step: AtomicUsize::new(0),
+        }))
+        .with_tool(Arc::new(LocalEchoTool))
+        .with_plugin(Arc::new(UsageObserverPlugin { seen: seen.clone() }));
+
+    let mut act = activation("catalog-a");
+    act.snapshot.resolved_spec.plugin_ids = vec!["usage-observer".into()];
+    act.snapshot.resolved_spec.tool_descriptors = vec![ToolDescriptor::pinned(
+        "test",
+        "echo",
+        "echo tool",
+        serde_json::json!({"type": "object"}),
+    )];
+
+    let outcome = runtime
+        .execute(act, RuntimeRunContext::new().with_commit(commit.clone()))
+        .await
+        .expect("two-step run succeeds");
+    assert_eq!(outcome, RunState::Ended(EndCause::NaturalEnd));
+
+    // Step 0 BeforeInference sees no prior usage; Step 1 BeforeInference sees
+    // Step 0's exact committed prompt_tokens (9500) and transcript_len (1).
+    let observations = seen.lock().unwrap().clone();
+    assert_eq!(observations.len(), 2);
+    assert_eq!(observations[0], (0, None));
+    assert_eq!(
+        observations[1],
+        (
+            1,
+            Some(LastPromptUsageSnapshot {
+                prompt_tokens: 9_500,
+                transcript_len: 1,
+                pruned_tool_results: 0,
+            })
+        )
+    );
+
+    // Final committed Thread state holds Step 1's updated snapshot (9800, transcript_len=3).
+    let committed_store = Store::rebuild(&commit.committed_state(&ThreadId("thread-1".into())));
+    let final_snap = LastPromptUsage::load(&committed_store).expect("last prompt usage committed");
+    assert_eq!(
+        final_snap,
+        LastPromptUsageSnapshot {
+            prompt_tokens: 9_800,
+            transcript_len: 3,
+            pruned_tool_results: 0,
+        }
+    );
+}
+
+#[tokio::test]
+async fn run_budget_enforces_tokens_tool_calls_and_preserves_natural_end_on_final_answer() {
+    use awaken_agent_contract::audit::model_request::TokenUsage;
+    use awaken_runtime::RunBudget;
+    use awaken_tool_contract::tool::{RawTool, ToolOutput};
+
+    struct CountingTool(Arc<AtomicUsize>);
+
+    #[async_trait::async_trait]
+    impl RawTool for CountingTool {
+        fn id(&self) -> &str {
+            "ping"
+        }
+        async fn invoke(
+            &self,
+            call: ToolCall,
+        ) -> Result<ToolOutput, awaken_tool_contract::tool::ToolError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(ToolOutput::ok(&call.call_id, "pong"))
+        }
+    }
+
+    struct LoopingToolLlm {
+        tokens_per_step: u64,
+        calls_per_step: usize,
+        step: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl LlmExecutor for LoopingToolLlm {
+        async fn infer(
+            &self,
+            _req: ChatRequest,
+        ) -> awaken_runtime_contract::llm::Result<ChatResponse> {
+            let n = self.step.fetch_add(1, Ordering::SeqCst);
+            let calls = (0..self.calls_per_step)
+                .map(|i| ToolCall {
+                    call_id: format!("c-{n}-{i}"),
+                    tool_id: "ping".into(),
+                    arguments: serde_json::json!({}),
+                })
+                .collect();
+            Ok(ChatResponse {
+                output: AssistantOutput::from_tool_calls(calls),
+                usage: Some(TokenUsage {
+                    prompt_tokens: self.tokens_per_step,
+                    completion_tokens: 0,
+                    cache_read_tokens: 0,
+                    cache_creation_tokens: 0,
+                }),
+                stop_reason: Some(StopReason::ToolUse),
+            })
+        }
+    }
+
+    // B1: max_total_tokens=400 (frozen in snapshot) stops BEFORE dispatching tools when step 0 spends 500 tokens.
+    let tool_runs = Arc::new(AtomicUsize::new(0));
+    let runtime = Runtime::new()
+        .with_llm(Arc::new(LoopingToolLlm {
+            tokens_per_step: 500,
+            calls_per_step: 1,
+            step: AtomicUsize::new(0),
+        }))
+        .with_tool(Arc::new(CountingTool(tool_runs.clone())));
+    let mut act = activation("catalog-a");
+    act.snapshot.resolved_spec.tool_descriptors = vec![ToolDescriptor::pinned(
+        "test",
+        "ping",
+        "ping tool",
+        serde_json::json!({"type": "object"}),
+    )];
+    let mut act_b1 = act.clone();
+    act_b1.snapshot.resolved_spec.plugin_config = act_b1
+        .snapshot
+        .resolved_spec
+        .plugin_config
+        .with_run_budget(RunBudget::unlimited().with_max_total_tokens(400));
+    let outcome = runtime
+        .execute(act_b1, RuntimeRunContext::new())
+        .await
+        .expect("token budget ends cleanly");
+    assert!(
+        matches!(
+            outcome,
+            RunState::Ended(EndCause::Stopped(ref reason))
+                if reason.starts_with("budget_exceeded:max_total_tokens:")
+        ),
+        "expected Stopped(budget_exceeded:max_total_tokens), got {outcome:?}"
+    );
+    assert_eq!(
+        tool_runs.load(Ordering::SeqCst),
+        0,
+        "tool batch must not run after token budget is exhausted"
+    );
+
+    // B2: max_tool_calls=3 (via scope_run_budget tightening a wider snapshot budget=10)
+    // allows step 0 (2 calls) and stops BEFORE step 1's 2-call batch (total 4 > 3).
+    let tool_runs_b2 = Arc::new(AtomicUsize::new(0));
+    let runtime_b2 = Runtime::new()
+        .with_llm(Arc::new(LoopingToolLlm {
+            tokens_per_step: 10,
+            calls_per_step: 2,
+            step: AtomicUsize::new(0),
+        }))
+        .with_tool(Arc::new(CountingTool(tool_runs_b2.clone())));
+    let mut act_b2 = act;
+    act_b2.snapshot.resolved_spec.plugin_config = act_b2
+        .snapshot
+        .resolved_spec
+        .plugin_config
+        .with_run_budget(RunBudget::unlimited().with_max_tool_calls(10));
+    let outcome_b2 = awaken_runtime::scope_run_budget(
+        RunBudget::unlimited().with_max_tool_calls(3),
+        runtime_b2.execute(act_b2, RuntimeRunContext::new()),
+    )
+    .await
+    .expect("tool call budget ends cleanly");
+    assert!(
+        matches!(
+            outcome_b2,
+            RunState::Ended(EndCause::Stopped(ref reason))
+                if reason.starts_with("budget_exceeded:max_tool_calls:")
+        ),
+        "expected Stopped(budget_exceeded:max_tool_calls), got {outcome_b2:?}"
+    );
+    assert_eq!(
+        tool_runs_b2.load(Ordering::SeqCst),
+        2,
+        "only step 0's 2 calls may execute before step 1's 2-call batch is blocked"
+    );
+
+    // B3: A completed final text answer that crosses max_total_tokens still finishes as NaturalEnd.
+    struct FinalHeavyLlm;
+    #[async_trait::async_trait]
+    impl LlmExecutor for FinalHeavyLlm {
+        async fn infer(
+            &self,
+            _req: ChatRequest,
+        ) -> awaken_runtime_contract::llm::Result<ChatResponse> {
+            Ok(ChatResponse {
+                output: AssistantOutput::text("final answer"),
+                usage: Some(TokenUsage {
+                    prompt_tokens: 999,
+                    completion_tokens: 1,
+                    cache_read_tokens: 0,
+                    cache_creation_tokens: 0,
+                }),
+                stop_reason: Some(StopReason::NaturalEnd),
+            })
+        }
+    }
+    let runtime_b3 = Runtime::new().with_llm(Arc::new(FinalHeavyLlm));
+    let mut act_b3 = activation("catalog-a");
+    act_b3.snapshot.resolved_spec.plugin_config = act_b3
+        .snapshot
+        .resolved_spec
+        .plugin_config
+        .with_run_budget(RunBudget::unlimited().with_max_total_tokens(500));
+    let outcome_b3 = runtime_b3
+        .execute(act_b3, RuntimeRunContext::new())
+        .await
+        .expect("final answer finishes cleanly");
+    assert_eq!(outcome_b3, RunState::Ended(EndCause::NaturalEnd));
+}
+
+#[tokio::test(start_paused = true)]
+async fn run_budget_enforces_monotonic_wall_time_and_scopes_inference_call_controls() {
+    use awaken_runtime::RunBudget;
+    use awaken_runtime_contract::agent_bindings::{PromptCacheControl, ResponseFormat};
+    use awaken_runtime_contract::llm::{InferenceCallControls, current_inference_call_controls};
+    use awaken_tool_contract::tool::{RawTool, ToolOutput};
+    use std::sync::Mutex;
+
+    struct SlowTool;
+    #[async_trait::async_trait]
+    impl RawTool for SlowTool {
+        fn id(&self) -> &str {
+            "slow"
+        }
+        async fn invoke(
+            &self,
+            call: ToolCall,
+        ) -> Result<ToolOutput, awaken_tool_contract::tool::ToolError> {
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            Ok(ToolOutput::ok(&call.call_id, "done"))
+        }
+    }
+
+    struct ControlCapturingLlm {
+        seen_controls: Arc<Mutex<Vec<InferenceCallControls>>>,
+    }
+    #[async_trait::async_trait]
+    impl LlmExecutor for ControlCapturingLlm {
+        async fn infer(
+            &self,
+            _req: ChatRequest,
+        ) -> awaken_runtime_contract::llm::Result<ChatResponse> {
+            self.seen_controls
+                .lock()
+                .unwrap()
+                .push(current_inference_call_controls());
+            Ok(ChatResponse {
+                output: AssistantOutput::from_tool_calls(vec![ToolCall {
+                    call_id: "c-slow".into(),
+                    tool_id: "slow".into(),
+                    arguments: serde_json::json!({}),
+                }]),
+                usage: None,
+                stop_reason: Some(StopReason::ToolUse),
+            })
+        }
+    }
+
+    let seen_controls = Arc::new(Mutex::new(Vec::new()));
+    let runtime = Runtime::new()
+        .with_llm(Arc::new(ControlCapturingLlm {
+            seen_controls: seen_controls.clone(),
+        }))
+        .with_tool(Arc::new(SlowTool));
+
+    let mut act = activation("catalog-a");
+    act.snapshot.resolved_spec.tool_descriptors = vec![ToolDescriptor::pinned(
+        "test",
+        "slow",
+        "slow tool",
+        serde_json::json!({"type": "object"}),
+    )];
+    act.snapshot.resolved_spec.plugin_config = act
+        .snapshot
+        .resolved_spec
+        .plugin_config
+        .with_response_format(ResponseFormat::JsonObject)
+        .with_prompt_cache(PromptCacheControl::Auto)
+        .with_run_budget(
+            RunBudget::unlimited().with_max_wall_time(std::time::Duration::from_secs(3)),
+        );
+
+    let outcome = runtime
+        .execute(act, RuntimeRunContext::new())
+        .await
+        .expect("wall-time budget stops cleanly");
+    assert!(
+        matches!(
+            outcome,
+            RunState::Ended(EndCause::Stopped(ref reason))
+                if reason.starts_with("budget_exceeded:max_wall_time:")
+        ),
+        "expected Stopped(budget_exceeded:max_wall_time), got {outcome:?}"
+    );
+    let captured = seen_controls.lock().unwrap().clone();
+    assert_eq!(
+        captured.len(),
+        1,
+        "step 1 must not start after 5s > 3s wall limit"
+    );
+    assert_eq!(
+        captured[0].response_format,
+        Some(ResponseFormat::JsonObject)
+    );
+    assert_eq!(captured[0].prompt_cache, Some(PromptCacheControl::Auto));
+}

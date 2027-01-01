@@ -112,9 +112,10 @@ fn credential_adoption_requires_idle_or_a_proven_unattempted_preparation() {
             crate::state::session_can_adopt_mcp_credential_lifecycle(&replaced),
             "R2 never-started retired history cannot block another credential refresh"
         );
-        assert!(
-            !crate::state::session_is_unattempted_profiled_preparation(&replaced),
-            "archive retains its original all-Requested rule"
+        assert_eq!(
+            crate::state::session_is_unattempted_profiled_preparation(&replaced),
+            !reserved,
+            "never-started retired MCP history admits ordinary ProfiledRelease when unreserved"
         );
         for cause in [
             "unknown",
@@ -1581,6 +1582,217 @@ fn admitted_materialization_cannot_project_unattempted_archive_or_start_after_te
 }
 
 #[test]
+fn unattempted_profiled_preparation_allows_removed_unmaterialized_mcp_attachments() {
+    // Film #4 (WU 72e77fc4): a Frozen Preparing session whose environment never
+    // materialized can replace an MCP attachment via credential refresh before
+    // first realization, leaving [Removed (attempts=0), Requested]. Ordinary
+    // ProfiledRelease must admit cleanup instead of looping forever, while
+    // attempted/acknowledged or active/realizing/draining/failed attachments
+    // still fail closed.
+    use awaken_session_configuration_contract::mcp::{
+        McpAttachmentDraft, McpAttachmentOrigin, McpAttachmentState,
+    };
+
+    let mut base = fresh_root(SessionExecutionState::Preparing, 0).into_snapshot();
+    if let crate::state::SessionBaselineState::Frozen(baseline) = &mut base.baseline {
+        baseline.mutation_policy =
+            awaken_session_configuration_contract::resource::SessionMutationPolicy::Frozen;
+    }
+    base.created_at_unix_ms = Some(1);
+    base.mcp
+        .request_full_replacement(
+            vec![McpAttachmentDraft {
+                name: "flow".into(),
+                target: awaken_agent_contract::McpTarget::parse_http(
+                    "http://127.0.0.1:17985/api/mcp",
+                )
+                .unwrap(),
+                prompts_as_skills: false,
+                credential: None,
+                origin: McpAttachmentOrigin::Session,
+            }],
+            None,
+        )
+        .unwrap();
+    // Second replacement transitions the first unattempted attachment to Removed.
+    base.mcp
+        .request_full_replacement(
+            vec![McpAttachmentDraft {
+                name: "flow".into(),
+                target: awaken_agent_contract::McpTarget::parse_http(
+                    "http://127.0.0.1:17985/api/mcp?v=2",
+                )
+                .unwrap(),
+                prompts_as_skills: false,
+                credential: None,
+                origin: McpAttachmentOrigin::Session,
+            }],
+            None,
+        )
+        .unwrap();
+    assert_eq!(base.mcp.attachments.len(), 2);
+    assert_eq!(base.mcp.attachments[0].state, McpAttachmentState::Removed);
+    assert_eq!(base.mcp.attachments[1].state, McpAttachmentState::Requested);
+
+    assert!(
+        crate::state::session_is_unattempted_profiled_preparation(&base),
+        "never-attempted Removed + Requested on unmaterialized Preparing session is unattempted"
+    );
+    assert!(
+        crate::state::archive_intent::SessionArchiveAdmission::ProfiledRelease
+            .validate_execution(&base)
+            .is_ok(),
+        "ProfiledRelease must admit cleanup for replaced unmaterialized MCP attachments"
+    );
+
+    // Attempted, realized, or acknowledged Removed attachments must still fail closed.
+    use awaken_session_configuration_contract::mcp::McpRealizationClaim;
+
+    let mut attempted_removed = base.clone();
+    attempted_removed.mcp.attachments[0].attempts = 1;
+    assert!(
+        !crate::state::session_is_unattempted_profiled_preparation(&attempted_removed),
+        "attempted Removed attachment must remain blocked"
+    );
+
+    let mut realized_removed = base.clone();
+    realized_removed.mcp.attachments[0].realization = Some(McpRealizationClaim {
+        realization_id: "realization-1".into(),
+        runtime_incarnation: "worker:1:boot".into(),
+        lease_epoch: 1,
+        lease_expires_at_unix_ms: 500,
+        stage_idempotency_key: "stage-1".into(),
+    });
+    assert!(
+        !crate::state::session_is_unattempted_profiled_preparation(&realized_removed),
+        "Removed attachment with realization claim must remain blocked"
+    );
+
+    let mut acknowledged_removed = base.clone();
+    acknowledged_removed.mcp.attachments[0].publication_acknowledged = true;
+    assert!(
+        !crate::state::session_is_unattempted_profiled_preparation(&acknowledged_removed),
+        "Removed attachment with publication_acknowledged must remain blocked"
+    );
+
+    for blocking in [
+        McpAttachmentState::Realizing,
+        McpAttachmentState::Active,
+        McpAttachmentState::Draining,
+        McpAttachmentState::Failed,
+    ] {
+        let mut active_mcp = base.clone();
+        active_mcp.mcp.attachments[1].state = blocking;
+        assert!(
+            !crate::state::session_is_unattempted_profiled_preparation(&active_mcp),
+            "MCP attachment state {blocking:?} must remain blocked"
+        );
+    }
+}
+
+#[test]
+fn failed_profiled_run_for_archive_decision_table_covers_all_run_states() {
+    // Exhaustive decision table across every RunState and EndCause variant
+    // plus foreign-thread negative control.
+    // | Rule | thread_id matches | RunState             | Admitted |
+    // | F1   | true              | Ended(Error(_))      | true     |
+    // | F2   | true              | Ended(Cancelled)     | true     |
+    // | F3   | true              | Ended(Indeterminate) | true     |
+    // | F4   | true              | Ended(Stopped(_))    | true     |
+    // | F5   | true              | Ended(MaxSteps)      | true     |
+    // | F6   | true              | Ended(NaturalEnd)    | false    |
+    // | F7   | true              | Running              | false    |
+    // | F8   | true              | Awaiting             | false    |
+    // | F9   | false (foreign)   | Ended(Indeterminate) | false    |
+    use awaken_agent_contract::agent::run::{EndCause, Failure, Id as RunId, Record, RunState};
+    use awaken_agent_contract::agent::thread::Id as ThreadId;
+    use awaken_agent_contract::thread::read::recovery::RunRecoverySnapshot;
+
+    let session = fresh_root(SessionExecutionState::Running, 1).into_snapshot();
+    let sid = session.session_id.as_str().to_string();
+    let run_id = RunId("run-1".into());
+
+    let snapshot_for = |thread: &str, state: RunState| RunRecoverySnapshot {
+        thread_id: ThreadId(thread.into()),
+        claimed_run_id: run_id.clone(),
+        runs: vec![Record {
+            id: run_id.clone(),
+            thread_id: ThreadId(thread.into()),
+            state,
+        }],
+        latest_run_id: Some(run_id.clone()),
+        messages: Vec::new(),
+        message_commit_cursors: Vec::new(),
+        commit_timestamps: std::collections::BTreeMap::new(),
+        state: Vec::new(),
+        state_commit_cursors: Vec::new(),
+        events: Vec::new(),
+        resume_tickets: Vec::new(),
+        thread_version: 2,
+        store_cursor: 2,
+        next_commit_ordinal: 2,
+    };
+
+    for (rule, thread, state, expect_admitted) in [
+        (
+            "F1_error",
+            sid.as_str(),
+            RunState::Ended(EndCause::Error(Failure::Inference {
+                code: "provider_error".into(),
+                message: "boom".into(),
+                retry_after_secs: None,
+            })),
+            true,
+        ),
+        (
+            "F2_cancelled",
+            sid.as_str(),
+            RunState::Ended(EndCause::Cancelled),
+            true,
+        ),
+        (
+            "F3_indeterminate",
+            sid.as_str(),
+            RunState::Ended(EndCause::Indeterminate),
+            true,
+        ),
+        (
+            "F4_stopped",
+            sid.as_str(),
+            RunState::Ended(EndCause::Stopped("Step deadline exceeded".into())),
+            true,
+        ),
+        (
+            "F5_max_steps",
+            sid.as_str(),
+            RunState::Ended(EndCause::MaxSteps),
+            true,
+        ),
+        (
+            "F6_natural_end",
+            sid.as_str(),
+            RunState::Ended(EndCause::NaturalEnd),
+            false,
+        ),
+        ("F7_running", sid.as_str(), RunState::Running, false),
+        ("F8_awaiting", sid.as_str(), RunState::Awaiting, false),
+        (
+            "F9_foreign_thread",
+            "session-other",
+            RunState::Ended(EndCause::Indeterminate),
+            false,
+        ),
+    ] {
+        let snap = snapshot_for(thread, state);
+        assert_eq!(
+            crate::state::failed_profiled_run_for_archive(&session, &snap).is_some(),
+            expect_admitted,
+            "{rule}: failed_profiled_run_for_archive must return {expect_admitted}"
+        );
+    }
+}
+
+#[test]
 fn materialization_intrinsic_and_replacement_laws_preserve_unknown_and_first_value() {
     // Causes: V1 missing/null/present-empty serde; V2 valid original intent vs
     // foreign Session/kind/source/fingerprint; V3 current lease changes after
@@ -1846,6 +2058,89 @@ fn terminal_cleanup_affinity_distinguishes_owner_and_runtime_incarnation() {
         }
     }
     assert_eq!(checked, 320, "the complete affinity decision table ran");
+
+    // Cause-effect regression for live ACK deleted-while-unmaterialized session:
+    //   U1: Unmaterialized + admitted pending Create + expired + terminal + frozen root -> RequiresPredecessorExit
+    //   U2: Unmaterialized + admitted pending Create + live lease + terminal + frozen root -> Retained
+    //   U3: Unmaterialized + admitted pending Create + expired + same incarnation -> Unchanged
+    //   U4: Unmaterialized + legacy None materialization + expired + terminal + frozen root -> RequiresUnattemptedArchiveReceipt
+    for (label, has_pending_create, expires_at, same_incarnation, expected) in [
+        (
+            "U1-expired-pending-create",
+            true,
+            10_u64,
+            false,
+            Affinity::RequiresPredecessorExit,
+        ),
+        (
+            "U2-live-pending-create",
+            true,
+            50_u64,
+            false,
+            Affinity::Retained,
+        ),
+        (
+            "U3-same-incarnation",
+            true,
+            10_u64,
+            true,
+            Affinity::Unchanged,
+        ),
+        (
+            "U4-legacy-none-materialization",
+            false,
+            10_u64,
+            false,
+            Affinity::RequiresUnattemptedArchiveReceipt,
+        ),
+    ] {
+        let mut session = initial.clone();
+        session.execution = SessionExecutionState::Terminated;
+        session.environment = crate::state::SessionEnvironmentState::Unmaterialized;
+        assert!(session.terminal_cleanup.request(&session.session_id));
+        session
+            .terminal_cleanup
+            .freeze_targets(&session.session_id, Vec::new(), 0, 0)
+            .unwrap();
+        let lease = crate::state::SessionRealizationLease {
+            owner: "worker-a".into(),
+            runtime_incarnation: "worker-a:1:boot-old".into(),
+            epoch: 4,
+            expires_at_unix_ms: expires_at,
+        };
+        session.realization = Some(lease.clone());
+        if has_pending_create {
+            let mut mat = crate::state::SessionEnvironmentMaterialization::fresh();
+            let create = crate::state::SessionEnvironmentEffectIntent::new(
+                session.session_id.as_str(),
+                crate::state::SessionEnvironmentEffectKind::Create,
+                Some(lease),
+            )
+            .for_environment("env-fp-1");
+            mat.admit_first(&create);
+            session.environment_materialization = Some(Box::new(mat));
+        } else {
+            session.environment_materialization = None;
+        }
+        assert_eq!(
+            session_terminal_cleanup_affinity_for(
+                &session,
+                if same_incarnation {
+                    "worker-a"
+                } else {
+                    "worker-b"
+                },
+                if same_incarnation {
+                    "worker-a:1:boot-old"
+                } else {
+                    "worker-b:1:boot-new"
+                },
+                10,
+            ),
+            expected,
+            "{label}"
+        );
+    }
 }
 
 #[test]

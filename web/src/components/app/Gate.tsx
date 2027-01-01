@@ -2,7 +2,7 @@
 // @formal reason: The component renders capability gates but cannot itself enforce server authority.
 import { text as uiText, useTranslationUpdates } from "../../i18n";
 import { LoaderCircle } from "@awaken/ui/icons";
-import { Button, InlineNotice, Skeleton } from "@awaken/ui";
+import { Button, InlineNotice, Skeleton } from "@awaken/ui/core";
 // Presentational wrapper over a GateState: renders a skeleton while loading, the
 // a user-facing capability state when absent, an error line on other failures,
 // and delegates to `children(data)` when the face is live. Surfaces stay declarative:

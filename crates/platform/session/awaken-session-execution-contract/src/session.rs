@@ -330,6 +330,7 @@ mod tests {
             EndCause::Error(Failure::Inference {
                 code: "boom".into(),
                 message: "it failed".into(),
+                retry_after_secs: None,
             }),
         )
     }

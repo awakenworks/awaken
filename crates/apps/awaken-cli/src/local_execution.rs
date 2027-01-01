@@ -107,6 +107,9 @@ impl ColocatedExecution for LocalExecution {
         if let Some(refresh) = inputs.credential_refresh {
             dependencies = dependencies.with_mcp_credential_refresh(refresh);
         }
+        if let Some(resolver) = inputs.auto_permission_resolver {
+            dependencies = dependencies.with_auto_permission_evaluator_resolver(resolver);
+        }
         let host = builder
             .with_session_execution(dependencies)
             .build()

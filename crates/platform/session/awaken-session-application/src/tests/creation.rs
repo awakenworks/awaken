@@ -64,7 +64,7 @@ awaken_session_execution_contract::neutral_role!(StreamingRuns for RecordingCrea
 
 awaken_session_execution_contract::neutral_role!(EnvironmentRuntime for RecordingCreateRuntime);
 
-awaken_session_execution_contract::neutral_role!(ThreadReads for RecordingCreateRuntime);
+no_committed_threads!(RecordingCreateRuntime);
 
 awaken_session_execution_contract::neutral_role!(TerminalCleanup for RecordingCreateRuntime);
 
@@ -1926,7 +1926,12 @@ async fn create_failure_cleanup_is_authorized_only_by_a_terminal_durable_root() 
             .expect("durable root");
         assert_eq!(durable.execution.is_terminal(), terminal, "{rule}");
         assert_eq!(
-            durable.terminal_cleanup.is_fenced(),
+            durable.terminal_cleanup.is_not_requested(),
+            !terminal,
+            "{rule}/E2-E3"
+        );
+        assert_eq!(
+            durable.terminal_cleanup.needs_reconciliation(),
             terminal,
             "{rule}/E2-E3"
         );

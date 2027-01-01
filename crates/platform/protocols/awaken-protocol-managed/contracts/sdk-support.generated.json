@@ -1,5 +1,5 @@
 {
-  "current_oracle": "1.18.0",
+  "current_oracle": "1.25.0",
   "schema_version": 1,
   "supported_sdk_anchors": [
     {
@@ -39,16 +39,16 @@
       "version": "0.121.0"
     },
     {
-      "declaration_file_count": 74,
+      "declaration_file_count": 73,
       "id": "current",
       "managed_export_count": 32,
       "managed_export_fingerprint": "ccaa28658729c9ccab5ec52398847d0ea6cb8101381fe570899373b333d1c49d",
       "operation_fingerprint": "cc107bce78d72ece5f836882d619b1700c82dfa6ed396426d011839b39f30655",
       "role": "current_oracle",
-      "runtime_file_count": 145,
-      "runtime_fingerprint": "3f7f4c2c6c02e41874658c32d448c2095483b49fe3279656794db9dada2e833d",
-      "type_fingerprint": "78bf695ffe9d2772f87df872c837292c060fac09b126b06dc503d0101a234383",
-      "version": "1.18.0"
+      "runtime_file_count": 157,
+      "runtime_fingerprint": "ffd22a586cd939441500a91f6456646f9f2945577a8b8599a5bb21abde6613ff",
+      "type_fingerprint": "9d89f6a201f34a76672f56b4524f6fd480a2e814c1e7da4cec2cc00afeb3a14a",
+      "version": "1.25.0"
     }
   ]
 }

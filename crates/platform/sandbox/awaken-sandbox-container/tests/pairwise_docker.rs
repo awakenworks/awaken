@@ -561,7 +561,8 @@ async fn a_cachevolume_binds_a_host_directory_the_repo_checkout_shape() {
     // (or otherwise stages) the repo into a host DIRECTORY, and CacheVolume binds that dir in
     // place — no new mechanism. This proves CacheVolume binds a directory (nested files, RW),
     // which is exactly the repo-into-container shape (host stages, container binds).
-    let dir = std::env::temp_dir().join(format!("awaken-repo-{}", std::process::id()));
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().to_path_buf();
     std::fs::create_dir_all(dir.join(".git")).unwrap();
     std::fs::create_dir_all(dir.join("src")).unwrap();
     std::fs::write(dir.join("src/main.rs"), b"// repo-dir-marker\n").unwrap();
@@ -601,7 +602,6 @@ async fn a_cachevolume_binds_a_host_directory_the_repo_checkout_shape() {
         control_services: Default::default(),
     };
     let exit = run_to_exit(&provider, "pw-repodir", &spec).await;
-    let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(
         exit,
         Some(0),
@@ -616,7 +616,8 @@ async fn file_bind_is_readable_and_read_only_is_enforced_in_a_real_container() {
     };
 
     // A real host file to bind into the container (the daemon shares this host's fs).
-    let host_file = std::env::temp_dir().join(format!("awaken-bind-{}.txt", std::process::id()));
+    let temp = tempfile::tempdir().unwrap();
+    let host_file = temp.path().join("bind.txt");
     std::fs::write(&host_file, b"seed-bytes").unwrap();
     let host_file = host_file.to_string_lossy().to_string();
 

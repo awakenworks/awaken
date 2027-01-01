@@ -1,6 +1,6 @@
 [package]
 name = "awaken-outbound-http"
-version.workspace = true
+version = "1.1.0"
 edition.workspace = true
 license.workspace = true
 description = "Policy-checked outbound HTTP client with SSRF and redirect guards for Awaken."
@@ -21,6 +21,7 @@ separation = "publish"
 
 [dependencies]
 async-trait.workspace = true
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 rustls = { version = "0.23.46", default-features = false, features = ["ring"] }
 kube = { workspace = true, features = ["client", "rustls-tls", "http-proxy"], optional = true }
@@ -28,7 +29,7 @@ http = { version = "1", optional = true }
 http-body-util = { version = "0.1", optional = true }
 serde_json = { workspace = true, optional = true }
 tower = { version = "0.5", features = ["util"], optional = true }
-tokio = { workspace = true, features = ["net"] }
+tokio = { workspace = true, features = ["net", "time"] }
 
 [dev-dependencies]
 axum.workspace = true

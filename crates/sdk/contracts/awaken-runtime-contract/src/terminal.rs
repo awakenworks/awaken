@@ -397,6 +397,7 @@ mod tests {
             EndCause::Error(Failure::Inference {
                 code: "provider_error".to_string(),
                 message: "failed".to_string(),
+                retry_after_secs: None,
             }),
         ];
 

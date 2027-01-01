@@ -16,6 +16,7 @@ separation = "test-support"
 [features]
 tracing = ["dep:tracing"]
 postgres = ["dep:sqlx", "dep:awaken-sql-storage", "dep:tokio"]
+loom = []
 
 [dependencies]
 awaken-sync.workspace = true
@@ -26,7 +27,9 @@ sqlx = { workspace = true, default-features = false, features = ["runtime-tokio"
 awaken-sql-storage = { workspace = true, features = ["postgres"], optional = true }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+loom = "0.7"
+tokio = { workspace = true, features = ["io-util", "macros", "rt-multi-thread", "time"] }
+turmoil.workspace = true
 
 [lints]
 workspace = true

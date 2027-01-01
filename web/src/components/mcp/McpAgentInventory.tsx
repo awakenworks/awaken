@@ -6,7 +6,7 @@ import { agentEditorPath } from "../../lib/navigation/paths";
 import { text as uiText, useTranslationUpdates } from "../../i18n";
 import ApiProblemNotice from "../app/ApiProblemNotice";
 import { ExternalLink, Info, Plus } from "@awaken/ui/icons";
-import { InlineNotice, Button } from "@awaken/ui";
+import { Button, InlineNotice } from "@awaken/ui/core";
 import { useQuery } from "@tanstack/react-query";
 import { Link, useNavigate, useParams } from "react-router";
 import { DataGrid, type Column } from "../ui/DataGrid";
@@ -191,7 +191,7 @@ export default function McpAgentInventory() {
         return (
           <span style={{ display: "flex", flexDirection: "column", gap: 4, alignItems: "flex-start" }}>
             <Pill tone={!policy.enabled ? "neutral" : policy.permission === "always_allow" ? "ok" : "warn"}>
-              {(!policy.enabled ? uiText("Unavailable by default") : (policy.permission === "always_allow" ? uiText("Allow without asking") : uiText("Ask before use")))}
+              {(!policy.enabled ? uiText("Unavailable by default") : (policy.permission === "always_allow" ? uiText("Allow without asking") : policy.permission === "auto" ? uiText("Auto") : uiText("Ask before use")))}
             </Pill>
             {policy.namedOverrides > 0 && <span className="mut">{uiText("Named overrides: {value0}", { values: { value0: policy.namedOverrides } })}</span>}
           </span>

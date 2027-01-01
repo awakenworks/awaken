@@ -388,12 +388,31 @@ async fn assert_semantic_memory_session(published: bool) {
     .await
     .expect("M7 unpublished WebFetch fails within the Runtime tool result");
     assert!(
+        runtime_fetch.new_messages.iter().any(|message| {
+            message.role == Role::Tool
+                && message.content.iter().any(|block| {
+                    matches!(
+                        block,
+                        awaken_agent_contract::agent::content::ContentBlock::ToolResult {
+                            tool_use_id,
+                            is_error: true,
+                            ..
+                        } if tool_use_id == "runtime-web-fetch"
+                    )
+                })
+        }),
+        "M7/E5 unpublished WebFetch must return an error ToolResult: {:?}",
+        runtime_fetch.new_messages
+    );
+    assert!(
         runtime_fetch
             .new_messages
             .iter()
             .filter(|message| message.role == Role::Assistant)
             .map(|message| block_text(&message.content))
-            .any(|text| text.contains("runtime-semantic-tool:unknown tool: web_fetch")),
+            .any(|text| {
+                text.contains("runtime-semantic-tool:unknown tool: `web_fetch` is not registered")
+            }),
         "M7/E5 tool policy cannot manufacture WebFetch: {:?}",
         runtime_fetch.new_messages
     );

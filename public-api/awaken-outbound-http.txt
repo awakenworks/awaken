@@ -29,10 +29,29 @@ pub awaken_outbound_http::UrlRejected::PrivateHost
 impl core::error::Error for awaken_outbound_http::UrlRejected
 impl core::fmt::Display for awaken_outbound_http::UrlRejected
 pub fn awaken_outbound_http::UrlRejected::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub enum awaken_outbound_http::WebFetchTransportError
+pub awaken_outbound_http::WebFetchTransportError::HttpStatus
+pub awaken_outbound_http::WebFetchTransportError::HttpStatus::message: alloc::string::String
+pub awaken_outbound_http::WebFetchTransportError::HttpStatus::retryable: bool
+pub awaken_outbound_http::WebFetchTransportError::HttpStatus::status: u16
+pub awaken_outbound_http::WebFetchTransportError::InvalidUrl(alloc::string::String)
+pub awaken_outbound_http::WebFetchTransportError::RedirectPolicyRejected(alloc::string::String)
+pub awaken_outbound_http::WebFetchTransportError::SsrfBlocked(alloc::string::String)
+pub awaken_outbound_http::WebFetchTransportError::TooManyRedirects(usize)
+pub awaken_outbound_http::WebFetchTransportError::Transport
+pub awaken_outbound_http::WebFetchTransportError::Transport::message: alloc::string::String
+pub awaken_outbound_http::WebFetchTransportError::Transport::retryable: bool
+impl awaken_outbound_http::WebFetchTransportError
+pub const fn awaken_outbound_http::WebFetchTransportError::is_retryable(&self) -> bool
+impl core::error::Error for awaken_outbound_http::WebFetchTransportError
+impl core::fmt::Display for awaken_outbound_http::WebFetchTransportError
+pub fn awaken_outbound_http::WebFetchTransportError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct awaken_outbound_http::ExternalHttpClient(_)
 impl awaken_outbound_http::ExternalHttpClient
 pub fn awaken_outbound_http::ExternalHttpClient::for_target(&str, core::time::Duration) -> core::result::Result<Self, awaken_outbound_http::TransportError>
+pub async fn awaken_outbound_http::ExternalHttpClient::post_bytes(&self, &str, &str, &[(alloc::string::String, alloc::string::String)], alloc::vec::Vec<u8>) -> core::result::Result<awaken_outbound_http::HttpReply, awaken_outbound_http::TransportError>
 pub async fn awaken_outbound_http::ExternalHttpClient::send(&self, &awaken_outbound_http::JsonRequest) -> core::result::Result<awaken_outbound_http::HttpReply, awaken_outbound_http::TransportError>
+pub async fn awaken_outbound_http::ExternalHttpClient::send_bounded(&self, &awaken_outbound_http::JsonRequest, usize) -> core::result::Result<awaken_outbound_http::HttpReply, awaken_outbound_http::TransportError>
 impl core::fmt::Debug for awaken_outbound_http::ExternalHttpClient
 pub fn awaken_outbound_http::ExternalHttpClient::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct awaken_outbound_http::GuardedHttpSender
@@ -40,6 +59,12 @@ impl awaken_outbound_http::GuardedHttpSender
 pub fn awaken_outbound_http::GuardedHttpSender::guarded() -> Self
 impl awaken_outbound_http::HttpSender for awaken_outbound_http::GuardedHttpSender
 pub fn awaken_outbound_http::GuardedHttpSender::post<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 str, alloc::vec::Vec<(alloc::string::String, alloc::string::String)>, alloc::string::String) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<u16, alloc::string::String>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub struct awaken_outbound_http::GuardedWebFetcher
+impl awaken_outbound_http::GuardedWebFetcher
+pub async fn awaken_outbound_http::GuardedWebFetcher::get<F>(&self, &str, &[(alloc::string::String, alloc::string::String)], F) -> core::result::Result<awaken_outbound_http::WebFetchResponse, awaken_outbound_http::WebFetchTransportError> where F: core::ops::function::FnMut(&str) -> core::result::Result<(), alloc::string::String>
+pub fn awaken_outbound_http::GuardedWebFetcher::guarded(awaken_outbound_http::WebFetchLimits) -> Self
+pub fn awaken_outbound_http::GuardedWebFetcher::limits(&self) -> &awaken_outbound_http::WebFetchLimits
+pub fn awaken_outbound_http::GuardedWebFetcher::with_allowed_loopback_ips(self, impl core::iter::traits::collect::IntoIterator<Item = core::net::ip_addr::IpAddr>) -> Self
 pub struct awaken_outbound_http::HttpReply
 impl awaken_outbound_http::HttpReply
 pub fn awaken_outbound_http::HttpReply::body(&self) -> &str
@@ -71,7 +96,28 @@ pub fn awaken_outbound_http::TransportError::message(&self) -> &str
 impl core::error::Error for awaken_outbound_http::TransportError
 impl core::fmt::Display for awaken_outbound_http::TransportError
 pub fn awaken_outbound_http::TransportError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub struct awaken_outbound_http::WebFetchLimits
+pub awaken_outbound_http::WebFetchLimits::accept: alloc::string::String
+pub awaken_outbound_http::WebFetchLimits::connect_timeout: core::time::Duration
+pub awaken_outbound_http::WebFetchLimits::max_body_bytes: usize
+pub awaken_outbound_http::WebFetchLimits::max_redirects: usize
+pub awaken_outbound_http::WebFetchLimits::total_timeout: core::time::Duration
+pub awaken_outbound_http::WebFetchLimits::user_agent: alloc::string::String
+impl core::default::Default for awaken_outbound_http::WebFetchLimits
+pub fn awaken_outbound_http::WebFetchLimits::default() -> Self
+pub struct awaken_outbound_http::WebFetchResponse
+pub awaken_outbound_http::WebFetchResponse::body: alloc::vec::Vec<u8>
+pub awaken_outbound_http::WebFetchResponse::body_truncated: bool
+pub awaken_outbound_http::WebFetchResponse::content_type: core::option::Option<alloc::string::String>
+pub awaken_outbound_http::WebFetchResponse::final_url: alloc::string::String
+pub awaken_outbound_http::WebFetchResponse::redirect_count: usize
+pub awaken_outbound_http::WebFetchResponse::status: u16
 pub const awaken_outbound_http::DEFAULT_CONNECT_TIMEOUT: core::time::Duration
+pub const awaken_outbound_http::DEFAULT_MAX_WEB_FETCH_BYTES: usize
+pub const awaken_outbound_http::DEFAULT_MAX_WEB_FETCH_REDIRECTS: usize
+pub const awaken_outbound_http::DEFAULT_WEB_FETCH_ACCEPT: &str
+pub const awaken_outbound_http::DEFAULT_WEB_FETCH_TIMEOUT: core::time::Duration
+pub const awaken_outbound_http::DEFAULT_WEB_FETCH_USER_AGENT: &str
 pub trait awaken_outbound_http::HttpSender: core::marker::Send + core::marker::Sync
 pub fn awaken_outbound_http::HttpSender::post<'life0, 'life1, 'async_trait>(&'life0 self, &'life1 str, alloc::vec::Vec<(alloc::string::String, alloc::string::String)>, alloc::string::String) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<u16, alloc::string::String>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
 impl awaken_outbound_http::HttpSender for awaken_outbound_http::GuardedHttpSender

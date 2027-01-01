@@ -3,6 +3,15 @@
 version = 4
 
 [[package]]
+name = "addr2line"
+version = "0.27.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e567177890eb1617b1f774005b66b26b2377afd138a2ca37aae7d8f0c81429d4"
+dependencies = [
+ "gimli",
+]
+
+[[package]]
 name = "adler2"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -70,6 +79,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ddd31a130427c27518df266943a5308ed92d4b226cc639f5a8f1002816174301"
 dependencies = [
  "memchr",
+]
+
+[[package]]
+name = "aligned-vec"
+version = "0.6.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dc890384c8602f339876ded803c97ad529f3842aba97f6392b3dba0dd171769b"
+dependencies = [
+ "equator",
 ]
 
 [[package]]
@@ -397,7 +415,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-agent-contract"
-version = "1.0.1"
+version = "2.0.0"
 dependencies = [
  "async-trait",
  "blake3",
@@ -660,6 +678,8 @@ dependencies = [
  "awaken-executable-environment-contract",
  "awaken-ext-builtin-tools",
  "awaken-ext-mcp",
+ "awaken-ext-permission",
+ "awaken-ext-permission-evaluator",
  "awaken-fs-durability",
  "awaken-iam-client",
  "awaken-iam-contract",
@@ -675,6 +695,7 @@ dependencies = [
  "awaken-protocol-a2a",
  "awaken-protocol-managed",
  "awaken-provider-genai",
+ "awaken-provider-systemone",
  "awaken-provisioning-contract",
  "awaken-reliability-testkit",
  "awaken-resource-application",
@@ -723,7 +744,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-conversation"
-version = "1.0.1"
+version = "2.0.0"
 dependencies = [
  "async-trait",
  "awaken-agent-contract",
@@ -772,6 +793,7 @@ dependencies = [
  "awaken-dispatch-erasure",
  "awaken-dispatch-execution",
  "awaken-dispatch-http",
+ "awaken-dispatch-store",
  "awaken-dispatch-testkit",
  "awaken-dream-application",
  "awaken-environment-application",
@@ -780,6 +802,7 @@ dependencies = [
  "awaken-executable-environment-contract",
  "awaken-ext-builtin-tools",
  "awaken-ext-memory",
+ "awaken-ext-permission",
  "awaken-ext-skills",
  "awaken-iam-contract",
  "awaken-iam-core",
@@ -797,6 +820,7 @@ dependencies = [
  "awaken-protocol-ag-ui",
  "awaken-protocol-ai-sdk",
  "awaken-protocol-awaken",
+ "awaken-protocol-llm-gateway",
  "awaken-protocol-managed",
  "awaken-protocol-managed-testkit",
  "awaken-protocol-mcp",
@@ -828,7 +852,6 @@ dependencies = [
  "awaken-store-fs",
  "awaken-store-inmem",
  "awaken-store-postgres",
- "awaken-store-s3",
  "awaken-store-sqlite",
  "awaken-sync",
  "awaken-tenancy",
@@ -846,6 +869,7 @@ dependencies = [
  "http-body-util",
  "kube",
  "proptest",
+ "reqwest 0.12.28",
  "serde",
  "serde_json",
  "sqlx",
@@ -1066,6 +1090,7 @@ dependencies = [
  "async-trait",
  "awaken-deployment-contract",
  "awaken-executable-agent-contract",
+ "awaken-lease-contract",
  "awaken-session-application-contract",
  "awaken-session-contract",
  "awaken-session-store",
@@ -1100,7 +1125,9 @@ version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-agent-contract",
+ "awaken-lease-contract",
  "awaken-resource-contract",
+ "awaken-time",
  "chrono",
  "chrono-tz",
  "serde",
@@ -1112,7 +1139,6 @@ dependencies = [
 name = "awaken-dispatch"
 version = "1.0.1"
 dependencies = [
- "async-nats",
  "async-trait",
  "awaken-agent-contract",
  "awaken-credential-contract",
@@ -1122,32 +1148,24 @@ dependencies = [
  "awaken-dispatch-testkit",
  "awaken-lease-contract",
  "awaken-lease-testkit",
- "awaken-object-storage",
  "awaken-observability",
  "awaken-reliability-testkit",
  "awaken-runtime",
  "awaken-runtime-contract",
- "awaken-scoped-migration 0.1.0-dev (git+https://github.com/awakenworks/awaken-foundation.git?rev=97c03b41fec56d3090632db96a181d67a1c4cbf6)",
  "awaken-session-application-contract",
  "awaken-session-contract",
  "awaken-session-execution-contract",
  "awaken-session-types",
- "awaken-sql-storage",
- "awaken-sqlite-pool",
  "awaken-store-conformance",
  "awaken-store-inmem",
- "awaken-store-postgres",
- "awaken-store-sqlite",
  "awaken-sync",
  "awaken-time",
  "awaken-tool-contract",
  "awaken-worker-contract",
  "awaken-worker-registry",
- "futures-lite",
  "futures-util",
  "serde",
  "serde_json",
- "sqlx",
  "tempfile",
  "thiserror",
  "tokio",
@@ -1233,6 +1251,7 @@ dependencies = [
  "awaken-tool-contract",
  "awaken-worker-contract",
  "once_cell",
+ "proptest",
  "serde_json",
  "thiserror",
  "tokio",
@@ -1251,6 +1270,7 @@ dependencies = [
  "awaken-dispatch",
  "awaken-dispatch-contract",
  "awaken-dispatch-erasure",
+ "awaken-dispatch-store",
  "awaken-dispatch-testkit",
  "awaken-environment-contract",
  "awaken-executable-environment-contract",
@@ -1299,6 +1319,52 @@ dependencies = [
  "tower",
  "tracing",
  "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
+name = "awaken-dispatch-store"
+version = "1.0.1"
+dependencies = [
+ "async-nats",
+ "async-trait",
+ "awaken-agent-contract",
+ "awaken-credential-contract",
+ "awaken-dispatch",
+ "awaken-dispatch-contract",
+ "awaken-dispatch-erasure",
+ "awaken-dispatch-execution",
+ "awaken-dispatch-testkit",
+ "awaken-lease-contract",
+ "awaken-lease-testkit",
+ "awaken-observability",
+ "awaken-reliability-testkit",
+ "awaken-runtime",
+ "awaken-runtime-contract",
+ "awaken-scoped-migration 0.1.0-dev (git+https://github.com/awakenworks/awaken-foundation.git?rev=97c03b41fec56d3090632db96a181d67a1c4cbf6)",
+ "awaken-session-application-contract",
+ "awaken-session-types",
+ "awaken-sql-storage",
+ "awaken-sqlite-pool",
+ "awaken-store-conformance",
+ "awaken-store-inmem",
+ "awaken-store-postgres",
+ "awaken-store-sqlite",
+ "awaken-sync",
+ "awaken-time",
+ "awaken-tool-contract",
+ "awaken-worker-contract",
+ "awaken-worker-registry",
+ "futures-lite",
+ "futures-util",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "tracing",
  "uuid",
 ]
 
@@ -1475,11 +1541,17 @@ version = "1.0.1"
 dependencies = [
  "async-trait",
  "awaken-admin-assistant",
+ "awaken-agent-config",
  "awaken-agent-contract",
+ "awaken-ext-background-task",
+ "awaken-ext-builtin-tools",
  "awaken-ext-compact",
  "awaken-ext-goal",
  "awaken-ext-memory",
+ "awaken-ext-permission",
+ "awaken-ext-permission-evaluator",
  "awaken-outbound-http",
+ "awaken-provider-systemone",
  "awaken-resource-application",
  "awaken-resource-contract",
  "awaken-run-executor-acp",
@@ -1629,7 +1701,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-ext-background-task"
-version = "1.0.1"
+version = "2.0.0"
 dependencies = [
  "async-trait",
  "awaken-agent-contract",
@@ -1650,10 +1722,12 @@ dependencies = [
 
 [[package]]
 name = "awaken-ext-builtin-tools"
-version = "1.0.1"
+version = "2.0.0"
 dependencies = [
  "async-trait",
  "awaken-agent-contract",
+ "awaken-ext-builtin-tools",
+ "awaken-outbound-http",
  "awaken-process-win32",
  "awaken-runtime-contract",
  "awaken-sync",
@@ -1661,17 +1735,18 @@ dependencies = [
  "awaken-web-policy-contract",
  "base64 0.22.1",
  "cap-std",
+ "encoding_rs",
  "glob",
  "ignore",
  "image",
  "nix 0.29.0",
+ "proptest",
  "regex",
  "schemars 1.2.1",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
- "ureq",
  "url",
  "uuid",
  "winsafe",
@@ -1679,7 +1754,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-ext-compact"
-version = "1.0.1"
+version = "2.0.0"
 dependencies = [
  "async-trait",
  "awaken-agent-contract",
@@ -1691,7 +1766,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-ext-goal"
-version = "1.0.1"
+version = "2.0.0"
 dependencies = [
  "async-trait",
  "awaken-agent-contract",
@@ -1705,7 +1780,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-ext-mcp"
-version = "1.0.1"
+version = "2.0.0"
 dependencies = [
  "async-trait",
  "awaken-agent-contract",
@@ -1716,6 +1791,7 @@ dependencies = [
  "awaken-time",
  "awaken-tool-contract",
  "futures",
+ "nix 0.29.0",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
@@ -1725,7 +1801,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-ext-memory"
-version = "1.0.1"
+version = "2.0.0"
 dependencies = [
  "async-trait",
  "awaken-agent-contract",
@@ -1744,7 +1820,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-ext-permission"
-version = "1.0.1"
+version = "2.0.0"
 dependencies = [
  "async-trait",
  "awaken-agent-contract",
@@ -1757,8 +1833,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "awaken-ext-permission-evaluator"
+version = "1.0.0"
+dependencies = [
+ "async-trait",
+ "awaken-agent-contract",
+ "awaken-ext-permission",
+ "awaken-provider-systemone",
+ "awaken-runtime-contract",
+ "awaken-time",
+ "awaken-tool-contract",
+ "proptest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "awaken-ext-skills"
-version = "1.0.1"
+version = "2.0.0"
 dependencies = [
  "async-trait",
  "awaken-agent-contract",
@@ -1774,7 +1868,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-ext-state-machine"
-version = "1.0.1"
+version = "2.0.0"
 dependencies = [
  "async-trait",
  "awaken-agent-contract",
@@ -2149,28 +2243,24 @@ dependencies = [
 ]
 
 [[package]]
-name = "awaken-object-storage"
-version = "1.0.1"
-dependencies = [
- "async-trait",
- "object_store",
- "serde",
- "thiserror",
-]
-
-[[package]]
 name = "awaken-observability"
-version = "1.0.1"
+version = "2.0.0"
 dependencies = [
+ "awaken-outbound-http",
  "awaken-runtime-contract",
  "awaken-sync",
+ "awaken-time",
  "axum",
+ "flate2",
  "futures",
  "opentelemetry",
  "opentelemetry-otlp",
  "opentelemetry-prometheus",
+ "opentelemetry-proto",
  "opentelemetry_sdk",
+ "pprof",
  "prometheus",
+ "prost",
  "regex",
  "serde_json",
  "tokio",
@@ -2182,10 +2272,11 @@ dependencies = [
 
 [[package]]
 name = "awaken-outbound-http"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "async-trait",
  "axum",
+ "flate2",
  "http",
  "http-body-util",
  "k8s-openapi",
@@ -2280,6 +2371,7 @@ dependencies = [
  "awaken-dispatch-erasure",
  "awaken-dispatch-execution",
  "awaken-dispatch-http",
+ "awaken-dispatch-store",
  "awaken-dispatch-testkit",
  "awaken-env-store",
  "awaken-environment-application",
@@ -2295,6 +2387,8 @@ dependencies = [
  "awaken-ext-goal",
  "awaken-ext-mcp",
  "awaken-ext-memory",
+ "awaken-ext-permission",
+ "awaken-ext-permission-evaluator",
  "awaken-fs-durability",
  "awaken-iam-client",
  "awaken-iam-contract",
@@ -2313,6 +2407,7 @@ dependencies = [
  "awaken-plugin-composition",
  "awaken-protocol-a2a",
  "awaken-protocol-awaken",
+ "awaken-protocol-llm-gateway",
  "awaken-protocol-managed",
  "awaken-protocol-managed-testkit",
  "awaken-provider-genai",
@@ -2374,6 +2469,7 @@ dependencies = [
  "k8s-openapi",
  "kube",
  "opentelemetry",
+ "proptest",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -2384,6 +2480,7 @@ dependencies = [
  "tokio-util",
  "toml",
  "tower",
+ "tracing",
  "url",
  "uuid",
  "zip",
@@ -2402,7 +2499,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-protocol-a2a"
-version = "1.0.1"
+version = "2.0.0"
 dependencies = [
  "async-trait",
  "awaken-agent-contract",
@@ -2442,7 +2539,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-protocol-ag-ui"
-version = "1.0.1"
+version = "2.0.0"
 dependencies = [
  "async-trait",
  "awaken-agent-contract",
@@ -2459,7 +2556,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-protocol-ai-sdk"
-version = "1.0.1"
+version = "2.0.0"
 dependencies = [
  "async-trait",
  "awaken-agent-contract",
@@ -2496,6 +2593,35 @@ dependencies = [
  "serde_json",
  "tokio",
  "tower",
+]
+
+[[package]]
+name = "awaken-protocol-llm-gateway"
+version = "1.0.1"
+dependencies = [
+ "async-stream",
+ "async-trait",
+ "awaken-agent-contract",
+ "awaken-credential-contract",
+ "awaken-outbound-http",
+ "awaken-runtime-contract",
+ "awaken-sync",
+ "awaken-time",
+ "axum",
+ "base64 0.22.1",
+ "bytes",
+ "futures",
+ "http-body-util",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror",
+ "tokio",
+ "tower",
+ "tracing",
+ "url",
+ "uuid",
 ]
 
 [[package]]
@@ -2620,7 +2746,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-protocol-mcp"
-version = "1.0.1"
+version = "2.0.0"
 dependencies = [
  "async-trait",
  "awaken-agent-contract",
@@ -2643,7 +2769,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-provider-genai"
-version = "1.0.1"
+version = "2.0.0"
 dependencies = [
  "async-trait",
  "awaken-agent-contract",
@@ -2664,6 +2790,18 @@ dependencies = [
  "thiserror",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "awaken-provider-systemone"
+version = "1.0.0"
+dependencies = [
+ "async-trait",
+ "awaken-outbound-http",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
 ]
 
 [[package]]
@@ -2691,10 +2829,12 @@ version = "1.0.1"
 dependencies = [
  "awaken-sql-storage",
  "awaken-sync",
+ "loom",
  "serde_json",
  "sqlx",
  "tokio",
  "tracing",
+ "turmoil",
 ]
 
 [[package]]
@@ -2853,6 +2993,7 @@ dependencies = [
  "awaken-agent-channel",
  "awaken-agent-contract",
  "awaken-credential-contract",
+ "awaken-ext-permission",
  "awaken-lease-testkit",
  "awaken-local-process",
  "awaken-protocol-acp",
@@ -2878,7 +3019,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-runtime"
-version = "1.0.1"
+version = "2.0.0"
 dependencies = [
  "async-trait",
  "awaken-agent-contract",
@@ -2907,7 +3048,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-runtime-contract"
-version = "1.0.1"
+version = "2.0.0"
 dependencies = [
  "async-trait",
  "awaken-agent-contract",
@@ -3309,6 +3450,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "awaken-sdk"
+version = "2.0.0"
+dependencies = [
+ "async-trait",
+ "awaken-ext-builtin-tools",
+ "awaken-ext-permission",
+ "awaken-provider-genai",
+ "awaken-runtime",
+ "awaken-store-inmem",
+ "awaken-time",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "awaken-sdk-server"
 version = "1.0.1"
 dependencies = [
@@ -3382,6 +3539,7 @@ dependencies = [
  "awaken-worker-contract",
  "awaken-worker-registry",
  "futures-util",
+ "proptest",
  "serde",
  "serde_json",
  "tempfile",
@@ -3562,6 +3720,7 @@ dependencies = [
  "awaken-dispatch-contract",
  "awaken-dispatch-erasure",
  "awaken-dispatch-execution",
+ "awaken-dispatch-store",
  "awaken-dispatch-testkit",
  "awaken-environment-contract",
  "awaken-executable-environment-contract",
@@ -3572,6 +3731,7 @@ dependencies = [
  "awaken-ext-mcp",
  "awaken-ext-memory",
  "awaken-ext-permission",
+ "awaken-ext-permission-evaluator",
  "awaken-ext-skills",
  "awaken-ext-state-machine",
  "awaken-file-store",
@@ -3581,6 +3741,7 @@ dependencies = [
  "awaken-lease-testkit",
  "awaken-memory-store",
  "awaken-observability",
+ "awaken-provider-systemone",
  "awaken-provisioning-contract",
  "awaken-reliability-testkit",
  "awaken-resource-application",
@@ -3768,6 +3929,7 @@ dependencies = [
  "awaken-dispatch-contract",
  "awaken-dispatch-erasure",
  "awaken-dispatch-execution",
+ "awaken-dispatch-store",
  "awaken-environment-contract",
  "awaken-ext-builtin-tools",
  "awaken-ext-compact",
@@ -3812,7 +3974,7 @@ dependencies = [
  "awaken-deployment-contract",
  "awaken-environment-contract",
  "awaken-ext-memory",
- "awaken-object-storage",
+ "awaken-lease-contract",
  "awaken-provisioning-contract",
  "awaken-reliability-testkit",
  "awaken-resource-contract",
@@ -3871,6 +4033,7 @@ dependencies = [
 name = "awaken-sql-storage"
 version = "1.0.1"
 dependencies = [
+ "fail",
  "proptest",
  "sqlx",
  "sqlx-core",
@@ -3938,7 +4101,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-store-inmem"
-version = "1.0.1"
+version = "2.0.0"
 dependencies = [
  "async-trait",
  "awaken-agent-contract",
@@ -3967,47 +4130,6 @@ dependencies = [
  "thiserror",
  "tokio",
  "tracing",
-]
-
-[[package]]
-name = "awaken-store-s3"
-version = "1.0.1"
-dependencies = [
- "async-trait",
- "awaken-agent-contract",
- "awaken-dispatch",
- "awaken-dispatch-contract",
- "awaken-dispatch-erasure",
- "awaken-dispatch-testkit",
- "awaken-lease-contract",
- "awaken-lease-testkit",
- "awaken-object-storage",
- "awaken-reliability-testkit",
- "awaken-runtime",
- "awaken-runtime-contract",
- "awaken-session-contract",
- "awaken-session-store",
- "awaken-session-types",
- "awaken-store-conformance",
- "awaken-sync",
- "awaken-time",
- "awaken-worker-contract",
- "bytes",
- "futures",
- "http-body-util",
- "hyper",
- "hyper-util",
- "object_store",
- "reqwest 0.12.28",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tempfile",
- "thiserror",
- "tokio",
- "tracing",
- "uuid",
- "zstd",
 ]
 
 [[package]]
@@ -4066,7 +4188,7 @@ dependencies = [
 
 [[package]]
 name = "awaken-tool-contract"
-version = "1.0.1"
+version = "2.0.0"
 dependencies = [
  "async-trait",
  "awaken-agent-contract",
@@ -4115,7 +4237,7 @@ dependencies = [
 [[package]]
 name = "awaken-ui-artifact"
 version = "0.1.0"
-source = "git+https://github.com/awakenworks/awaken-ui.git?rev=8e8076df3f92cceb6a3324f5d507d017b600cd80#8e8076df3f92cceb6a3324f5d507d017b600cd80"
+source = "git+https://github.com/awakenworks/awaken-ui.git?rev=621f83117be9176920b93ba0ed877f9998fee118#621f83117be9176920b93ba0ed877f9998fee118"
 dependencies = [
  "serde",
  "serde_json",
@@ -4194,12 +4316,14 @@ dependencies = [
  "awaken-credential-envelope",
  "awaken-credential-materializer",
  "awaken-deployment-config",
+ "awaken-dispatch-contract",
  "awaken-dispatch-erasure",
  "awaken-dispatch-execution",
  "awaken-environment-contract",
  "awaken-execution-composition",
  "awaken-ext-builtin-tools",
  "awaken-ext-mcp",
+ "awaken-ext-permission",
  "awaken-inference-endpoint",
  "awaken-installation-workspace",
  "awaken-lease-contract",
@@ -4295,6 +4419,8 @@ dependencies = [
  "awaken-sql-storage",
  "awaken-sqlite-pool",
  "awaken-store-conformance",
+ "awaken-sync",
+ "awaken-time",
  "awaken-worker-contract",
  "loom",
  "proptest",
@@ -4406,6 +4532,21 @@ dependencies = [
  "tower-layer",
  "tower-service",
  "tracing",
+]
+
+[[package]]
+name = "backtrace"
+version = "0.3.77"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "42f4220217f3288537b83684130f42fad43320b1c3b805f1910d683d52ded24f"
+dependencies = [
+ "addr2line",
+ "cfg-if",
+ "libc",
+ "miniz_oxide 0.9.1",
+ "object",
+ "rustc-demangle",
+ "windows-link",
 ]
 
 [[package]]
@@ -5093,6 +5234,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a4ae5f15dda3c708c0ade84bfee31ccab44a3da4f88015ed22f63732abe300c8"
 
 [[package]]
+name = "debugid"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bef552e6f588e446098f6ba40d89ac146c8c7b64aade83c051ee00bb5d2bc18d"
+dependencies = [
+ "uuid",
+]
+
+[[package]]
 name = "defmt"
 version = "1.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5289,6 +5439,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "equator"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4711b213838dfee0117e3be6ac926007d7f433d7bbe33595975d4190cb07e6fc"
+dependencies = [
+ "equator-macro",
+]
+
+[[package]]
+name = "equator-macro"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "44f23cf4b44bfce11a86ace86f8a73ffdec849c9fd00a386a53d278bd9e81fb3"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "equivalent"
 version = "1.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5332,6 +5502,17 @@ checksum = "8be9f3dfaaffdae2972880079a491a1a8bb7cbed0b8dd7a347f668b4150a3b93"
 dependencies = [
  "event-listener",
  "pin-project-lite",
+]
+
+[[package]]
+name = "fail"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fe5e43d0f78a42ad591453aedb1d7ae631ce7ee445c7643691055a9ed8d3b01c"
+dependencies = [
+ "log",
+ "once_cell",
+ "rand 0.8.7",
 ]
 
 [[package]]
@@ -5401,13 +5582,25 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5baebc0774151f905a1a2cc41989300b1e6fbb29aff0ceffa1064fdd3088d582"
 
 [[package]]
+name = "findshlibs"
+version = "0.10.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "40b9e59cd0f7e0806cca4be089683ecb6434e602038df21fe6bf6711b2f07f64"
+dependencies = [
+ "cc",
+ "lazy_static",
+ "libc",
+ "winapi",
+]
+
+[[package]]
 name = "flate2"
 version = "1.1.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "843fba2746e448b37e26a819579957415c8cef339bf08564fe8b7ddbd959573c"
 dependencies = [
  "crc32fast",
- "miniz_oxide",
+ "miniz_oxide 0.8.9",
  "zlib-rs",
 ]
 
@@ -5721,6 +5914,12 @@ dependencies = [
  "color_quant",
  "weezl",
 ]
+
+[[package]]
+name = "gimli"
+version = "0.34.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2b83c778dfa203a4d6e56e6669997027f9ff599f84068cb77b1384f4f2a6628b"
 
 [[package]]
 name = "glob"
@@ -6703,6 +6902,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
+name = "memmap2"
+version = "0.9.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6b0ca1155a9ecc25aa12e8313a119f32edf0255fea2f44839c4ac0a12b2ac157"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "mime"
 version = "0.3.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6726,6 +6934,15 @@ checksum = "1fa76a2c86f704bdb222d66965fb3d63269ce38518b83cb0575fca855ebb6316"
 dependencies = [
  "adler2",
  "simd-adler32",
+]
+
+[[package]]
+name = "miniz_oxide"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b63fbc4a50860e98e7b2aa7804ded1db5cbc3aff9193adaff57a6931bf7c4b4c"
+dependencies = [
+ "adler2",
 ]
 
 [[package]]
@@ -6782,6 +6999,17 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "tempfile",
+]
+
+[[package]]
+name = "nix"
+version = "0.26.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "598beaf3cc6fdd9a5dfb1630c2800c7acd31df7aaf0f565796fba2b53ca1af1b"
+dependencies = [
+ "bitflags 1.3.2",
+ "cfg-if",
+ "libc",
 ]
 
 [[package]]
@@ -6929,6 +7157,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "071dfc062690e90b734c0b2273ce72ad0ffa95f0c74596bc250dcfd960262841"
 dependencies = [
  "autocfg",
+ "libm",
 ]
 
 [[package]]
@@ -6956,6 +7185,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7216bd11cbda54ccabcab84d523dc93b858ec75ecfb3a7d89513fa22464da396"
 dependencies = [
  "objc2-core-foundation",
+]
+
+[[package]]
+name = "object"
+version = "0.40.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dd229a0361b9d0d4396176e02d65897f487eebeab7caa6d443855ee152ca0b9c"
+dependencies = [
+ "memchr",
 ]
 
 [[package]]
@@ -7400,7 +7638,7 @@ dependencies = [
  "crc32fast",
  "fdeflate",
  "flate2",
- "miniz_oxide",
+ "miniz_oxide 0.8.9",
 ]
 
 [[package]]
@@ -7498,6 +7736,27 @@ name = "powerfmt"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "439ee305def115ba05938db6eb1644ff94165c5ab5e9420d1c1bcedbba909391"
+
+[[package]]
+name = "pprof"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "38a01da47675efa7673b032bf8efd8214f1917d89685e07e395ab125ea42b187"
+dependencies = [
+ "aligned-vec",
+ "backtrace",
+ "cfg-if",
+ "findshlibs",
+ "libc",
+ "log",
+ "nix 0.26.4",
+ "once_cell",
+ "smallvec",
+ "spin 0.10.1",
+ "symbolic-demangle",
+ "tempfile",
+ "thiserror",
+]
 
 [[package]]
 name = "ppv-lite86"
@@ -7790,6 +8049,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "63b8176103e19a2643978565ca18b50549f6101881c443590420e4dc998a3c69"
 
 [[package]]
+name = "rand_distr"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a8615d50dcf34fa31f7ab52692afec947c4dd0ab803cc87cb3b0b4570ff7463"
+dependencies = [
+ "num-traits",
+ "rand 0.9.5",
+]
+
+[[package]]
 name = "rand_pcg"
 version = "0.10.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8069,6 +8338,12 @@ dependencies = [
  "smallvec",
  "sqlite-wasm-rs",
 ]
+
+[[package]]
+name = "rustc-demangle"
+version = "0.1.28"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b74b56ffa8bb2830709a538c2cbcae9aa062db0d2a42563bfb09bdaae44020eb"
 
 [[package]]
 name = "rustc-hash"
@@ -8693,6 +8968,9 @@ name = "spin"
 version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "023a211cb3138dbc438680b32560ad89f699977624c9f8dbb95a47d5b4c07dd3"
+dependencies = [
+ "lock_api",
+]
 
 [[package]]
 name = "spki"
@@ -8941,6 +9219,28 @@ name = "subtle"
 version = "2.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
+
+[[package]]
+name = "symbolic-common"
+version = "12.18.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "332615d90111d8eeaf86a84dc9bbe9f65d0d8c5cf11b4caccedc37754eb0dcfd"
+dependencies = [
+ "debugid",
+ "memmap2",
+ "stable_deref_trait",
+ "uuid",
+]
+
+[[package]]
+name = "symbolic-demangle"
+version = "12.18.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "912017718eb4d21930546245af9a3475c9dccf15675a5c215664e76621afc471"
+dependencies = [
+ "rustc-demangle",
+ "symbolic-common",
+]
 
 [[package]]
 name = "syn"
@@ -9470,6 +9770,21 @@ dependencies = [
  "rand 0.9.5",
  "sha1 0.10.7",
  "thiserror",
+]
+
+[[package]]
+name = "turmoil"
+version = "0.7.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0061c28f1469e94771bb8aa626ce6b29265c2fb5034115046a170b0cba2e33d2"
+dependencies = [
+ "bytes",
+ "indexmap 2.14.0",
+ "rand 0.9.5",
+ "rand_distr",
+ "scoped-tls",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -10300,34 +10615,6 @@ name = "zmij"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
-
-[[package]]
-name = "zstd"
-version = "0.13.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cdb02c3132d251ab1606e9fc913a7da6c6ed08cc263df15edf082e1dc497d157"
-dependencies = [
- "zstd-safe",
-]
-
-[[package]]
-name = "zstd-safe"
-version = "7.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1c8ea04668f5de8d8d51051714ba560c9536519cadcdb8829bba4fe2ad159b03"
-dependencies = [
- "zstd-sys",
-]
-
-[[package]]
-name = "zstd-sys"
-version = "2.1.2+zstd.1.5.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "481ada9c543b2323cbb7bbdbb5249177fbf0188ed959ed2c15e4b22421c84ed3"
-dependencies = [
- "cc",
- "pkg-config",
-]
 
 [[package]]
 name = "zune-core"

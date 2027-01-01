@@ -94,6 +94,7 @@ import {
   waitForSessionEventReceipt,
   waitForValue,
 } from './harness.mjs';
+import { startCalcFixture } from './fixtures/mcp_calc_fixture.mjs';
 
 const BETAS = ['managed-agents-2026-04-01', FILES_BETA];
 
@@ -129,9 +130,9 @@ function semanticThreadStatusPhases(events, threadId) {
     .filter((status, index, statuses) => index === 0 || status !== statuses[index - 1]);
 }
 
-async function exerciseBudgetResume(client, updateKind) {
+async function exerciseBudgetResume(client, agentId, updateKind) {
   const budgeted = await client.beta.sessions.create({
-    agent: 'assistant',
+    agent: agentId,
     environment_id: 'env_default',
     budget: { type: 'limit', max_list_cost: { amount: '1', currency: 'USD' } },
     betas: BETAS,
@@ -279,6 +280,7 @@ async function exerciseBudgetResume(client, updateKind) {
 }
 
 async function main() {
+  const calcFixture = await startCalcFixture('sessions-budget-e2e', { allowAnonymous: true });
   try {
     await withScenarioServer('management', 'mcp', Number(process.env.E2E_PORT), async (baseUrl) => {
       const client = new Anthropic({ apiKey: 'e2e-dummy', baseURL: baseUrl });
@@ -552,8 +554,19 @@ async function main() {
       );
       pass('B1-B5 budget create/update/remove decision table through the official SDK');
 
-      await exerciseBudgetResume(client, 'raise');
-      await exerciseBudgetResume(client, 'remove');
+      const budgetGatedAgent = await client.beta.agents.create({
+        name: 'sessions-budget-gated-agent',
+        model: 'management',
+        mcp_servers: [{ name: 'calc', type: 'url', url: calcFixture.url }],
+        tools: [{
+          type: 'mcp_toolset',
+          mcp_server_name: 'calc',
+          default_config: { enabled: true, permission_policy: { type: 'always_ask' } },
+        }],
+        betas: BETAS,
+      });
+      await exerciseBudgetResume(client, budgetGatedAgent.id, 'raise');
+      await exerciseBudgetResume(client, budgetGatedAgent.id, 'remove');
       pass('B6-B7 budget pause + raise/remove automatically resumes one existing Run');
 
       // -- threads -----------------------------------------------------------
@@ -674,6 +687,8 @@ async function main() {
   } catch (err) {
     console.error('E2E FAIL:', err);
     process.exitCode = 1;
+  } finally {
+    await calcFixture.close();
   }
 }
 

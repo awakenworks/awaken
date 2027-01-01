@@ -305,6 +305,10 @@ fn part_to_block(part: &UIMessagePart) -> Option<ContentBlock> {
         UIMessagePart::AwakenFile { file_id, kind } => Some(match kind {
             AwakenFileKind::Image => ContentBlock::image_file(file_id),
             AwakenFileKind::Document => ContentBlock::document_file(file_id),
+            AwakenFileKind::Mounted {
+                mount_path,
+                filename,
+            } => crate::types::mounted_file_block(file_id, mount_path, filename.as_deref()),
         }),
         UIMessagePart::Tool(_) | UIMessagePart::Other { .. } => None,
     }
@@ -515,6 +519,74 @@ mod tests {
             ContentBlock::Document { source: DocumentSource::File { file_id }, .. }
                 if file_id == "file_fedcba9876543210fedcba9876543210"
         ));
+    }
+
+    #[test]
+    fn decodes_mounted_file_data_part_to_llm_context_and_replays_cleanly() {
+        use awaken_agent_contract::agent::content::DocumentSource;
+        let req = AiSdkChatRequest {
+            messages: vec![ui(
+                "user",
+                "u1",
+                vec![
+                    json!({
+                        "type": "data-awaken-file",
+                        "data": {
+                            "object": "awaken.file_reference",
+                            "fileRef": "file_0123456789abcdef0123456789abcdef",
+                            "kind": "mounted",
+                            "mountPath": "/mnt/session/uploads/metrics.xlsx",
+                            "filename": "metrics.xlsx"
+                        }
+                    }),
+                    json!({ "type": "text", "text": "summarize Q4" }),
+                ],
+            )],
+            thread_id: Some("t".into()),
+            agent_id: None,
+            trigger: None,
+            message_id: None,
+        };
+
+        let processed = process(req, &[]);
+        assert_eq!(processed.messages.len(), 1);
+        assert_eq!(processed.messages[0].content.len(), 2);
+        match &processed.messages[0].content[0] {
+            ContentBlock::Document {
+                source: DocumentSource::Text { media_type, data },
+                title,
+                context,
+            } => {
+                assert_eq!(media_type, "text/plain");
+                assert!(data.contains("/mnt/session/uploads/metrics.xlsx"));
+                assert!(data.contains("metrics.xlsx"));
+                assert!(data.contains("file_0123456789abcdef0123456789abcdef"));
+                assert_eq!(title.as_deref(), Some("metrics.xlsx"));
+                assert!(context.is_some());
+            }
+            other => panic!("expected text Document block for mounted file, got {other:?}"),
+        }
+
+        // Committed message projects cleanly back to data-awaken-file(mounted) in GET .../messages.
+        let history = crate::types::history_parts(&processed.messages[0].content);
+        assert_eq!(history.len(), 2);
+        assert_eq!(
+            history[0],
+            json!({
+                "type": "data-awaken-file",
+                "data": {
+                    "object": "awaken.file_reference",
+                    "fileRef": "file_0123456789abcdef0123456789abcdef",
+                    "kind": "mounted",
+                    "mountPath": "/mnt/session/uploads/metrics.xlsx",
+                    "filename": "metrics.xlsx"
+                }
+            })
+        );
+        assert_eq!(
+            history[1],
+            json!({ "type": "text", "text": "summarize Q4" })
+        );
     }
 
     #[test]

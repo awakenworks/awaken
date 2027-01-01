@@ -6,6 +6,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use awaken_agent_contract::agent::run::Id as RunId;
+use awaken_dispatch_contract::ClaimAttemptDisposition;
 use awaken_sync::LeafLock;
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 
@@ -106,16 +107,6 @@ impl ClaimRequestId<'_> {
             Self::Undirected(id) => id,
         }
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ClaimAttemptDisposition {
-    /// Server authoritatively settled, rejected, or reported unsupported
-    /// replayable claims; no uncertain claim receipt can exist.
-    Release,
-    /// Transport fault, 5xx, truncated response, or post-ambiguity 404 left
-    /// the receipt uncertain; retain the exact request id for replay.
-    RetainForReplay,
 }
 
 pub(super) struct Attempt<'a> {

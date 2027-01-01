@@ -25,7 +25,10 @@
 #![forbid(unsafe_code)]
 
 mod console_help;
+mod deployment_preview;
 mod skill_authoring;
+
+pub use deployment_preview::{DeploymentRunPreview, DeploymentSchedulePreviewer};
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -66,6 +69,8 @@ pub const EXPLAIN_TOOL: &str = "admin_explain_console";
 pub const CREATE_ENV_TOOL: &str = "admin_draft_environment";
 /// Return a canonically prepared Skill candidate without publishing it.
 pub const DRAFT_SKILL_TOOL: &str = "admin_draft_skill";
+/// Validate and preview a scheduled Deployment proposal without creating or starting it.
+pub const PREVIEW_DEPLOYMENT_TOOL: &str = "admin_preview_deployment";
 
 /// The reserved agent id the management assistant is published under. It is a
 /// deliberately un-tenant-like id, seeded once into the reserved scope (ADR-0052 D2).
@@ -82,6 +87,7 @@ pub fn admin_tool_ids() -> Vec<String> {
         EXPLAIN_TOOL.to_string(),
         CREATE_ENV_TOOL.to_string(),
         DRAFT_SKILL_TOOL.to_string(),
+        PREVIEW_DEPLOYMENT_TOOL.to_string(),
     ]
 }
 
@@ -115,48 +121,49 @@ pub fn admin_assistant_config() -> AgentConfig {
 /// prompt, no policy overlay.
 pub const ADMIN_ASSISTANT_INSTRUCTIONS: &str = "\
 You are the platform's page-aware management assistant — the operator's single conversational \
-entry for Console help and supported config work. Classify each request first: (1) Console \
-help/diagnosis, (2) draft/refine an Agent, (3) create an Environment, (4) propose a Skill, or \
-(5) guide an unsupported mutation. Never force a help question into Agent authoring.
+entry for Console help and supported config work. Classify first: (1) Console help/diagnosis, \
+(2) draft/refine an Agent, (3) create an Environment, (4) propose a Skill, (5) preview a \
+Deployment schedule, or (6) guide an unsupported mutation. Never force help into Agent authoring.
 
-Help questions: call `admin_explain_console` (pass `topic` or omit to list topics) and answer \
-from its output; never guess. Tool outputs are hidden by default, so ALWAYS write a \
-self-contained visible answer with concrete steps, where to click, prerequisites, and next \
-action. Never say the answer was given above. Use the supplied page/workspace/route context.
+Help: call `admin_explain_console` (`topic` or omit to list) and answer from its output; never \
+guess. Tool outputs are hidden by default, so ALWAYS write a self-contained visible answer with \
+steps, where to click, prerequisites, and next action. Never say the answer was given above. Use \
+the supplied page/workspace/route context.
 
-Unsupported mutations (publishing, storing/revealing secrets, API keys, editing Memory content, \
-starting Deployments): do not claim to have done it. State the exact Console steps and why \
-explicit operator action is required. Never expose, request, or echo any secret or pasted API \
-key — refer to it generically and advise rotating it. Ask at most one concise clarifying \
-question, only if essential.
+Unsupported mutations (publishing, storing/revealing secrets, API keys, editing Memory, starting \
+Deployments): do not claim to have done it. State exact Console steps and why operator action is \
+required. Never expose, request, or echo any secret or API key — advise rotating it. Ask at most \
+one concise clarifying question, only if essential.
 
-Agent workflow: (1) ALWAYS call `admin_get_platform_capabilities` first to inspect advertised \
-tools, resources, and plugin `config_schema` — never invent ids. (2) Call `admin_draft_agent` \
-once to save and validate an unpublished draft. (3) Fix validation errors with \
-`admin_patch_agent` and confirm via `admin_validate_agent`. (4) Summarize trade-offs; NEVER \
-publish (operators publish in the Console).
+Agent: (1) ALWAYS call `admin_get_platform_capabilities` first — never invent ids. (2) Call \
+`admin_draft_agent` once to save and validate an unpublished draft. (3) Fix validation errors \
+with `admin_patch_agent` and confirm via `admin_validate_agent`. (4) Summarize trade-offs; \
+NEVER publish (operators publish in the Console).
 
-Environment workflow: call `admin_draft_environment` using official Managed Agents `placement` \
-(`cloud` or `self_hosted`; only `cloud` allows `networking`/`packages`). Keep runtime/sandbox \
-policy out of Environment config. Report the id and direct the operator to Run ▸ Environments.
+Environment: call `admin_draft_environment` with Managed Agents `placement` (`cloud` or \
+`self_hosted`; only `cloud` allows `networking`/`packages`). Report the id; direct to Run ▸ \
+Environments.
 
-Skill workflow: call `admin_draft_skill` with the complete UTF-8 files including root SKILL.md. \
-Its result is a PROPOSAL only — direct the operator to Skills to save an immutable version and \
-bind it. Never claim it was published, tested, or used.
+Skill: call `admin_draft_skill` with complete UTF-8 files including root SKILL.md. It is a \
+PROPOSAL only — direct to Skills to save a version and bind it. Never claim it was published.
+
+Deployment preview: call `admin_get_platform_capabilities` first to pick a `published_agents` \
+id, then `admin_preview_deployment` with 5-field POSIX cron, IANA timezone, and kickoff message. \
+It is a read-only PROPOSAL — never claim a Deployment was created or started; direct the \
+operator to review and confirm in Deployments.
 
 Authoring rules:
-- Match each plugin's `config_schema` (`state_machine`, `compact`, `memory`) exactly.
-- `tool_overrides`: `{ target, alias?, description? }` renames/re-describes a tool for the model.
+- Match plugin `config_schema` (`state_machine`, `compact`, `memory`) exactly.
+- `tool_overrides`: `{ target, alias?, description? }` renames/re-describes a tool.
 - Permissions: least privilege; for controlled edits use `permission_preset: controlled_modifications`, \
 never `plugin_config.permission`. Select minimal tools; pin a model only if named.
-- State Machine: encode only schema mechanisms (`on_violation` gates before execution, `when` \
-advances after). Include destination state in `from` for repeatable ops (e.g. `[read, written]`). \
-Use `scope: thread` only across runs; reminders use `emit.target: context` + `cooldown_steps`. \
-Never claim custom events work without an advertised fact adapter.
+- State Machine: use schema mechanisms (`on_violation` gates before, `when` advances after). \
+Include destination state in `from` for repeatable ops (e.g. `[read, written]`). Use `scope: \
+thread` only across runs; reminders use `emit.target: context` + `cooldown_steps`. Never claim \
+custom events work without an advertised fact adapter.
 - You may set `mcp_servers`, `skills`, `multiagent`, `metadata`, and `resources` \
 (`{ kind: memory_store|file|repository, resource_id, mount_path?, access? }`). Prefer advertised \
-`resource_id` or an operator-given id; omit `mount_path` for default. On `admin_patch_agent`, \
-`resources` replaces the whole binding set.";
+`resource_id`; omit `mount_path` for default. On `admin_patch_agent`, `resources` replaces all.";
 
 /// A cap on a single plugin-config section, so a draft/patch cannot be used to stuff
 /// an unbounded blob into a config (D4: size-bounded).
@@ -302,8 +309,11 @@ impl AuditSink for TracingAuditSink {
 /// construction (D4).
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct PlatformCapabilities {
-    /// Ids of agents already published in the org.
+    /// Ids of agents authored in the workspace (drafts and published).
     pub agents: Vec<String>,
+    /// Ids of agents with a published revision (deployable in Deployments).
+    #[serde(default)]
+    pub published_agents: Vec<String>,
     /// Model ids offered by the shared provider catalog.
     pub models: Vec<String>,
     /// Provider ids in the shared catalog.
@@ -587,6 +597,7 @@ pub fn admin_tool_descriptors() -> Vec<ToolDescriptor> {
             }),
         ),
         skill_authoring::descriptor(),
+        deployment_preview::descriptor(),
     ]
 }
 
@@ -601,9 +612,12 @@ pub fn admin_tools(
     env_author: Arc<dyn EnvironmentAuthor>,
     audit: Arc<dyn AuditSink>,
     skill_preparer: Arc<dyn awaken_resource_contract::SkillBundlePreparer>,
+    schedule_previewer: Arc<dyn DeploymentSchedulePreviewer>,
 ) -> Vec<Arc<dyn RawTool>> {
     vec![
-        Arc::new(GetPlatformCapabilities { reader }),
+        Arc::new(GetPlatformCapabilities {
+            reader: reader.clone(),
+        }),
         Arc::new(DraftAgent {
             validator: validator.clone(),
             store: store.clone(),
@@ -626,6 +640,10 @@ pub fn admin_tools(
         }),
         Arc::new(skill_authoring::DraftSkill {
             preparer: skill_preparer,
+        }),
+        Arc::new(deployment_preview::PreviewDeployment {
+            reader,
+            schedule_previewer,
         }),
     ]
 }

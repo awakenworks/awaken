@@ -37,8 +37,11 @@ async fn scan_interests_skip_only_phases_absent_from_the_observed_prefix() {
                 resources: false,
                 resource_activation: false,
                 event_batches: false,
+                outcomes: false,
                 environment_continuation: false,
                 continuation_rejection: None,
+                retention_archive: false,
+                retention_delete: false,
                 local_realization: false,
                 dispatch_projection: false,
             },
@@ -70,6 +73,13 @@ async fn scan_interests_skip_only_phases_absent_from_the_observed_prefix() {
         .await;
     assert!(realizations.settled.is_empty(), "H1/E2 realization");
     assert!(realizations.failures.is_empty(), "H1/E2 realization");
+    let outcomes = app.outcome_reconciliation.continue_from(&candidates).await;
+    assert_eq!(
+        (outcomes.pending, outcomes.settled),
+        (0, 0),
+        "H1/E2 outcomes"
+    );
+    assert!(outcomes.failures.is_empty(), "H1/E2 outcomes");
     assert!(observed.observed_gets.lock().unwrap().is_empty(), "H1/E1");
 }
 
@@ -845,4 +855,270 @@ fn continuation_diagnostic_interest_keeps_only_the_aggregates_unrepairable_refus
     let terminal = SessionRecoveryInterests::from_session(&session, false, 2_000);
     assert!(!terminal.environment_continuation, "D11");
     assert_eq!(terminal.continuation_rejection, None, "D11");
+}
+
+#[tokio::test]
+async fn per_session_retention_lifecycle_sweep_archives_and_deletes_with_outbox_facts() {
+    use awaken_session_contract::{
+        SessionDisposition, SessionExecutionState, SessionRetentionPolicyPatch,
+    };
+
+    let t0_ms: u64 = 1_700_000_000_000;
+    let clock = Arc::new(awaken_lease_testkit::ManualClock::new(t0_ms));
+    let repo: Arc<dyn crate::SessionStore> = Arc::new(
+        awaken_session_store::SqliteManagedSessionRepository::open_in_memory()
+            .await
+            .expect("sqlite session repo"),
+    );
+
+    let mut short_lived = persisted("sesn_ret_short", true, "idle");
+    short_lived.created_at_unix_ms = Some(t0_ms);
+    short_lived.updated_at_unix_ms = Some(t0_ms);
+    create(repo.as_ref(), short_lived).await;
+
+    let mut no_override = persisted("sesn_ret_default", true, "idle");
+    no_override.created_at_unix_ms = Some(t0_ms);
+    no_override.updated_at_unix_ms = Some(t0_ms);
+    create(repo.as_ref(), no_override).await;
+
+    let mut running = persisted("sesn_ret_running", true, "running");
+    running.created_at_unix_ms = Some(t0_ms);
+    running.updated_at_unix_ms = Some(t0_ms);
+    create(repo.as_ref(), running).await;
+
+    let app = application_with_persistence(
+        Arc::new(NoopRuntime),
+        SessionPersistence::new(repo.clone(), clock.clone()),
+    );
+
+    // Configure per-Session retention on `sesn_ret_short` (60s idle archive, 120s archived delete)
+    // and on `sesn_ret_running` (1s idle archive — must never fire while Running).
+    app.continuations()
+        .patch_session_retention(
+            "workspace",
+            &SessionId::from("sesn_ret_short"),
+            SessionRetentionPolicyPatch::new(Some(Some(30)), Some(Some(60)), Some(Some(120))),
+        )
+        .await
+        .expect("patch short retention");
+    app.continuations()
+        .patch_session_retention(
+            "workspace",
+            &SessionId::from("sesn_ret_running"),
+            SessionRetentionPolicyPatch::new(None, Some(Some(1)), None),
+        )
+        .await
+        .expect("patch running retention");
+
+    // R1: Before deadline (+30s) -> nothing archived.
+    clock.set(t0_ms + 30_000);
+    app.recovery().reconcile_pending_session_state().await;
+    assert_eq!(
+        repo.get(&SessionId::from("sesn_ret_short"))
+            .await
+            .unwrap()
+            .disposition,
+        SessionDisposition::Active,
+        "R1 not yet due for archive"
+    );
+
+    // R2: Past idle_archive_after_secs (+61s) -> `sesn_ret_short` archived with durable `session.terminated` fact;
+    // `sesn_ret_default` and `sesn_ret_running` untouched.
+    clock.set(t0_ms + 61_000);
+    app.recovery().reconcile_pending_session_state().await;
+    let short_archived = repo.get(&SessionId::from("sesn_ret_short")).await.unwrap();
+    assert!(
+        matches!(
+            short_archived.disposition,
+            SessionDisposition::Archived { .. }
+        ),
+        "R2 short session archived, got {:?}",
+        short_archived.disposition
+    );
+    assert_eq!(
+        repo.get(&SessionId::from("sesn_ret_default"))
+            .await
+            .unwrap()
+            .disposition,
+        SessionDisposition::Active,
+        "R2 default session untouched"
+    );
+    assert_eq!(
+        repo.get(&SessionId::from("sesn_ret_running"))
+            .await
+            .unwrap()
+            .execution,
+        SessionExecutionState::Running,
+        "R3 running session never archived"
+    );
+
+    let facts_after_archive = repo.pending_lifecycle().await.expect("read outbox");
+    assert!(
+        facts_after_archive.iter().any(|fact| {
+            fact.object_id == "sesn_ret_short"
+                && fact.event_type == awaken_session_contract::SESSION_TERMINATED
+        }),
+        "R2 durable session.terminated fact enqueued for webhook delivery"
+    );
+
+    // R4: Before archived_delete_after_secs (+61s + 60s) -> still Archived, not Deleted.
+    clock.set(t0_ms + 61_000 + 60_000);
+    app.recovery().reconcile_pending_session_state().await;
+    assert!(matches!(
+        repo.get(&SessionId::from("sesn_ret_short"))
+            .await
+            .unwrap()
+            .disposition,
+        SessionDisposition::Archived { .. }
+    ));
+
+    // R5: Past archived_delete_after_secs (+61s + 121s) -> deleted with durable `session.deleted` fact.
+    clock.set(t0_ms + 61_000 + 121_000);
+    app.recovery().reconcile_pending_session_state().await;
+    let short_deleted = repo.get(&SessionId::from("sesn_ret_short")).await;
+    let deleted_or_hidden = match short_deleted {
+        Err(awaken_session_contract::SessionRepositoryError::NotFound) => true,
+        Ok(session) => matches!(
+            session.disposition,
+            SessionDisposition::Deleting | SessionDisposition::Deleted
+        ),
+        Err(other) => panic!("unexpected repo error: {other}"),
+    };
+    assert!(deleted_or_hidden, "R5 archived session auto-deleted");
+
+    let facts_after_delete = repo.pending_lifecycle().await.expect("read outbox");
+    assert!(
+        facts_after_delete.iter().any(|fact| {
+            fact.object_id == "sesn_ret_short" && fact.event_type == "session.deleted"
+        }),
+        "R5 durable session.deleted fact enqueued for webhook delivery"
+    );
+
+    // R6 (P2-6): Recent activity resets the idle countdown from the last closed Run's
+    // `ended_at_unix_ms`, so a Session created at T0 that ran again until T0+50s must
+    // NOT be archived at T0+61s (only 11s idle), and MUST archive at T0+50s+60s.
+    let mut active_recent = persisted("sesn_ret_recent_run", true, "idle");
+    active_recent.created_at_unix_ms = Some(t0_ms);
+    active_recent.updated_at_unix_ms = Some(t0_ms);
+    active_recent
+        .closed_runtime_intervals
+        .push(awaken_session_contract::SessionRuntimeInterval {
+            interval_id: "iv_recent_1".into(),
+            activity_epoch: 1,
+            started_at_unix_ms: t0_ms + 40_000,
+            ended_at_unix_ms: t0_ms + 50_000,
+            opened_revision: awaken_session_types::SessionRevision(1),
+            closed_revision: awaken_session_types::SessionRevision(2),
+            admitted_after_commit_cursor: None,
+            observations: Vec::new(),
+            usage: Default::default(),
+            max_list_cost_minor: None,
+        });
+    clock.set(t0_ms);
+    create(repo.as_ref(), active_recent).await;
+    app.continuations()
+        .patch_session_retention(
+            "workspace",
+            &SessionId::from("sesn_ret_recent_run"),
+            SessionRetentionPolicyPatch::new(None, Some(Some(60)), None),
+        )
+        .await
+        .expect("patch recent-run retention");
+
+    // At T0 + 61s: past `created_at + 60s`, but only 11s since `ended_at_unix_ms` (T0 + 50s)!
+    clock.set(t0_ms + 61_000);
+    app.recovery().reconcile_pending_session_state().await;
+    assert_eq!(
+        repo.get(&SessionId::from("sesn_ret_recent_run"))
+            .await
+            .unwrap()
+            .disposition,
+        SessionDisposition::Active,
+        "R6 recent closed Run must reset idle-archive countdown"
+    );
+
+    // At T0 + 50s + 60s: now 60s idle since last Run ended -> archived!
+    clock.set(t0_ms + 50_000 + 60_000);
+    app.recovery().reconcile_pending_session_state().await;
+    assert!(
+        matches!(
+            repo.get(&SessionId::from("sesn_ret_recent_run"))
+                .await
+                .unwrap()
+                .disposition,
+            SessionDisposition::Archived { .. }
+        ),
+        "R6 archives once 60s have elapsed since last Run ended"
+    );
+}
+
+#[tokio::test]
+async fn unchanged_external_terminal_cleanup_is_not_counted_as_settled() {
+    // Cause/effect decision table for Resource reconciliation `settled` reporting:
+    //   C1: terminal Session owned by an external Worker whose cleanup is already Requested
+    //       (not yet completed by the Worker).
+    //   C2: Resource reconciliation revisits it without mutating the root (revision unchanged).
+    //   E1: `reconcile_resource_activations_from` reports 0 failures and 0 `settled`
+    //       (so recovery logs do not emit false `reconciled_resources=N` or trigger
+    //       cascade cutover-validation scans on every 30s tick).
+    let durable = Arc::new(
+        awaken_session_store::SqliteManagedSessionRepository::open_in_memory()
+            .await
+            .unwrap(),
+    );
+    let mut waiting = persisted("sesn_ext_cleanup_wait", true, "terminated");
+    waiting.disposition = awaken_session_contract::SessionDisposition::Deleting;
+    let awaken_session_configuration_contract::SessionBaselineState::Frozen(baseline) =
+        &mut waiting.baseline
+    else {
+        unreachable!()
+    };
+    baseline.runtime_placement = SessionRuntimePlacement::Worker;
+    create(durable.as_ref(), waiting).await;
+
+    let app = application(
+        durable.clone(),
+        Arc::new(RecordingEnvironmentSource::default()),
+    );
+    // First pass fences & requests terminal cleanup (mutates root -> settled = 1).
+    let first = app
+        .resource_reconciliation
+        .reconcile_resource_activations()
+        .await;
+    assert!(first.failures.is_empty(), "first pass succeeds: {first:?}");
+    let after_first = durable
+        .get(&SessionId::from("sesn_ext_cleanup_wait"))
+        .await
+        .unwrap();
+    assert!(
+        !after_first
+            .verified_terminal_cleanup()
+            .unwrap()
+            .is_completed(),
+        "external Worker cleanup remains pending"
+    );
+
+    // Second pass observes the exact same uncompleted root (WaitForExternalWorker no-op).
+    // It MUST NOT count as `settled`.
+    let second = app
+        .resource_reconciliation
+        .reconcile_resource_activations()
+        .await;
+    assert!(
+        second.failures.is_empty(),
+        "second pass succeeds: {second:?}"
+    );
+    let after_second = durable
+        .get(&SessionId::from("sesn_ext_cleanup_wait"))
+        .await
+        .unwrap();
+    assert_eq!(
+        after_second.revision, after_first.revision,
+        "second pass made zero root mutations"
+    );
+    assert!(
+        second.settled.is_empty(),
+        "unchanged external-worker terminal cleanup must NOT be counted as settled (got {})",
+        second.settled.len()
+    );
 }

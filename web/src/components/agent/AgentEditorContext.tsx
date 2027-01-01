@@ -1,7 +1,7 @@
 // @formal surface requirement=control.agent_profiles.immutable_profile
 // @formal reason: The Agent editor's context panel projects existing draft, capability and run-choice facts;
 // @formal reason: it owns no configuration. Classification only, not formal evidence.
-import { Button, InlineNotice, JsonInspector } from "@awaken/ui";
+import { Button, InlineNotice, JsonInspector } from "@awaken/ui/core";
 import type { ReactNode } from "react";
 import { text as uiText, useTranslationUpdates } from "../../i18n";
 import type { AgentConfig, Environment, InputBinding, ValidationIssue } from "../../lib/api/types";
@@ -19,6 +19,7 @@ import { TextAreaField } from "../ui";
 import { labelForPath } from "../../lib/config-diff";
 import { assistantDraftChoice, assistantReviewFieldValue } from "./assistantDraftChanges";
 import type { useAgentDraftReview } from "./useAgentDraftReview";
+import AgentInlineAssist, { normalizeSingleFieldProposal } from "./AgentInlineAssist";
 
 export type RunDrawer = "environment" | "secrets";
 
@@ -180,9 +181,54 @@ export function AgentEditorNotices({ blocked, onReview, onDiscard, conflicts, on
 }
 
 /** The trial-run task: prefills the draft trial and the first published run. */
-export function AgentTrialTask({ value, onChange }: { value: string; onChange: (value: string) => void }) {
+export function AgentTrialTask({
+  value,
+  onChange,
+  agentContext,
+}: {
+  value: string;
+  onChange: (value: string) => void;
+  agentContext?: { name?: string; system?: string; tools?: unknown };
+}) {
   useTranslationUpdates();
+  const context = agentContext ?? {};
   return <section className="agent-trial-task ui-card">
+    <AgentInlineAssist<"trial_task">
+      kind="trial_task"
+      targetField="trial_task"
+      current={{ trial_task: value, ...context }}
+      values={{ trial_task: value }}
+      hasContent={Boolean(value.trim())}
+      defaultEmptyInstruction="Draft a concise, realistic normal trial task that exercises this Agent's main instructions and tools."
+      quickActions={[{
+        id: "boundary_case",
+        label: uiText("Boundary task"),
+        instruction: "Draft a concise edge-case or boundary-condition trial task to verify constraints and error handling.",
+      }]}
+      presets={[
+        {
+          id: "normal_case",
+          label: uiText("Normal test task"),
+          description: uiText("Realistic happy-path scenario exercising the Agent's core role."),
+          instruction: "Draft a concise, realistic normal trial task that exercises this Agent's main instructions and tools.",
+        },
+        {
+          id: "boundary_case",
+          label: uiText("Boundary test task"),
+          description: uiText("Edge case or guardrail check to test safe refusal and error handling."),
+          instruction: "Draft a concise edge-case or boundary-condition trial task to verify constraints and error handling.",
+        },
+      ]}
+      allowCustomInstruction
+      triggerLabels={{ generate: uiText("Generate trial task"), optimize: uiText("AI Trial Task") }}
+      normalizeProposal={(proposal) => normalizeSingleFieldProposal(proposal, "trial_task", uiText("Trial task"), ["task", "prompt"])}
+      onApply={(applied) => { if (applied.trial_task !== undefined) onChange(applied.trial_task); }}
+      onUndo={(previous) => { if (previous.trial_task !== undefined) onChange(previous.trial_task); }}
+      copilotContext={{
+        buildMessage: ({ error }) =>
+          `Help write a realistic trial task for Agent "${context.name || "this Agent"}".${error ? ` Inline assist note: ${error}` : ""}`,
+      }}
+    />
     <TextAreaField label={uiText("Trial task")} rows={3} value={value}
       placeholder={uiText("Describe the result you need and include a small sample or the information to check.")}
       hint={uiText("Try run creates a draft Session. Find it under Sessions with the Draft trial runs filter.")}

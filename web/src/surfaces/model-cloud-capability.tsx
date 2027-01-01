@@ -3,7 +3,7 @@
 // @formal reason: proof.
 import { text as uiText, useTranslationUpdates } from "../i18n";
 import { Info } from "@awaken/ui/icons";
-import { InlineNotice, Button } from "@awaken/ui";
+import { Button, InlineNotice } from "@awaken/ui/core";
 import { Pill } from "../components/ui";
 import type { ConfigCapabilitiesView } from "../lib/api/types";
 

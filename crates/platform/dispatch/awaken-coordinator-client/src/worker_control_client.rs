@@ -29,6 +29,37 @@ struct WorkerControlRequestError {
     retryable: bool,
 }
 
+/// Closed classification of HTTP status codes returned by Worker control RPCs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+enum WorkerControlStatusDecision {
+    Success,
+    Conflict,
+    RetryableUnavailable,
+    DefinitiveClientError,
+}
+
+fn classify_worker_control_status(status: reqwest::StatusCode) -> WorkerControlStatusDecision {
+    if status.is_success() {
+        WorkerControlStatusDecision::Success
+    } else if status == reqwest::StatusCode::CONFLICT {
+        WorkerControlStatusDecision::Conflict
+    } else if status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+        WorkerControlStatusDecision::RetryableUnavailable
+    } else if status.is_client_error() {
+        WorkerControlStatusDecision::DefinitiveClientError
+    } else {
+        WorkerControlStatusDecision::RetryableUnavailable
+    }
+}
+
+fn decode_failure_is_retryable(status: reqwest::StatusCode) -> bool {
+    matches!(
+        classify_worker_control_status(status),
+        WorkerControlStatusDecision::Success | WorkerControlStatusDecision::RetryableUnavailable
+    )
+}
+
 impl WorkerControlRequestError {
     fn request(error: reqwest::Error) -> Self {
         let kind = if error.is_connect() {
@@ -51,9 +82,7 @@ impl WorkerControlRequestError {
     fn response(status: reqwest::StatusCode, error: reqwest::Error) -> Self {
         Self {
             message: format!("worker control response decode ({status}): {error}"),
-            retryable: status.is_success()
-                || status == reqwest::StatusCode::TOO_MANY_REQUESTS
-                || status.is_server_error(),
+            retryable: decode_failure_is_retryable(status),
         }
     }
 }
@@ -90,11 +119,40 @@ impl WorkerControlClient {
         path: &str,
         body: Value,
     ) -> Result<(reqwest::StatusCode, Value), WorkerControlRequestError> {
+        let traceparent = awaken_observability::current_traceparent();
+        if self.upstream.in_process_transport().is_some() {
+            let response = self
+                .upstream
+                .post_json(path, traceparent.as_deref(), &body)
+                .await
+                .map_err(|error| match error {
+                    awaken_worker_transport_security::WorkerTransportError::Authorize(message)
+                    | awaken_worker_transport_security::WorkerTransportError::Encode(message) => {
+                        WorkerControlRequestError {
+                            message,
+                            retryable: false,
+                        }
+                    }
+                    awaken_worker_transport_security::WorkerTransportError::Transport(message) => {
+                        WorkerControlRequestError {
+                            message: format!("worker control in-process transport: {message}"),
+                            retryable: true,
+                        }
+                    }
+                })?;
+            let status = response.status;
+            tracing::Span::current().record("http.status_code", status.as_u16());
+            let decoded: Value = response.json().map_err(|error| WorkerControlRequestError {
+                message: format!("worker control response decode ({status}): {error}"),
+                retryable: decode_failure_is_retryable(status),
+            })?;
+            return Ok((status, decoded));
+        }
         let mut request =
             self.upstream
                 .client()
                 .post(format!("{}{}", self.upstream.base_url(), path));
-        if let Some(traceparent) = awaken_observability::current_traceparent() {
+        if let Some(traceparent) = traceparent {
             request = request.header("traceparent", traceparent);
         }
         let response = self
@@ -129,12 +187,58 @@ impl WorkerControlClient {
         }
     }
 
+    /// Bounded transient retry for pure idempotent read-only control queries
+    /// (e.g. warmup demand and source-retention projections) so a single
+    /// Coordinator pod failover / Envoy endpoint drain does not flap Worker
+    /// reconciliation. 4xx and 500 responses fail immediately without retry.
+    async fn post_idempotent_read(&self, path: &str, body: Value) -> Result<Value, String> {
+        const MAX_ATTEMPTS: usize = 3;
+        let mut last_error = String::new();
+        for attempt in 0..MAX_ATTEMPTS {
+            match self.post_response(path, body.clone()).await {
+                Ok((status, response)) if status.is_success() => return Ok(response),
+                Ok((status, response)) => {
+                    let message = response
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .unwrap_or("worker control request rejected")
+                        .to_string();
+                    let transient = matches!(
+                        status,
+                        reqwest::StatusCode::TOO_MANY_REQUESTS
+                            | reqwest::StatusCode::BAD_GATEWAY
+                            | reqwest::StatusCode::SERVICE_UNAVAILABLE
+                            | reqwest::StatusCode::GATEWAY_TIMEOUT
+                    );
+                    if !transient || attempt + 1 >= MAX_ATTEMPTS {
+                        return Err(message);
+                    }
+                    last_error = message;
+                }
+                Err(error) => {
+                    if !error.retryable || attempt + 1 >= MAX_ATTEMPTS {
+                        return Err(error.to_string());
+                    }
+                    last_error = error.to_string();
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(
+                150 * u64::try_from(attempt + 1).unwrap_or(1),
+            ))
+            .await;
+        }
+        Err(last_error)
+    }
+
     fn session_environment_error(
         status: reqwest::StatusCode,
         body: &Value,
     ) -> awaken_runtime_contract::runs::RunError {
+        let decision = classify_worker_control_status(status);
         let code = body.get("code").and_then(Value::as_str).unwrap_or(
-            if status == reqwest::StatusCode::SERVICE_UNAVAILABLE {
+            if matches!(decision, WorkerControlStatusDecision::RetryableUnavailable)
+                && status == reqwest::StatusCode::SERVICE_UNAVAILABLE
+            {
                 "unavailable"
             } else {
                 "session_environment_control_rejected"
@@ -144,14 +248,22 @@ impl WorkerControlClient {
             .get("error")
             .and_then(Value::as_str)
             .unwrap_or("Session Environment control request rejected");
-        if status == reqwest::StatusCode::SERVICE_UNAVAILABLE {
-            awaken_runtime_contract::runs::RunError::unavailable_classified(code, message)
-        } else if status == reqwest::StatusCode::CONFLICT {
-            // A conflict keeps its fault across the Worker boundary, so the
-            // Worker retries it exactly as a co-located realization would.
-            awaken_runtime_contract::runs::RunError::conflict_classified(code, message)
-        } else {
-            awaken_runtime_contract::runs::RunError::classified(code, message)
+        match decision {
+            WorkerControlStatusDecision::RetryableUnavailable
+                if status == reqwest::StatusCode::SERVICE_UNAVAILABLE =>
+            {
+                awaken_runtime_contract::runs::RunError::unavailable_classified(code, message)
+            }
+            WorkerControlStatusDecision::Conflict => {
+                // A conflict keeps its fault across the Worker boundary, so the
+                // Worker retries it exactly as a co-located realization would.
+                awaken_runtime_contract::runs::RunError::conflict_classified(code, message)
+            }
+            WorkerControlStatusDecision::Success
+            | WorkerControlStatusDecision::RetryableUnavailable
+            | WorkerControlStatusDecision::DefinitiveClientError => {
+                awaken_runtime_contract::runs::RunError::classified(code, message)
+            }
         }
     }
 
@@ -349,7 +461,7 @@ impl WorkerControlClient {
         identity: &WorkerIdentity,
     ) -> Result<Vec<awaken_session_configuration_contract::EnvironmentSnapshot>, String> {
         let body = self
-            .post(
+            .post_idempotent_read(
                 "/v1/worker/environment/warmups",
                 json!({ "identity": identity }),
             )
@@ -365,7 +477,7 @@ impl WorkerControlClient {
         identity: &WorkerIdentity,
     ) -> Result<Vec<awaken_session_execution_contract::SourceRetentionSubject>, String> {
         let body = self
-            .post(
+            .post_idempotent_read(
                 awaken_session_execution_contract::WORKER_SOURCE_RETENTION_SUBJECTS_PATH,
                 json!({ "identity": identity }),
             )
@@ -397,6 +509,33 @@ impl WorkerControlClient {
     pub async fn deregister(&self, identity: &WorkerIdentity) -> Result<RegistryMutation, String> {
         self.mutation("/v1/worker/deregister", json!({ "identity": identity }))
             .await
+    }
+
+    /// Delegate one `auto` or `AllAllowed`-gate tool permission evaluation to
+    /// Coordinator/Control over the authenticated Worker transport so remote
+    /// Workers never hold Vault credentials or Control-plane store handles.
+    pub async fn evaluate_permission(
+        &self,
+        request: &awaken_dispatch_contract::WorkerPermissionEvalRequest,
+    ) -> Result<awaken_dispatch_contract::WorkerPermissionEvalResponse, String> {
+        let payload = serde_json::to_value(request)
+            .map_err(|error| format!("serialize permission evaluation request: {error}"))?;
+        let (status, body) = self
+            .post_response(
+                awaken_dispatch_contract::WORKER_PERMISSION_EVALUATE_PATH,
+                payload,
+            )
+            .await
+            .map_err(|error| error.message)?;
+        if !status.is_success() {
+            let message = body
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("Coordinator refused remote permission evaluation");
+            return Err(format!("HTTP {}: {message}", status.as_u16()));
+        }
+        serde_json::from_value(body)
+            .map_err(|error| format!("decode permission evaluation response: {error}"))
     }
 
     pub async fn observe_remote_reattachment(
@@ -1062,31 +1201,40 @@ fn task_attention_outcome(
     awaken_session_application_contract::TaskAttentionAck,
     awaken_runtime_contract::runs::RunError,
 > {
-    if status.is_success() {
-        let ack = body.get("ack").cloned().ok_or_else(|| {
-            awaken_runtime_contract::runs::RunError::unavailable(
-                "Task attention response carries no acknowledgement",
-            )
-        })?;
-        return serde_json::from_value(ack).map_err(|error| {
-            awaken_runtime_contract::runs::RunError::unavailable(format!(
-                "Task attention acknowledgement does not decode: {error}"
+    match classify_worker_control_status(status) {
+        WorkerControlStatusDecision::Success => {
+            let ack = body.get("ack").cloned().ok_or_else(|| {
+                awaken_runtime_contract::runs::RunError::unavailable(
+                    "Task attention response carries no acknowledgement",
+                )
+            })?;
+            serde_json::from_value(ack).map_err(|error| {
+                awaken_runtime_contract::runs::RunError::unavailable(format!(
+                    "Task attention acknowledgement does not decode: {error}"
+                ))
+            })
+        }
+        WorkerControlStatusDecision::DefinitiveClientError
+        | WorkerControlStatusDecision::Conflict => {
+            let message = body
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("Task attention rejected")
+                .to_owned();
+            Err(awaken_runtime_contract::runs::RunError::bad_request(
+                message,
             ))
-        });
-    }
-    let message = body
-        .get("error")
-        .and_then(Value::as_str)
-        .unwrap_or("Task attention rejected")
-        .to_owned();
-    if status.is_client_error() && status != reqwest::StatusCode::TOO_MANY_REQUESTS {
-        Err(awaken_runtime_contract::runs::RunError::bad_request(
-            message,
-        ))
-    } else {
-        Err(awaken_runtime_contract::runs::RunError::unavailable(
-            message,
-        ))
+        }
+        WorkerControlStatusDecision::RetryableUnavailable => {
+            let message = body
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("Task attention rejected")
+                .to_owned();
+            Err(awaken_runtime_contract::runs::RunError::unavailable(
+                message,
+            ))
+        }
     }
 }
 
@@ -1107,36 +1255,45 @@ fn task_tenure_outcome(
     Option<awaken_session_application_contract::TaskTenureRecord>,
     awaken_runtime_contract::runs::RunError,
 > {
-    if status.is_success() {
-        let tenure = body.get("tenure").ok_or_else(|| {
-            awaken_runtime_contract::runs::RunError::unavailable(
-                "Task tenure response carries no tenure",
-            )
-        })?;
-        if tenure.is_null() {
-            return Ok(None);
+    match classify_worker_control_status(status) {
+        WorkerControlStatusDecision::Success => {
+            let tenure = body.get("tenure").ok_or_else(|| {
+                awaken_runtime_contract::runs::RunError::unavailable(
+                    "Task tenure response carries no tenure",
+                )
+            })?;
+            if tenure.is_null() {
+                return Ok(None);
+            }
+            serde_json::from_value(tenure.clone())
+                .map(Some)
+                .map_err(|error| {
+                    awaken_runtime_contract::runs::RunError::unavailable(format!(
+                        "Task tenure record does not decode: {error}"
+                    ))
+                })
         }
-        return serde_json::from_value(tenure.clone())
-            .map(Some)
-            .map_err(|error| {
-                awaken_runtime_contract::runs::RunError::unavailable(format!(
-                    "Task tenure record does not decode: {error}"
-                ))
-            });
-    }
-    let message = body
-        .get("error")
-        .and_then(Value::as_str)
-        .unwrap_or("Task tenure read rejected")
-        .to_owned();
-    if status.is_client_error() && status != reqwest::StatusCode::TOO_MANY_REQUESTS {
-        Err(awaken_runtime_contract::runs::RunError::bad_request(
-            message,
-        ))
-    } else {
-        Err(awaken_runtime_contract::runs::RunError::unavailable(
-            message,
-        ))
+        WorkerControlStatusDecision::DefinitiveClientError
+        | WorkerControlStatusDecision::Conflict => {
+            let message = body
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("Task tenure read rejected")
+                .to_owned();
+            Err(awaken_runtime_contract::runs::RunError::bad_request(
+                message,
+            ))
+        }
+        WorkerControlStatusDecision::RetryableUnavailable => {
+            let message = body
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("Task tenure read rejected")
+                .to_owned();
+            Err(awaken_runtime_contract::runs::RunError::unavailable(
+                message,
+            ))
+        }
     }
 }
 

@@ -532,6 +532,7 @@ impl SessionAssembly {
                 work_assignments: foundation.work_assignments.clone(),
                 resource_reconciliation: resource_reconciliation.clone(),
                 continuations: lease.continuations.clone(),
+                termination_commands: termination_commands.clone(),
                 realizations: lease.realizations.clone(),
                 event_batches: event_batches.clone(),
                 outcome_reconciliation: outcome_reconciliation.clone(),

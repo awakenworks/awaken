@@ -1,3 +1,5 @@
+#![allow(unreachable_pub)]
+
 use awaken_provisioning_contract::{MemoryMount, MemoryMountOutcome};
 
 /// Test-only success extractor. Failure-path tests match the typed variants

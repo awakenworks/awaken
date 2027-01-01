@@ -267,6 +267,7 @@ fn authority_collapse(state: &RunState) -> RunState {
     RunState::Ended(EndCause::Error(Failure::Inference {
         code: "acp_failure".to_string(),
         message,
+        retry_after_secs: None,
     }))
 }
 
@@ -276,6 +277,7 @@ fn uncertainty_flip(state: &RunState) -> RunState {
             RunState::Ended(EndCause::Error(Failure::Inference {
                 code: "provider_error".to_string(),
                 message: "certain failure".to_string(),
+                retry_after_secs: None,
             }))
         }
         _ => RunState::Ended(EndCause::Indeterminate),

@@ -520,9 +520,8 @@ mod tests {
 
     #[test]
     fn imports_balanced_goal_status_without_oracle_reason_leakage() {
-        let dir =
-            std::env::temp_dir().join(format!("awaken-claude-goal-import-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().to_path_buf();
         let path = dir.join("session.jsonl");
         let mut file = fs::File::create(&path).unwrap();
         for (n, met) in [false, true, false].into_iter().enumerate() {
@@ -577,14 +576,12 @@ mod tests {
                 .iter()
                 .all(|case| !case.deliverable.contains("/home/sample-user"))
         );
-        fs::remove_dir_all(dir).ok();
     }
 
     #[test]
     fn sentinel_and_duplicate_rows_do_not_become_cases() {
-        let dir =
-            std::env::temp_dir().join(format!("awaken-claude-goal-dedupe-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().to_path_buf();
         let path = dir.join("session.jsonl");
         let assistant = serde_json::json!({
             "message": { "role": "assistant", "content": "done" }
@@ -606,14 +603,12 @@ mod tests {
         assert_eq!(dataset.cases.len(), 1);
         assert_eq!(stats.sentinel_rows_skipped, 1);
         assert_eq!(stats.duplicates_skipped, 1);
-        fs::remove_dir_all(dir).ok();
     }
 
     #[tokio::test]
     async fn codex_import_prefers_the_summary_after_complete_tool_call() {
-        let dir =
-            std::env::temp_dir().join(format!("awaken-codex-goal-import-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().to_path_buf();
         let thread_id = "01234567-89ab-cdef-0123-456789abcdef";
         let transcript = dir.join(format!("rollout-2026-01-01T00-00-00-{thread_id}.jsonl"));
         let rows = [
@@ -677,6 +672,5 @@ mod tests {
         let (dataset, stats) = import_codex_goals(&dir, &db, "codex", 0).await.unwrap();
         assert_eq!(stats.selected, 1);
         assert_eq!(dataset.cases[0].deliverable, "FINAL: tests pass");
-        fs::remove_dir_all(dir).ok();
     }
 }

@@ -1,0 +1,62 @@
+pub mod awaken_provider_systemone
+pub enum awaken_provider_systemone::DecisionAnswer
+pub awaken_provider_systemone::DecisionAnswer::Choice
+pub awaken_provider_systemone::DecisionAnswer::Choice::choice: alloc::string::String
+pub awaken_provider_systemone::DecisionAnswer::Choice::confidence: f64
+pub awaken_provider_systemone::DecisionAnswer::Choice::probabilities: alloc::collections::btree::map::BTreeMap<alloc::string::String, f64>
+pub awaken_provider_systemone::DecisionAnswer::Noul
+pub awaken_provider_systemone::DecisionAnswer::Noul::noul: f64
+pub awaken_provider_systemone::DecisionAnswer::Score
+pub awaken_provider_systemone::DecisionAnswer::Score::confidence: f64
+pub awaken_provider_systemone::DecisionAnswer::Score::probabilities: alloc::collections::btree::map::BTreeMap<alloc::string::String, f64>
+pub awaken_provider_systemone::DecisionAnswer::Score::score: f64
+pub enum awaken_provider_systemone::DecisionError
+pub awaken_provider_systemone::DecisionError::HttpStatus
+pub awaken_provider_systemone::DecisionError::HttpStatus::body: alloc::string::String
+pub awaken_provider_systemone::DecisionError::HttpStatus::status: u16
+pub awaken_provider_systemone::DecisionError::InvalidRequest(alloc::string::String)
+pub awaken_provider_systemone::DecisionError::InvalidResponse(alloc::string::String)
+pub awaken_provider_systemone::DecisionError::Timeout(u64)
+pub awaken_provider_systemone::DecisionError::Transport(alloc::string::String)
+pub enum awaken_provider_systemone::DecisionQuestion
+pub awaken_provider_systemone::DecisionQuestion::Choice
+pub awaken_provider_systemone::DecisionQuestion::Choice::criteria: alloc::collections::btree::map::BTreeMap<alloc::string::String, core::option::Option<alloc::string::String>>
+pub awaken_provider_systemone::DecisionQuestion::Choice::instructions: alloc::string::String
+pub awaken_provider_systemone::DecisionQuestion::Noul
+pub awaken_provider_systemone::DecisionQuestion::Noul::criteria: core::option::Option<awaken_provider_systemone::NoulCriteria>
+pub awaken_provider_systemone::DecisionQuestion::Noul::instructions: alloc::string::String
+pub awaken_provider_systemone::DecisionQuestion::Score
+pub awaken_provider_systemone::DecisionQuestion::Score::criteria: alloc::vec::Vec<alloc::string::String>
+pub awaken_provider_systemone::DecisionQuestion::Score::instructions: alloc::string::String
+pub struct awaken_provider_systemone::DecisionRequest
+pub awaken_provider_systemone::DecisionRequest::model: alloc::string::String
+pub awaken_provider_systemone::DecisionRequest::questions: alloc::collections::btree::map::BTreeMap<alloc::string::String, awaken_provider_systemone::DecisionQuestion>
+pub awaken_provider_systemone::DecisionRequest::state: serde_json::value::Value
+pub struct awaken_provider_systemone::DecisionResponse
+pub awaken_provider_systemone::DecisionResponse::answers: alloc::collections::btree::map::BTreeMap<alloc::string::String, awaken_provider_systemone::DecisionAnswer>
+pub awaken_provider_systemone::DecisionResponse::model: core::option::Option<alloc::string::String>
+pub awaken_provider_systemone::DecisionResponse::usage: core::option::Option<awaken_provider_systemone::DecisionUsage>
+impl awaken_provider_systemone::DecisionResponse
+pub fn awaken_provider_systemone::DecisionResponse::validate(&self) -> core::result::Result<(), awaken_provider_systemone::DecisionError>
+pub struct awaken_provider_systemone::DecisionUsage
+pub awaken_provider_systemone::DecisionUsage::input_tokens: u64
+pub awaken_provider_systemone::DecisionUsage::output_tokens: u64
+pub struct awaken_provider_systemone::NoulCriteria
+pub awaken_provider_systemone::NoulCriteria::when_false: alloc::string::String
+pub awaken_provider_systemone::NoulCriteria::when_true: alloc::string::String
+pub struct awaken_provider_systemone::SystemOneEndpointConfig
+pub awaken_provider_systemone::SystemOneEndpointConfig::base_url: alloc::string::String
+pub awaken_provider_systemone::SystemOneEndpointConfig::bearer_token: core::option::Option<alloc::string::String>
+impl awaken_provider_systemone::SystemOneEndpointConfig
+pub fn awaken_provider_systemone::SystemOneEndpointConfig::resolved_url(&self) -> alloc::string::String
+impl core::fmt::Debug for awaken_provider_systemone::SystemOneEndpointConfig
+pub fn awaken_provider_systemone::SystemOneEndpointConfig::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub struct awaken_provider_systemone::SystemOneHttpExecutor
+impl awaken_provider_systemone::SystemOneHttpExecutor
+pub fn awaken_provider_systemone::SystemOneHttpExecutor::new(awaken_provider_systemone::SystemOneEndpointConfig) -> core::result::Result<Self, awaken_provider_systemone::DecisionError>
+impl awaken_provider_systemone::DecisionExecutor for awaken_provider_systemone::SystemOneHttpExecutor
+pub fn awaken_provider_systemone::SystemOneHttpExecutor::decide<'life0, 'async_trait>(&'life0 self, awaken_provider_systemone::DecisionRequest, core::time::Duration) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<awaken_provider_systemone::DecisionResponse, awaken_provider_systemone::DecisionError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
+pub trait awaken_provider_systemone::DecisionExecutor: core::marker::Send + core::marker::Sync + core::fmt::Debug
+pub fn awaken_provider_systemone::DecisionExecutor::decide<'life0, 'async_trait>(&'life0 self, awaken_provider_systemone::DecisionRequest, core::time::Duration) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<awaken_provider_systemone::DecisionResponse, awaken_provider_systemone::DecisionError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
+impl awaken_provider_systemone::DecisionExecutor for awaken_provider_systemone::SystemOneHttpExecutor
+pub fn awaken_provider_systemone::SystemOneHttpExecutor::decide<'life0, 'async_trait>(&'life0 self, awaken_provider_systemone::DecisionRequest, core::time::Duration) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<awaken_provider_systemone::DecisionResponse, awaken_provider_systemone::DecisionError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait

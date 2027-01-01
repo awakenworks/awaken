@@ -39,11 +39,26 @@ fn coordinator_executable_serves_the_coordinator_role_usage() {
 
 #[test]
 fn coordinator_executable_refuses_a_missing_configuration_without_effects() {
-    let root = std::env::temp_dir().join(format!(
-        "awaken-coordinator-missing-config-{}",
+    struct CleanupDir(std::path::PathBuf);
+    impl Drop for CleanupDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system time after unix epoch")
+        .as_nanos();
+    let rand = std::hash::BuildHasher::hash_one(
+        &std::collections::hash_map::RandomState::new(),
+        (std::process::id(), nanos),
+    );
+    let root = CleanupDir(std::env::temp_dir().join(format!(
+        "awaken-coordinator-missing-config-{}-{nanos}-{rand:016x}",
         std::process::id()
-    ));
-    let missing = root.join("absent.toml");
+    )));
+    let missing = root.0.join("absent.toml");
     let output = coordinator()
         .args(["--config", missing.to_str().expect("utf-8 path")])
         .output()
@@ -51,5 +66,5 @@ fn coordinator_executable_refuses_a_missing_configuration_without_effects() {
     assert!(!output.status.success());
     let stderr = String::from_utf8(output.stderr).expect("utf-8 error");
     assert!(stderr.starts_with("awaken-coordinator: "), "{stderr}");
-    assert!(!root.exists(), "no data root was created");
+    assert!(!root.0.exists(), "no data root was created");
 }

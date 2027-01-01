@@ -829,6 +829,125 @@ fn classify_remote_identity(configured: &str, credential: &str) -> RemoteIdentit
     }
 }
 
+/// Raw HTTP response returned by [`InProcessWorkerTransport`] or
+/// [`send_worker_post_json`].
+#[derive(Debug, Clone)]
+pub struct WorkerHttpResponse {
+    pub status: reqwest::StatusCode,
+    pub body: Vec<u8>,
+}
+
+impl WorkerHttpResponse {
+    #[must_use]
+    pub fn text_lossy(&self) -> String {
+        String::from_utf8_lossy(&self.body).into_owned()
+    }
+
+    pub fn json<T: serde::de::DeserializeOwned>(&self) -> Result<T, serde_json::Error> {
+        serde_json::from_slice(&self.body)
+    }
+}
+
+/// Errors returned while preparing or sending a Worker-to-Coordinator POST
+/// request across either the in-process router bridge or network HTTP.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkerTransportError {
+    Authorize(String),
+    Encode(String),
+    Transport(String),
+}
+
+impl std::fmt::Display for WorkerTransportError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Authorize(message) | Self::Encode(message) | Self::Transport(message) => {
+                f.write_str(message)
+            }
+        }
+    }
+}
+
+impl std::error::Error for WorkerTransportError {}
+
+/// Optional in-process HTTP bridge for All-in-One co-located Workers.
+///
+/// Dispatches directly into the Coordinator's private `axum::Router` without
+/// loopback TCP sockets or HTTP/1.1 wire framing while still executing the
+/// exact same authentication middleware, body limits, routes, and JSON codecs
+/// as a distributed Worker.
+#[async_trait::async_trait]
+pub trait InProcessWorkerTransport: Send + Sync {
+    async fn send(
+        &self,
+        method: axum::http::Method,
+        path_and_query: String,
+        headers: axum::http::HeaderMap,
+        body: Vec<u8>,
+    ) -> Result<WorkerHttpResponse, String>;
+}
+
+/// Send an authenticated Worker JSON POST request through `in_process` when
+/// configured (All-in-One co-located Worker) or `reqwest::Client` otherwise
+/// (distributed Worker). Both paths apply the exact same
+/// [`WorkerRequestAuthorizer`] and header set.
+#[allow(clippy::too_many_arguments)]
+pub async fn send_worker_post_json<T: serde::Serialize + ?Sized>(
+    client: &reqwest::Client,
+    base_url: &str,
+    authorizer: Option<&dyn WorkerRequestAuthorizer>,
+    in_process: Option<&dyn InProcessWorkerTransport>,
+    path: &str,
+    worker_id: &str,
+    traceparent: Option<&str>,
+    body: &T,
+) -> Result<WorkerHttpResponse, WorkerTransportError> {
+    let mut builder = client.post(format!("{base_url}{path}"));
+    if let Some(traceparent) = traceparent {
+        builder = builder.header("traceparent", traceparent);
+    }
+    let builder = match authorizer {
+        Some(authorizer) => authorizer
+            .authorize("POST", path, worker_id, builder)
+            .map_err(WorkerTransportError::Authorize)?,
+        None => builder.header(WORKER_ID_HEADER, worker_id),
+    };
+    if let Some(in_process) = in_process {
+        let encoded = serde_json::to_vec(body)
+            .map_err(|error| WorkerTransportError::Encode(error.to_string()))?;
+        let built = builder
+            .header(axum::http::header::CONTENT_TYPE, "application/json")
+            .build()
+            .map_err(|error| WorkerTransportError::Transport(error.to_string()))?;
+        let mut headers = axum::http::HeaderMap::with_capacity(built.headers().len());
+        for (name, value) in built.headers() {
+            if let (Ok(name), Ok(value)) = (
+                axum::http::HeaderName::from_bytes(name.as_str().as_bytes()),
+                axum::http::HeaderValue::from_bytes(value.as_bytes()),
+            ) {
+                headers.append(name, value);
+            }
+        }
+        return in_process
+            .send(axum::http::Method::POST, path.to_owned(), headers, encoded)
+            .await
+            .map_err(WorkerTransportError::Transport);
+    }
+    let response = builder
+        .json(body)
+        .send()
+        .await
+        .map_err(|error| WorkerTransportError::Transport(error.to_string()))?;
+    let status = response.status();
+    let bytes = response
+        .bytes()
+        .await
+        .map_err(|error| WorkerTransportError::Transport(error.to_string()))?;
+    Ok(WorkerHttpResponse {
+        status,
+        body: bytes.to_vec(),
+    })
+}
+
 /// Client-side worker transport configuration. A managed composition injects a
 /// TLS-configured client and the identity bound to its WorkerLease; the same
 /// values are then used for dispatch, claimed commit, and ordinary commit calls.
@@ -839,6 +958,7 @@ pub struct WorkerUpstream {
     worker_id: String,
     worker_identity: Option<WorkerIdentity>,
     request_authorizer: Arc<dyn WorkerRequestAuthorizer>,
+    in_process: Option<Arc<dyn InProcessWorkerTransport>>,
 }
 
 impl WorkerUpstream {
@@ -885,6 +1005,7 @@ impl WorkerUpstream {
             request_authorizer: Arc::new(HeaderWorkerRequestAuthorizer),
             worker_id: "awaken-worker".to_string(),
             worker_identity: None,
+            in_process: None,
         }
     }
 
@@ -1017,6 +1138,42 @@ impl WorkerUpstream {
 
     pub fn request_authorizer(&self) -> Arc<dyn WorkerRequestAuthorizer> {
         self.request_authorizer.clone()
+    }
+
+    #[must_use]
+    pub fn with_in_process_transport(
+        mut self,
+        transport: Arc<dyn InProcessWorkerTransport>,
+    ) -> Self {
+        self.in_process = Some(transport);
+        self
+    }
+
+    #[must_use]
+    pub fn in_process_transport(&self) -> Option<Arc<dyn InProcessWorkerTransport>> {
+        self.in_process.clone()
+    }
+
+    /// Send an authenticated Worker JSON POST request to `path`, dispatching
+    /// through the configured in-process bridge when present or `reqwest`
+    /// otherwise.
+    pub async fn post_json<T: serde::Serialize + ?Sized>(
+        &self,
+        path: &str,
+        traceparent: Option<&str>,
+        body: &T,
+    ) -> Result<WorkerHttpResponse, WorkerTransportError> {
+        send_worker_post_json(
+            &self.client,
+            &self.base_url,
+            Some(self.request_authorizer.as_ref()),
+            self.in_process.as_deref(),
+            path,
+            &self.worker_id,
+            traceparent,
+            body,
+        )
+        .await
     }
 }
 

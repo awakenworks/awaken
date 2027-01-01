@@ -23,6 +23,7 @@ use awaken_scoped_migration::sqlite::SqliteMigrationRunner;
 use std::time::Duration;
 
 mod environment_count_stream;
+mod environment_phase_and_lease_idempotency;
 mod keyset_query_plans;
 mod normalization_concurrency;
 mod outbox_bootstrap;
@@ -1513,8 +1514,8 @@ async fn sqlite_original_history_converges_without_a_parallel_session_model() {
     .unwrap();
     assert_eq!(
         ledgers,
-        (31, 1),
-        "E1 includes the summary index after the existing additive tails"
+        (35, 1),
+        "E1 includes the summary, environment_phase, lease-renewal prune, and operational index tails after existing additive tails"
     );
     let retired_columns: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM pragma_table_info('managed_session') WHERE name IN ('agent_id','metadata_json','runtime_json')",
@@ -1629,7 +1630,7 @@ async fn postgres_original_history_converges_with_the_same_domain_effects() {
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert_eq!(ledgers, (30, 1), "E1");
+    assert_eq!(ledgers, (34, 1), "E1");
     let retired_columns: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM information_schema.columns \
          WHERE table_schema='t_session_original_upgrade' AND table_name='managed_session' \
@@ -1690,9 +1691,11 @@ async fn postgres_published_prefixes_converge_and_server_open_is_read_only() {
     let compacted = compacted_published_session_bundle().unwrap();
 
     // PGV1..PGV6 retain their published prefix inputs. The current tail adds
-    // the event-receipt kind, retained abort fence, privacy bit and catalog:
-    // exact history totals are now original 30 / compacted 28. E1 must still reject a missing or
-    // duplicate migration; PGV7 below still requires a read-only Server open.
+    // the event-receipt kind, retained abort fence, privacy bit, catalog,
+    // materialized environment_phase index, and operational lookup indexes:
+    // exact history totals are now original 34 / compacted 32. E1 must still
+    // reject a missing or duplicate migration; PGV7 below still requires a
+    // read-only Server open.
     for (rule, schema, source, tail, seed_root, expected_main_receipts) in [
         (
             "PGV1",
@@ -1700,20 +1703,20 @@ async fn postgres_published_prefixes_converge_and_server_open_is_read_only() {
             &original,
             1,
             false,
-            30_usize,
+            34_usize,
         ),
-        ("PGV2", "t_session_original_v9", &original, 9, false, 30),
-        ("PGV3", "t_session_original_v12", &original, 12, false, 30),
-        ("PGV4", "t_session_original_v13", &original, 13, true, 30),
+        ("PGV2", "t_session_original_v9", &original, 9, false, 34),
+        ("PGV3", "t_session_original_v12", &original, 12, false, 34),
+        ("PGV4", "t_session_original_v13", &original, 13, true, 34),
         (
             "PGV5",
             "t_session_original_v22_matrix",
             &original,
             22,
             true,
-            30,
+            34,
         ),
-        ("PGV6", "t_session_compacted_v20", &compacted, 20, true, 28),
+        ("PGV6", "t_session_compacted_v20", &compacted, 20, true, 32),
     ] {
         let _ = admin
             // SQL safety: fixture-owned identifiers are UUID/PID-derived or closed literals.
@@ -3622,7 +3625,13 @@ async fn legacy_columns_are_not_a_parallel_authority() {
         .collect::<Vec<_>>();
     assert_eq!(
         columns,
-        vec!["session_id", "scope_id", "revision", "aggregate_json"]
+        vec![
+            "session_id",
+            "scope_id",
+            "revision",
+            "aggregate_json",
+            "environment_phase",
+        ]
     );
 }
 

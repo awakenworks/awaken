@@ -14,7 +14,7 @@ pub fn org_admission_class(method: &Method, path: &str) -> Option<(OrgOperation,
         ["v1", "ag-ui"] | ["v1", "ag-ui", "agents", _] if method == Method::POST => {
             Some((OrgOperation::Create, "runs"))
         }
-        ["v1", "ag-ui", "threads", _, "messages"]
+        ["v1", "ag-ui", "threads", _, "messages" | "children"]
             if method == Method::GET || method == Method::HEAD =>
         {
             Some((OrgOperation::Read, "threads"))
@@ -41,11 +41,16 @@ mod tests {
             );
         }
         for method in [Method::GET, Method::HEAD] {
-            assert_eq!(
-                org_admission_class(&method, "/v1/ag-ui/threads/t_1/messages"),
-                Some((OrgOperation::Read, "threads")),
-                "S2"
-            );
+            for path in [
+                "/v1/ag-ui/threads/t_1/messages",
+                "/v1/ag-ui/threads/t_1/children",
+            ] {
+                assert_eq!(
+                    org_admission_class(&method, path),
+                    Some((OrgOperation::Read, "threads")),
+                    "S2 {path}"
+                );
+            }
         }
         assert_eq!(
             org_admission_class(&Method::DELETE, "/v1/ag-ui/threads/t_1/runs"),

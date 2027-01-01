@@ -186,22 +186,60 @@ pub(crate) enum SkillVersionWire {
     Ga(SkillVersion),
 }
 
-/// `DeletedSkill`.
+/// `DeletedSkill` (SDK `1.25.0+`, `?beta=true` and GA).
 #[derive(Debug, Clone, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct DeletedSkill {
+    pub id: String,
+    pub skill_id: String,
+    #[serde(rename = "type")]
+    pub kind: DeletedSkillObjectType,
+}
+
+/// Historical `SkillDeleteResponse` (legacy `anthropic-beta: skills-2025-10-02`, SDK `<=0.121.0`).
+///
+/// SDK: none — crate-private legacy capability-beta projection without `skill_id`.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct LegacyDeletedSkill {
     pub id: String,
     #[serde(rename = "type")]
     pub kind: DeletedSkillObjectType,
 }
 
-/// `DeletedSkillVersion`.
+/// SDK: none — crate-private untagged switch between legacy capability-beta and current deleted skill responses.
+#[derive(Debug, Clone, Serialize)]
+#[serde(untagged)]
+pub(crate) enum DeletedSkillWire {
+    Legacy(LegacyDeletedSkill),
+    Current(DeletedSkill),
+}
+
+/// `DeletedSkillVersion` (SDK `1.25.0+`, `?beta=true` and GA).
 #[derive(Debug, Clone, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct DeletedSkillVersion {
     pub id: String,
+    pub skill_version_id: String,
     #[serde(rename = "type")]
     pub kind: DeletedSkillVersionObjectType,
+}
+
+/// Historical `VersionDeleteResponse` (legacy `anthropic-beta: skills-2025-10-02`, SDK `<=0.121.0`).
+///
+/// SDK: none — crate-private legacy capability-beta projection without `skill_version_id`.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct LegacyDeletedSkillVersion {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub kind: DeletedSkillVersionObjectType,
+}
+
+/// SDK: none — crate-private untagged switch between legacy capability-beta and current deleted skill version responses.
+#[derive(Debug, Clone, Serialize)]
+#[serde(untagged)]
+pub(crate) enum DeletedSkillVersionWire {
+    Legacy(LegacyDeletedSkillVersion),
+    Current(DeletedSkillVersion),
 }
 
 #[cfg(test)]

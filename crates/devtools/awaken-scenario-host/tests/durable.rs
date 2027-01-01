@@ -73,8 +73,8 @@ async fn awaiting_run_survives_a_restart_and_resumes_from_the_durable_store() {
     // delivery is best-effort and cannot replace committed replay truth.
     // Decision rule: evaluate every labeled cause partition in this test; each matching rule
     // selects only its stated effect and preserves the authority constraint.
-    let dir = std::env::temp_dir().join(format!("awaken-durable-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let temp = tempfile::tempdir().expect("durable test temp dir");
+    let dir = temp.path().to_path_buf();
     let thread = "durable-1";
 
     // Both durable and ephemeral cases use the same Resources-complete Scenario
@@ -171,8 +171,6 @@ async fn awaiting_run_survives_a_restart_and_resumes_from_the_durable_store() {
         "the resumed run should label the client's result: {reply:?}"
     );
     assert!(reply.contains("\n42\n</untrusted_external_data>"));
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The in-memory host (no store dir) does NOT recover across a rebuild: a new host

@@ -44,7 +44,13 @@ pub(crate) fn console_source_inputs(workspace: &Path, metadata: &[u8]) -> Vec<Pa
     for name in ["package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml"] {
         inputs.insert(workspace.join(name));
     }
-    for name in ["docs/llms-app-starter.en.md", "docs/llms-app-starter.zh.md"] {
+    for name in [
+        "docs/llms-app-starter.en.md",
+        "docs/llms-app-starter.zh.md",
+        "docs/llms.txt",
+        "docs/protocols",
+        "docs/guides",
+    ] {
         let input = workspace.join(name);
         if input.try_exists().expect("inspect Console doc input") {
             inputs.insert(input);

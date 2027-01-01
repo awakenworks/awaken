@@ -6,7 +6,7 @@ import { text as uiText, useTranslationUpdates } from "../../i18n";
 import ApiProblemNotice from "../app/ApiProblemNotice";
 import { useRef, useState } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
-import { Button, Card } from "@awaken/ui";
+import { Button, Card } from "@awaken/ui/core";
 import { Link } from "react-router";
 import { api, ws, DEFAULT_ENVIRONMENT_ID } from "../../lib/api/client";
 import type { Session } from "../../lib/api/types";

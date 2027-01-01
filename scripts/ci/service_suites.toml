@@ -185,7 +185,7 @@ id = "postgres.ingress.dispatch"
 phase = "ingress"
 runner = "pg_test"
 args = '''
-cargo test -p awaken-dispatch --features test-support
+cargo test -p awaken-dispatch-store --features test-support
 '''
 
 # Scale qualification remains owned by the existing ingress target and this
@@ -197,7 +197,7 @@ id = "postgres.ingress.dispatch-claim-perf"
 phase = "ingress"
 runner = "pg_test"
 args = '''
-cargo test -p awaken-dispatch --features test-support
+cargo test -p awaken-dispatch-store --features test-support
 --test dispatch_claim_perf -- --ignored --test-threads=1 --nocapture
 '''
 
@@ -528,7 +528,7 @@ args = '''
 id = "postgres.parity.dispatch"
 phase = "backend_parity"
 args = '''
---locked -p awaken-dispatch --features test-support --test dispatch_queries postgres_exact_physical_execution_observations_use_the_original_store_clock
+--locked -p awaken-dispatch-store --features test-support --test dispatch_queries postgres_exact_physical_execution_observations_use_the_original_store_clock
 --require-case=postgres_exact_physical_execution_observations_use_the_original_store_clock
 -- --exact --test-threads=1
 '''
@@ -779,7 +779,7 @@ args = '''
 id = "reliability.quick.dispatch"
 phase = "quick"
 args = '''
--p awaken-dispatch --features test-support --test dispatch_conformance
+-p awaken-dispatch-store --features test-support --test dispatch_conformance
 memory_and_sqlite_refine_the_same_crash_recovery_history
 '''
 
@@ -824,17 +824,107 @@ args = '''
 [[reliability]]
 id = "reliability.fuzz.sse-chunks"
 phase = "tools"
-packages = ["awaken-agent-contract", "awaken-mcp-wire", "awaken-tool-contract"]
+packages = [
+  "awaken-agent-contract",
+  "awaken-ext-skills",
+  "awaken-git-smart-http",
+  "awaken-mcp-wire",
+  "awaken-protocol-ag-ui",
+  "awaken-protocol-ai-sdk",
+  "awaken-resource-application",
+  "awaken-tool-contract",
+  "awaken-tool-pattern",
+]
 
 [[reliability]]
 id = "reliability.fuzz.thread-commit-wire"
 phase = "tools"
-packages = ["awaken-agent-contract", "awaken-mcp-wire", "awaken-tool-contract"]
+packages = [
+  "awaken-agent-contract",
+  "awaken-ext-skills",
+  "awaken-git-smart-http",
+  "awaken-mcp-wire",
+  "awaken-protocol-ag-ui",
+  "awaken-protocol-ai-sdk",
+  "awaken-resource-application",
+  "awaken-tool-contract",
+  "awaken-tool-pattern",
+]
 
 [[reliability]]
 id = "reliability.fuzz.tool-batch-transitions"
 phase = "tools"
-packages = ["awaken-agent-contract", "awaken-mcp-wire", "awaken-tool-contract"]
+packages = [
+  "awaken-agent-contract",
+  "awaken-ext-skills",
+  "awaken-git-smart-http",
+  "awaken-mcp-wire",
+  "awaken-protocol-ag-ui",
+  "awaken-protocol-ai-sdk",
+  "awaken-resource-application",
+  "awaken-tool-contract",
+  "awaken-tool-pattern",
+]
+
+[[reliability]]
+id = "reliability.fuzz.git-pkt-line"
+phase = "tools"
+packages = [
+  "awaken-agent-contract",
+  "awaken-ext-skills",
+  "awaken-git-smart-http",
+  "awaken-mcp-wire",
+  "awaken-protocol-ag-ui",
+  "awaken-protocol-ai-sdk",
+  "awaken-resource-application",
+  "awaken-tool-contract",
+  "awaken-tool-pattern",
+]
+
+[[reliability]]
+id = "reliability.fuzz.skill-bundle-zip"
+phase = "tools"
+packages = [
+  "awaken-agent-contract",
+  "awaken-ext-skills",
+  "awaken-git-smart-http",
+  "awaken-mcp-wire",
+  "awaken-protocol-ag-ui",
+  "awaken-protocol-ai-sdk",
+  "awaken-resource-application",
+  "awaken-tool-contract",
+  "awaken-tool-pattern",
+]
+
+[[reliability]]
+id = "reliability.fuzz.tool-pattern"
+phase = "tools"
+packages = [
+  "awaken-agent-contract",
+  "awaken-ext-skills",
+  "awaken-git-smart-http",
+  "awaken-mcp-wire",
+  "awaken-protocol-ag-ui",
+  "awaken-protocol-ai-sdk",
+  "awaken-resource-application",
+  "awaken-tool-contract",
+  "awaken-tool-pattern",
+]
+
+[[reliability]]
+id = "reliability.fuzz.protocol-wire-requests"
+phase = "tools"
+packages = [
+  "awaken-agent-contract",
+  "awaken-ext-skills",
+  "awaken-git-smart-http",
+  "awaken-mcp-wire",
+  "awaken-protocol-ag-ui",
+  "awaken-protocol-ai-sdk",
+  "awaken-resource-application",
+  "awaken-tool-contract",
+  "awaken-tool-pattern",
+]
 
 [[reliability]]
 id = "reliability.miri.mcp-wire"
@@ -850,6 +940,21 @@ packages = ["awaken-mcp-wire"]
 id = "reliability.tsan.worker"
 phase = "tools"
 packages = ["awaken-worker"]
+
+[[reliability]]
+id = "reliability.tsan.mcp-wire"
+phase = "tools"
+packages = ["awaken-mcp-wire"]
+
+[[reliability]]
+id = "reliability.tsan.ext-mcp"
+phase = "tools"
+packages = ["awaken-ext-mcp"]
+
+[[reliability]]
+id = "reliability.tsan.ai-sdk"
+phase = "tools"
+packages = ["awaken-protocol-ai-sdk"]
 
 [[reliability]]
 id = "reliability.mutants.sse"

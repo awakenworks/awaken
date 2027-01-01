@@ -24,18 +24,19 @@ pub fn project_update(update: &SessionUpdate) -> Option<AcpProjectedEvent> {
                 message_id: chunk.message_id.clone(),
             })
         }
-        SessionUpdate::ToolCall(tool_call) => Some(AcpProjectedEvent::ToolCall {
-            id: tool_call.tool_call_id.0.to_string(),
-            name: tool_call.title.clone(),
-            // Carry the tool's raw arguments through the ACL (the model's request).
-            input: crate::exact_mcp_tool_arguments(
-                &tool_call.title,
-                &tool_call
-                    .raw_input
-                    .clone()
-                    .unwrap_or(serde_json::Value::Null),
-            ),
-        }),
+        SessionUpdate::ToolCall(tool_call) => {
+            let raw_input = tool_call
+                .raw_input
+                .as_ref()
+                .unwrap_or(&serde_json::Value::Null);
+            let (name, input) = crate::normalize_mcp_tool_call(&tool_call.title, raw_input);
+            Some(AcpProjectedEvent::ToolCall {
+                id: tool_call.tool_call_id.0.to_string(),
+                name,
+                // Carry the tool's raw arguments through the ACL (the model's request).
+                input,
+            })
+        }
         // A tool-call update surfaces the result once the call reaches a terminal
         // status. The external agent runs the tool in its own OS jail, so this text
         // is the only view we get — but it *is* a real fact, so it joins the neutral
@@ -179,6 +180,160 @@ mod tests {
             matches!(projected, AcpProjectedEvent::ToolCall { input, .. } if input["server"] == "different"),
             "a mismatched envelope must remain wrapped and fail closed"
         );
+    }
+
+    #[test]
+    fn structured_mcp_envelopes_normalize_exact_identities_and_fail_closed_on_drift() {
+        // Decision table for real_acp::project_update(ToolCall):
+        // | Rule | Title                              | rawInput shape                      | Projected (name, input)                                     |
+        // | E1   | MCP Tool resource_invoke_...       | PascalCase exact + Arguments        | (mcp__flow__resource_invoke_..., unwrapped Arguments)       |
+        // | E2   | resource_invoke_...                | PascalCase exact + omitted Args     | (mcp__flow__resource_invoke_..., {})                        |
+        // | E3   | MCP Tool ping                      | lowercase exact + arguments         | (mcp__flow__ping, unwrapped arguments)                      |
+        // | E4   | MCP Tool search                    | PascalCase punctuated/smuggled srv  | injective McpToolId encoding (never collides with "flow")   |
+        // | E5   | MCP Tool other / bash              | PascalCase mismatched title         | fail-closed: raw title + raw envelope                       |
+        // | E6   | MCP Tool foo                       | extra key / mixed case / bad field  | fail-closed: raw title + raw envelope                       |
+        // | E7   | mcp__other__foo / mcp.other.foo    | PascalCase ServerName="flow"        | fail-closed: explicit title + raw envelope                  |
+        let mut agy = ToolCall::new("call-agy", "MCP Tool resource_invoke_5cbfc74b5678a803");
+        agy.raw_input = Some(serde_json::json!({
+            "ServerName": "flow",
+            "ToolName": "resource_invoke_5cbfc74b5678a803",
+            "Arguments": {"workflow_id": "wf-1", "dry_run": false}
+        }));
+        assert_eq!(
+            project_update(&SessionUpdate::ToolCall(agy)),
+            Some(AcpProjectedEvent::ToolCall {
+                id: "call-agy".into(),
+                name: "mcp__flow__resource_invoke_5cbfc74b5678a803".into(),
+                input: serde_json::json!({"workflow_id": "wf-1", "dry_run": false}),
+            }),
+            "E1"
+        );
+
+        let mut bare_omitted = ToolCall::new("call-bare", "resource_invoke_5cbfc74b5678a803");
+        bare_omitted.raw_input = Some(serde_json::json!({
+            "ServerName": "flow",
+            "ToolName": "resource_invoke_5cbfc74b5678a803"
+        }));
+        assert_eq!(
+            project_update(&SessionUpdate::ToolCall(bare_omitted)),
+            Some(AcpProjectedEvent::ToolCall {
+                id: "call-bare".into(),
+                name: "mcp__flow__resource_invoke_5cbfc74b5678a803".into(),
+                input: serde_json::json!({}),
+            }),
+            "E2"
+        );
+
+        let mut lower = ToolCall::new("call-lower", "MCP Tool ping");
+        lower.raw_input = Some(serde_json::json!({
+            "server": "flow",
+            "tool": "ping",
+            "arguments": {"count": 1}
+        }));
+        assert_eq!(
+            project_update(&SessionUpdate::ToolCall(lower)),
+            Some(AcpProjectedEvent::ToolCall {
+                id: "call-lower".into(),
+                name: "mcp__flow__ping".into(),
+                input: serde_json::json!({"count": 1}),
+            }),
+            "E3"
+        );
+
+        let mut smuggled_sep = ToolCall::new("call-sep", "MCP Tool search");
+        smuggled_sep.raw_input = Some(serde_json::json!({
+            "ServerName": "flow__evil",
+            "ToolName": "search",
+            "Arguments": {"q": "test"}
+        }));
+        let Some(AcpProjectedEvent::ToolCall { name, input, .. }) =
+            project_update(&SessionUpdate::ToolCall(smuggled_sep))
+        else {
+            panic!("expected projected tool call");
+        };
+        let parsed = awaken_agent_contract::McpToolId::parse(&name).expect("valid canonical id");
+        assert!(
+            !parsed.is_served_by("flow"),
+            "E4 separator cannot spoof flow"
+        );
+        assert!(parsed.is_served_by("flow__evil"), "E4 exact encoded server");
+        assert_eq!(input, serde_json::json!({"q": "test"}));
+
+        let negative_cases = [
+            (
+                "E5 mismatched MCP Tool title",
+                "MCP Tool other",
+                serde_json::json!({"ServerName": "flow", "ToolName": "foo", "Arguments": {"a": 1}}),
+            ),
+            (
+                "E5 bash title",
+                "bash",
+                serde_json::json!({"ServerName": "flow", "ToolName": "foo", "Arguments": {"cmd": "id"}}),
+            ),
+            (
+                "E6 extra PascalCase key",
+                "MCP Tool foo",
+                serde_json::json!({"ServerName": "flow", "ToolName": "foo", "Arguments": {}, "extra": true}),
+            ),
+            (
+                "E6 extra lowercase key",
+                "MCP Tool foo",
+                serde_json::json!({"server": "flow", "tool": "foo", "arguments": {}, "extra": true}),
+            ),
+            (
+                "E6 mixed casing",
+                "MCP Tool foo",
+                serde_json::json!({"ServerName": "flow", "tool": "foo", "Arguments": {}}),
+            ),
+            (
+                "E6 empty server",
+                "MCP Tool foo",
+                serde_json::json!({"ServerName": "", "ToolName": "foo", "Arguments": {}}),
+            ),
+            (
+                "E6 whitespace server",
+                "MCP Tool foo",
+                serde_json::json!({"ServerName": "   ", "ToolName": "foo", "Arguments": {}}),
+            ),
+            (
+                "E6 control char server",
+                "MCP Tool foo",
+                serde_json::json!({"ServerName": "flow\n", "ToolName": "foo", "Arguments": {}}),
+            ),
+            (
+                "E6 non-string server",
+                "MCP Tool foo",
+                serde_json::json!({"ServerName": 7, "ToolName": "foo", "Arguments": {}}),
+            ),
+            (
+                "E7 conflicting explicit underscore title",
+                "mcp__other__foo",
+                serde_json::json!({"ServerName": "flow", "ToolName": "foo", "Arguments": {"a": 1}}),
+            ),
+            (
+                "E7 conflicting explicit dotted title",
+                "mcp.other.foo",
+                serde_json::json!({"ServerName": "flow", "ToolName": "foo", "Arguments": {"a": 1}}),
+            ),
+            (
+                "E7 malformed explicit mcp title",
+                "mcp__malformed",
+                serde_json::json!({"ServerName": "flow", "ToolName": "foo", "Arguments": {"a": 1}}),
+            ),
+        ];
+        for (label, title, raw_input) in negative_cases {
+            let mut call = ToolCall::new("call-neg", title);
+            call.raw_input = Some(raw_input.clone());
+            assert_eq!(
+                project_update(&SessionUpdate::ToolCall(call)),
+                Some(AcpProjectedEvent::ToolCall {
+                    id: "call-neg".into(),
+                    name: title.into(),
+                    input: raw_input,
+                }),
+                "{label}"
+            );
+        }
     }
 
     #[test]

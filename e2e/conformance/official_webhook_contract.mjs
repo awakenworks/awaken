@@ -6,12 +6,14 @@ const KEY = `whsec_${KEY_BYTES.toString('base64')}`;
 const EVENT_CASES = [{
   type: 'session.thread_idled',
   id: 'session_1',
+  session_id: 'session_1',
   session_thread_id: 'thread_1',
   organization_id: 'org_1',
   workspace_id: 'workspace_1',
 }, {
   type: 'deployment_run.succeeded',
   id: 'drun_1',
+  deployment_run_id: 'drun_1',
   organization_id: 'org_1',
   workspace_id: 'workspace_1',
 }];

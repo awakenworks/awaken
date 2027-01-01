@@ -114,7 +114,8 @@ async function waitUntilCommitIsBlocked(timeoutMs = 5_000): Promise<void> {
     const active = Number(
       sql(
         "SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() " +
-          "AND state='active' AND query LIKE 'INSERT INTO runtime_commit%'",
+          "AND state='active' AND query LIKE '%INSERT INTO runtime_commit%' " +
+          "AND pid <> pg_backend_pid()",
       ),
     );
     if (active >= 1) return;
@@ -174,7 +175,6 @@ async function main(): Promise<void> {
   try {
     await waitForPort(PORT);
     await registerReadyWorker(OWNER_A);
-    await registerReadyWorker(OWNER_B);
     const submitted = await post(`/v1/durable/threads/${THREAD}/submit_background`, {
       text: 'prove the commit epoch guard',
     });
@@ -185,6 +185,11 @@ async function main(): Promise<void> {
     const first = firstClaim.json?.claimed;
     assert.ok(first, 'worker A claimed the Postgres dispatch');
     const runId = first.lease.run_id as string;
+
+    // Register OWNER_B only after OWNER_A holds the initial claim so
+    // LeastLoadedPolicy's HRW tie-breaker over equal-load workers cannot route
+    // the initial placement to OWNER_B before the commit-guard phase starts.
+    await registerReadyWorker(OWNER_B);
 
     // A keeps authority for its issued claim but is not eligible for a new
     // placement. A live not-ready heartbeat lets the later stale-epoch request

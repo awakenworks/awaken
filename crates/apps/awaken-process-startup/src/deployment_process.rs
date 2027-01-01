@@ -92,61 +92,26 @@ pub(super) async fn prepare_runtime_process_with_coordinator_services_and_instal
         config::OperatingMode::Server => PostgresSchemaMode::Verify,
     };
     let storage = deployment.runtime.coordinator_storage();
-    let injected_object_agent = coordinator_services.agent_persistence.take();
     let injected_external_agent = coordinator_services.external_agent_persistence.take();
     let mut injected_worker_directory = coordinator_services.worker_directory.take();
     let injected_captured_content = coordinator_services.captured_content.take();
 
-    let agent_sources = usize::from(injected_object_agent.is_some())
-        + usize::from(injected_external_agent.is_some())
-        + usize::from(deployment.agent_object_storage.is_some());
-    if agent_sources > 1 {
-        return Err(
-            "select at most one of external_agent_persistence, agent_persistence, or agent_object_storage"
-                .into(),
-        );
-    }
-
-    let external_agent: Option<awaken_coordinator::ExternalAgentPersistence> = match (
-        injected_external_agent,
-        injected_object_agent,
-        &deployment.agent_object_storage,
-    ) {
-        (Some(mut external), None, None) => {
-            if let Some(worker_dir) = injected_worker_directory.take() {
-                if external.worker_directory.is_some() {
-                    return Err(
+    let external_agent: Option<awaken_coordinator::ExternalAgentPersistence> =
+        match injected_external_agent {
+            Some(mut external) => {
+                if let Some(worker_dir) = injected_worker_directory.take() {
+                    if external.worker_directory.is_some() {
+                        return Err(
                             "select either ExternalAgentPersistence::worker_directory or CoordinatorServiceAdapters::worker_directory"
                                 .into(),
                         );
+                    }
+                    external.worker_directory = Some(worker_dir);
                 }
-                external.worker_directory = Some(worker_dir);
+                Some(external)
             }
-            Some(external)
-        }
-        (None, Some(agent), None) => {
-            let mut external = awaken_coordinator::ExternalAgentPersistence::from(agent);
-            if let Some(worker_dir) = injected_worker_directory.take() {
-                external.worker_directory = Some(worker_dir);
-            }
-            Some(external)
-        }
-        (None, None, Some(config)) => {
-            let agent = awaken_coordinator::object_agent_persistence(
-                config
-                    .open(clock.clone())
-                    .map_err(|error| error.to_string())?,
-                &config.default_scope,
-            )?;
-            let mut external = awaken_coordinator::ExternalAgentPersistence::from(agent);
-            if let Some(worker_dir) = injected_worker_directory.take() {
-                external.worker_directory = Some(worker_dir);
-            }
-            Some(external)
-        }
-        (None, None, None) => None,
-        _ => unreachable!("validated at most one Agent persistence source above"),
-    };
+            None => None,
+        };
 
     let persistence = if let Some(external) = &external_agent {
         awaken_coordinator::open_external_coordinator_persistence(

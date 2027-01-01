@@ -35,11 +35,44 @@ pub(crate) use authority::WorkerAuthorityProof;
 pub(crate) use authority::authority_proof_started;
 
 const SESSION_REALIZATION_LEASE_TTL_MS: u64 = 20_000;
+/// Active Session realization renewal horizon on a registered Worker.
+/// Extending the renewal horizon from 20s (6.67s renewal cadence) to 60s
+/// (20s renewal cadence) cuts steady-state renewal RPCs and root-CAS commits
+/// by 3x while preserving Worker Registry revocation (`WORKER_REVOCATION_BUDGET`)
+/// and immediate epoch-fenced failover (`reassign_existing_lease`).
+const SESSION_REALIZATION_RENEWAL_TTL_MS: u64 = 60_000;
 // Session roots queue ordinary terminal release as well as restart recovery.
 // Keep that work prompt in the one single-flight reconciliation lane.
 const SESSION_TERMINAL_RECONCILIATION_PERIOD: std::time::Duration =
     std::time::Duration::from_secs(1);
+const SESSION_TERMINAL_RECONCILIATION_MAX_BACKOFF: std::time::Duration =
+    std::time::Duration::from_secs(60);
 pub(crate) const WORKER_REVOCATION_BUDGET: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Bounded exponential backoff for failing cold terminal-cleanup sweeps.
+///
+/// Decision table (unit tests in `lifecycle::tests`):
+/// | Rule | consecutive_failures | Delay |
+/// | B1 | 0 (healthy / idle) | `base` (1s) |
+/// | B2 | 1..=5 | `min(base * 2^k, max)` (2s, 4s, 8s, 16s, 32s) |
+/// | B3 | >= 6 (incl. u32::MAX) | `max` (60s, saturating) |
+pub(crate) fn next_cold_cleanup_delay(
+    base: std::time::Duration,
+    max: std::time::Duration,
+    consecutive_failures: u32,
+) -> std::time::Duration {
+    if consecutive_failures == 0 {
+        return base.min(max);
+    }
+    let shift = consecutive_failures.min(20);
+    let factor = 1u32.checked_shl(shift).unwrap_or(u32::MAX);
+    base.saturating_mul(factor).min(max)
+}
+
+/// Timing policy for steady-state Session realization lease renewals.
+fn session_realization_renewal_timing() -> AuthorityLeaseTiming {
+    AuthorityLeaseTiming::from_ttl_ms(SESSION_REALIZATION_RENEWAL_TTL_MS)
+}
 
 /// Keep a cold cleanup claim inside the already-observed Worker Registry lease.
 /// Heartbeats renew at one third of that lease, so half leaves a full renewal
@@ -880,7 +913,7 @@ async fn supervise_session_realization_reconciliation<Renewal, RenewalFuture, Co
     Renewal: FnMut() -> RenewalFuture,
     RenewalFuture: std::future::Future<Output = ()>,
     Cold: FnMut() -> ColdFuture,
-    ColdFuture: std::future::Future<Output = ()>,
+    ColdFuture: std::future::Future<Output = bool>,
 {
     let renewals = async move {
         let mut interval = tokio::time::interval(renewal_period);
@@ -893,12 +926,33 @@ async fn supervise_session_realization_reconciliation<Renewal, RenewalFuture, Co
     let cold_recovery = async move {
         let mut interval = tokio::time::interval_at(mono::now() + cold_period, cold_period);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut consecutive_failures: u32 = 0;
         loop {
-            interval.tick().await;
+            if consecutive_failures == 0 {
+                interval.tick().await;
+            } else {
+                let delay = next_cold_cleanup_delay(
+                    cold_period,
+                    SESSION_TERMINAL_RECONCILIATION_MAX_BACKOFF,
+                    consecutive_failures,
+                );
+                tokio::time::sleep(delay).await;
+            }
             // Await the complete durable recovery effect. A missed poll is
             // skipped instead of cancelling this future or overlapping it with
-            // another claim-next drive.
-            cold().await;
+            // another claim-next drive. Consecutive failures back off
+            // exponentially up to 60s so a permanently blocked Session (e.g., an
+            // externally evicted Pod with a retained PVC) cannot livelock the
+            // Worker at 1 req/s.
+            if cold().await {
+                if consecutive_failures > 0 {
+                    consecutive_failures = 0;
+                    interval = tokio::time::interval_at(mono::now() + cold_period, cold_period);
+                    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                }
+            } else {
+                consecutive_failures = consecutive_failures.saturating_add(1);
+            }
         }
     };
     tokio::join!(renewals, cold_recovery);
@@ -935,7 +989,7 @@ pub(crate) fn spawn_session_realization_reconciliation(
     registry_timing: AuthorityLeaseTiming,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let timing = AuthorityLeaseTiming::from_ttl_ms(SESSION_REALIZATION_LEASE_TTL_MS);
+        let timing = session_realization_renewal_timing();
         let cold_lease_ttl_ms = cold_cleanup_lease_ttl_ms(registry_timing);
         let renewal_lifecycle = lifecycle.clone();
         let cold_lifecycle = lifecycle;
@@ -979,7 +1033,7 @@ pub(crate) fn spawn_session_realization_reconciliation(
                     let Some(cleanup_target) =
                         session_realization_claim_target(&lifecycle, cold_lease_ttl_ms)
                     else {
-                        return;
+                        return true;
                     };
                     if let Err(error) = lifecycle
                         .roles
@@ -990,7 +1044,9 @@ pub(crate) fn spawn_session_realization_reconciliation(
                         eprintln!(
                             "cold Session terminal cleanup recovery remained pending; Worker reconciliation continues: {error}"
                         );
+                        return false;
                     }
+                    true
                 }
             },
         )
@@ -2457,6 +2513,7 @@ mod tests {
                             2 => caught_up.notify_one(),
                             _ => {}
                         }
+                        true
                     }
                 }
             },
@@ -2485,6 +2542,137 @@ mod tests {
         assert!(cold_completed.load(Ordering::SeqCst), "R3/E4");
         assert_eq!(renewal_calls.load(Ordering::SeqCst), 4, "R3/E3");
         assert_eq!(cold_calls.load(Ordering::SeqCst), 2, "R3/E3");
+        task.abort();
+    }
+
+    #[test]
+    fn session_realization_renewal_timing_reduces_cadence_while_preserving_cold_cleanup_cap() {
+        // Boundary Value Analysis: steady-state realization renewal uses a 60s
+        // TTL (20s renewal interval — 3x reduction vs legacy 6.67s cadence)
+        // while cold cleanup retains its 20s cap inside the Registry window.
+        let timing = super::session_realization_renewal_timing();
+        assert_eq!(timing.lease_ttl(), std::time::Duration::from_secs(60));
+        assert_eq!(timing.renew_interval(), std::time::Duration::from_secs(20));
+        assert_eq!(timing.proof_window(), std::time::Duration::from_secs(40));
+        assert_eq!(
+            cold_cleanup_lease_ttl_ms(
+                awaken_lease_contract::authority::AuthorityLeaseTiming::from_ttl_ms(60_000)
+            ),
+            20_000
+        );
+    }
+
+    #[test]
+    fn cold_cleanup_backoff_decision_table_caps_without_overflow() {
+        use std::time::Duration;
+        let base = Duration::from_secs(1);
+        let max = Duration::from_secs(60);
+        // B1: healthy/idle keeps 1s prompt period
+        assert_eq!(
+            super::next_cold_cleanup_delay(base, max, 0),
+            Duration::from_secs(1),
+            "B1"
+        );
+        // B2: exponential doubling 2s, 4s, 8s, 16s, 32s
+        assert_eq!(
+            super::next_cold_cleanup_delay(base, max, 1),
+            Duration::from_secs(2),
+            "B2-1"
+        );
+        assert_eq!(
+            super::next_cold_cleanup_delay(base, max, 2),
+            Duration::from_secs(4),
+            "B2-2"
+        );
+        assert_eq!(
+            super::next_cold_cleanup_delay(base, max, 3),
+            Duration::from_secs(8),
+            "B2-3"
+        );
+        assert_eq!(
+            super::next_cold_cleanup_delay(base, max, 4),
+            Duration::from_secs(16),
+            "B2-4"
+        );
+        assert_eq!(
+            super::next_cold_cleanup_delay(base, max, 5),
+            Duration::from_secs(32),
+            "B2-5"
+        );
+        // B3: capped at 60s and never overflows u32::MAX
+        assert_eq!(
+            super::next_cold_cleanup_delay(base, max, 6),
+            Duration::from_secs(60),
+            "B3-6"
+        );
+        assert_eq!(
+            super::next_cold_cleanup_delay(base, max, 32),
+            Duration::from_secs(60),
+            "B3-32"
+        );
+        assert_eq!(
+            super::next_cold_cleanup_delay(base, max, u32::MAX),
+            Duration::from_secs(60),
+            "B3-max"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cold_cleanup_supervisor_backs_off_on_failures_and_resets_on_recovery() {
+        use std::time::Duration;
+        let base = Duration::from_secs(1);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let timestamps = Arc::new(std::sync::Mutex::new(Vec::<Duration>::new()));
+        let start = tokio::time::Instant::now();
+        let done = Arc::new(tokio::sync::Notify::new());
+
+        let task = tokio::spawn(supervise_session_realization_reconciliation(
+            Duration::from_secs(3600),
+            base,
+            || async {},
+            {
+                let calls = calls.clone();
+                let timestamps = timestamps.clone();
+                let done = done.clone();
+                move || {
+                    let calls = calls.clone();
+                    let timestamps = timestamps.clone();
+                    let done = done.clone();
+                    async move {
+                        let idx = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                        timestamps.lock().unwrap().push(start.elapsed());
+                        match idx {
+                            1 | 2 => false, // fail twice -> backoff 2s then 4s
+                            3 => true,      // recover -> reset to 1s
+                            4 => {
+                                done.notify_one();
+                                true
+                            }
+                            _ => true,
+                        }
+                    }
+                }
+            },
+        ));
+
+        // Yield once so the spawned supervisor registers its initial timer at t=0.
+        // Call 1 at t=1s (fail -> sleep 2s)
+        // Call 2 at t=3s (fail -> sleep 4s)
+        // Call 3 at t=7s (succeed -> reset to 1s)
+        // Call 4 at t=8s
+        tokio::task::yield_now().await;
+        done.notified().await;
+        let ts = timestamps.lock().unwrap().clone();
+        assert_eq!(
+            &ts[..4],
+            &[
+                Duration::from_secs(1),
+                Duration::from_secs(3),
+                Duration::from_secs(7),
+                Duration::from_secs(8),
+            ],
+            "expected 1s -> +2s -> +4s -> reset +1s cadence, got {ts:?}"
+        );
         task.abort();
     }
 }

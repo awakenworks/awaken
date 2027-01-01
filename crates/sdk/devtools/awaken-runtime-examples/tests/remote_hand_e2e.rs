@@ -273,11 +273,31 @@ async fn brain_runs_its_tool_on_an_in_process_hand() {
 async fn brain_runs_its_tool_on_a_unix_socket_hand() {
     // Same placement rule as the in-process topology: changing only the channel
     // to Unix must preserve remote execution and the committed Hand result.
+    struct CleanupFile(std::path::PathBuf);
+    impl Drop for CleanupFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
     let ran = Arc::new(AtomicUsize::new(0));
-    let path = std::env::temp_dir()
-        .join(format!("awaken-relay-e2e-{}.sock", std::process::id()))
-        .to_string_lossy()
-        .to_string();
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let rand = std::hash::BuildHasher::hash_one(
+        &std::collections::hash_map::RandomState::new(),
+        (pid, nanos),
+    );
+    let sock_root = if cfg!(unix) && std::path::Path::new("/tmp").is_dir() {
+        std::path::PathBuf::from("/tmp")
+    } else {
+        std::env::temp_dir()
+    };
+    let sock_path = sock_root.join(format!("aw-rh-{pid}-{:08x}.sock", rand as u32));
+    let _cleanup = CleanupFile(sock_path.clone());
+    let path = sock_path.to_string_lossy().to_string();
 
     // Hand: bind a Unix listener from a ConnectionPlan, accept, serve.
     let listen_plan = ConnectionPlan::unix_listen(&path);
@@ -314,5 +334,4 @@ async fn brain_runs_its_tool_on_a_unix_socket_hand() {
     );
 
     hand.abort();
-    let _ = std::fs::remove_file(&path);
 }

@@ -23,6 +23,7 @@ mod source_admission;
 mod unattempted_owner_recovery;
 mod worker_affinity;
 mod worker_retirement;
+mod zombie_terminal_renewal;
 use awaken_session_contract::LifecycleOutbox as _;
 use awaken_session_execution_contract::{
     SessionRealizationControl, SessionResourceMaterializationControl, SessionTerminalCleanupQueue,

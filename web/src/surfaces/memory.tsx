@@ -3,7 +3,7 @@
 import { text as uiText, useTranslationUpdates } from "../i18n";
 import ApiProblemNotice from "../components/app/ApiProblemNotice";
 import { Plus } from "@awaken/ui/icons";
-import { Button, Card, SegmentedControl as Segmented } from "@awaken/ui";
+import { Button, Card, SegmentedControl as Segmented } from "@awaken/ui/core";
 // Workspace · Memory stores: persistent memory that survives
 // across sessions (Managed Agents `/v1/memory_stores`). A session mounts one
 // via a `resources[]` entry.
@@ -104,7 +104,7 @@ function MemoryWorkspace() {
               <tr key={s.id}>
                 <td data-label={uiText("Memory store")}><strong>{entityDisplayName(s.name, identifierLabel(s.id))}</strong><TechnicalId value={s.id} /></td>
                 <td data-label={uiText("Description")} className="mut">{s.description ?? "—"}</td>
-                <td className="responsive-table-actions" style={{ textAlign: "right" }}>
+                <td className="responsive-table-actions" style={{ textAlign: "end" }}>
                   <div className="row" style={{ justifyContent: "flex-end" }}>
                     <Button variant="ghost" style={{ height: 22 }} onClick={() => selectStore(s.id)}>
                       {uiText("Open")}

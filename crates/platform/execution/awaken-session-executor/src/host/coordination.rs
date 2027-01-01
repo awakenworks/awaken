@@ -107,7 +107,7 @@ mod tests {
 
         let clock = Arc::new(awaken_lease_testkit::ManualClock::new(0));
         let dispatch = Arc::new(
-            awaken_dispatch::open_sqlite_dispatch_store_in_memory(clock)
+            awaken_dispatch_store::open_sqlite_dispatch_store_in_memory(clock)
                 .await
                 .expect("R2 original dispatch owner"),
         );
@@ -504,7 +504,7 @@ mod tests {
             );
             let clock = std::sync::Arc::new(awaken_lease_testkit::ManualClock::new(0));
             let dispatch = Arc::new(
-                awaken_dispatch::open_sqlite_dispatch_store_in_memory(clock.clone())
+                awaken_dispatch_store::open_sqlite_dispatch_store_in_memory(clock.clone())
                     .await
                     .expect("coordinated Resource dispatch store"),
             );

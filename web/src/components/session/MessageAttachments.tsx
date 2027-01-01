@@ -1,7 +1,7 @@
 // @formal surface requirement=resource.files.resource_lifecycle
 // @formal reason: Message attachments project the committed message content, not current inputs.
 import { useState } from "react";
-import { Button } from "@awaken/ui";
+import { Button } from "@awaken/ui/core";
 import { useQuery } from "@tanstack/react-query";
 import { fileMetadataQuery } from "../../lib/api/client";
 import type { ContentBlock } from "../../lib/api/types";

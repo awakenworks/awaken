@@ -462,6 +462,41 @@ mod boundary_regressions {
             compiled.client_tools[0].input_schema["x-future"],
             json!({"kept":true})
         );
+
+        // SDK 1.19.0 custom tool permission_policy + SDK 1.21.0 open-object input_schema.
+        let with_policy: AgentTool = serde_json::from_value(json!({
+            "type": "custom",
+            "name": "lookup",
+            "description": "lookup",
+            "input_schema": {"properties": {"q": {"type": "string"}}},
+            "permission_policy": {"type": "auto"}
+        }))
+        .unwrap();
+        let serialized = serde_json::to_value(&with_policy).unwrap();
+        assert_eq!(serialized["input_schema"]["type"], "object");
+        assert_eq!(serialized["permission_policy"], json!({"type": "auto"}));
+
+        let with_null_policy: AgentTool = serde_json::from_value(json!({
+            "type": "custom",
+            "name": "lookup",
+            "description": "lookup",
+            "input_schema": {"managed_witness_key": {"type": "string"}},
+            "permission_policy": null
+        }))
+        .unwrap();
+        let serialized_null = serde_json::to_value(&with_null_policy).unwrap();
+        assert!(serialized_null.get("permission_policy").is_none());
+        assert_eq!(serialized_null["input_schema"]["type"], "object");
+        assert!(
+            serde_json::from_value::<AgentTool>(json!({
+                "type": "custom",
+                "name": "lookup",
+                "description": "lookup",
+                "input_schema": {"type": "string"}
+            }))
+            .is_err(),
+            "explicit non-object JSON schema type stays rejected"
+        );
     }
 
     #[test]

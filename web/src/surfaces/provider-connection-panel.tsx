@@ -4,7 +4,7 @@
 import { text as uiText, textForLocale, useTranslationUpdates, RichText as UiText } from "../i18n";
 import ApiProblemNotice from "../components/app/ApiProblemNotice";
 import { Check, ExternalLink } from "@awaken/ui/icons";
-import { InlineNotice, Button } from "@awaken/ui";
+import { Button, InlineNotice } from "@awaken/ui/core";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
 import { SecretField, SelectField, TextField } from "../components/ui";

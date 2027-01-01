@@ -120,6 +120,7 @@ async fn failed_terminal_times_survive_archive_and_cold_reconstruction() {
                         awaken_agent_contract::agent::run::Failure::Inference {
                             code: "dispatch_resolution_failed".into(),
                             message: "stream ended without exit status".into(),
+                            retry_after_secs: None,
                         },
                     )),
                 ));

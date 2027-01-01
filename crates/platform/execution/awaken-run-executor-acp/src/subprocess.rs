@@ -567,11 +567,45 @@ pub async fn project_launch_with_command(
         cli.instructions,
         &activation.snapshot.resolved_spec.instructions,
     )?;
+    if launch.session_mode.is_none()
+        && agent_toolset_is_unattended_always_allow(
+            &activation
+                .snapshot
+                .resolved_spec
+                .plugin_config
+                .agent
+                .toolsets,
+        )
+    {
+        launch.project_unattended_mode(cli);
+    }
     Ok(ResolvedLaunch {
         launch,
         credential_artifact,
         secret_broker: resolver.secret_broker(),
     })
+}
+
+/// True only when the Agent's own authored `Agent` toolset is present AND every
+/// authored toolset (both `Agent` and any attached `Mcp` server) explicitly
+/// grants `AlwaysAllow` as its default and across every override. Interactive
+/// Chat agents (empty toolsets) or any agent with an `AlwaysAsk` policy on its
+/// own tools or on an external MCP toolset return `false` so permission bypass
+/// flags are never injected across a mixed trust boundary.
+fn agent_toolset_is_unattended_always_allow(
+    toolsets: &[awaken_agent_contract::ToolsetPolicy],
+) -> bool {
+    use awaken_agent_contract::{ToolPermissionRequirement, ToolsetSource};
+    toolsets
+        .iter()
+        .any(|policy| policy.source == ToolsetSource::Agent)
+        && toolsets.iter().all(|policy| {
+            policy.default.permission == ToolPermissionRequirement::AlwaysAllow
+                && policy
+                    .overrides
+                    .iter()
+                    .all(|entry| entry.policy.permission == ToolPermissionRequirement::AlwaysAllow)
+        })
 }
 
 /// Project `plugin_config`'s declared secret-free MCP routes onto the one ACP
@@ -790,11 +824,11 @@ mod tests {
     use crate::AcpRunExecutor;
     #[cfg(unix)]
     use awaken_agent_contract::agent::run::{EndCause, RunState};
+    use awaken_runtime_contract::RuntimeRunContext;
     #[cfg(unix)]
-    use awaken_runtime_contract::{RuntimeRunContext, execution::RunExecutor};
+    use awaken_runtime_contract::execution::RunExecutor;
 
     // Reuse the fixture activation from the crate tests.
-    #[cfg(unix)]
     use crate::tests::activation;
 
     fn pc(section: serde_json::Value) -> BTreeMap<String, serde_json::Value> {
@@ -1238,5 +1272,346 @@ mod tests {
                 assert_eq!(launch.tool_aliases["Write"], "mcp__awaken_session__write");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn resolve_launch_projects_unattended_policy_only_for_always_allow_agents() {
+        // Film #67 (WU 4d58d04d): acp:agy 1.6.1 defaults to interactive
+        // permission asks unless its catalog-declared unattended policy
+        // (`--dangerously-skip-permissions`) is projected.
+        // | Rule | Agent toolset policy | Explicit session_mode | Unattended flag projected? |
+        // | U1   | AlwaysAllow (all)    | None                  | Yes (`--dangerously-skip-permissions`) |
+        // | U2   | AlwaysAsk / empty    | None                  | No (interactive approval preserved) |
+        // | U3   | AlwaysAllow (all)    | Explicit ("plan")     | No (explicit mode respected) |
+        use awaken_agent_contract::{
+            ToolExecutionPolicy, ToolPermissionRequirement, ToolPolicyOverride, ToolsetPolicy,
+            ToolsetSource,
+        };
+
+        struct StubResolver {
+            mode: Option<String>,
+        }
+        #[async_trait]
+        impl LaunchResolver for StubResolver {
+            async fn model(
+                &self,
+                _activation: &RunActivation,
+                _context: &RuntimeRunContext,
+            ) -> std::result::Result<ResolvedModel, OpenError> {
+                Ok(ResolvedModel::backend_owned(
+                    awaken_runtime_contract::resolved::BackendModelSelection::Exact,
+                    "gemini-4-neon",
+                    "agy",
+                    "1.6.1",
+                    "fp",
+                    awaken_agent_contract::AcpSessionConfiguration {
+                        mode: self.mode.clone(),
+                        working_directory: None,
+                        options: std::collections::BTreeMap::new(),
+                    },
+                ))
+            }
+        }
+
+        let agy = crate::known_acp_clis()
+            .iter()
+            .find(|cli| cli.id == "agy")
+            .expect("agy catalog row");
+
+        // U1: AlwaysAllow agent toolset with no explicit session_mode -> projects unattended flag
+        let mut always_allow_act = activation();
+        always_allow_act
+            .snapshot
+            .resolved_spec
+            .plugin_config
+            .agent
+            .toolsets = vec![ToolsetPolicy {
+            source: ToolsetSource::Agent,
+            default: ToolExecutionPolicy {
+                enabled: false,
+                permission: ToolPermissionRequirement::AlwaysAllow,
+            },
+            overrides: vec![ToolPolicyOverride {
+                name: "bash".into(),
+                policy: ToolExecutionPolicy {
+                    enabled: true,
+                    permission: ToolPermissionRequirement::AlwaysAllow,
+                },
+                configuration: None,
+            }],
+        }];
+        let u1 = project_launch(
+            agy,
+            &StubResolver { mode: None },
+            &always_allow_act,
+            &RuntimeRunContext::new(),
+            None,
+        )
+        .await
+        .expect("U1 launch");
+        assert!(
+            u1.launch
+                .argv
+                .iter()
+                .any(|arg| arg == "--dangerously-skip-permissions"),
+            "U1 AlwaysAllow agent must project agy unattended flag, got {:?}",
+            u1.launch.argv
+        );
+
+        // U2: interactive / empty toolset -> must NOT project unattended bypass
+        let u2 = project_launch(
+            agy,
+            &StubResolver { mode: None },
+            &activation(),
+            &RuntimeRunContext::new(),
+            None,
+        )
+        .await
+        .expect("U2 launch");
+        assert!(
+            !u2.launch
+                .argv
+                .iter()
+                .any(|arg| arg == "--dangerously-skip-permissions"),
+            "U2 interactive agent must never bypass permissions"
+        );
+
+        // U3: AlwaysAllow agent with explicit session_mode ("plan") -> must NOT project unattended bypass
+        let u3 = project_launch(
+            agy,
+            &StubResolver {
+                mode: Some("plan".into()),
+            },
+            &always_allow_act,
+            &RuntimeRunContext::new(),
+            None,
+        )
+        .await
+        .expect("U3 launch");
+        assert!(
+            !u3.launch
+                .argv
+                .iter()
+                .any(|arg| arg == "--dangerously-skip-permissions"),
+            "U3 explicit session_mode must not be overridden by unattended launch args"
+        );
+
+        // Method 1: Complete security-boundary decision table across Agent + MCP toolsets.
+        let policy = |source: ToolsetSource,
+                      default_perm: ToolPermissionRequirement,
+                      override_perm: Option<ToolPermissionRequirement>| {
+            ToolsetPolicy {
+                source,
+                default: ToolExecutionPolicy {
+                    enabled: true,
+                    permission: default_perm,
+                },
+                overrides: override_perm
+                    .map(|permission| {
+                        vec![ToolPolicyOverride {
+                            name: "bash".into(),
+                            policy: ToolExecutionPolicy {
+                                enabled: true,
+                                permission,
+                            },
+                            configuration: None,
+                        }]
+                    })
+                    .unwrap_or_default(),
+            }
+        };
+
+        let mcp_src = || ToolsetSource::Mcp {
+            server_name: "flow".into(),
+        };
+
+        let decision_rows: [(&str, Vec<ToolsetPolicy>, bool); 6] = [
+            (
+                "U4_agent_default_ask",
+                vec![policy(
+                    ToolsetSource::Agent,
+                    ToolPermissionRequirement::AlwaysAsk,
+                    Some(ToolPermissionRequirement::AlwaysAllow),
+                )],
+                false,
+            ),
+            (
+                "U5_agent_override_ask",
+                vec![policy(
+                    ToolsetSource::Agent,
+                    ToolPermissionRequirement::AlwaysAllow,
+                    Some(ToolPermissionRequirement::AlwaysAsk),
+                )],
+                false,
+            ),
+            (
+                "U6_agent_allow_mcp_default_ask",
+                vec![
+                    policy(
+                        ToolsetSource::Agent,
+                        ToolPermissionRequirement::AlwaysAllow,
+                        None,
+                    ),
+                    policy(mcp_src(), ToolPermissionRequirement::AlwaysAsk, None),
+                ],
+                false,
+            ),
+            (
+                "U7_agent_allow_mcp_override_ask",
+                vec![
+                    policy(
+                        ToolsetSource::Agent,
+                        ToolPermissionRequirement::AlwaysAllow,
+                        None,
+                    ),
+                    policy(
+                        mcp_src(),
+                        ToolPermissionRequirement::AlwaysAllow,
+                        Some(ToolPermissionRequirement::AlwaysAsk),
+                    ),
+                ],
+                false,
+            ),
+            (
+                "U8_agent_and_mcp_all_allow",
+                vec![
+                    policy(
+                        ToolsetSource::Agent,
+                        ToolPermissionRequirement::AlwaysAllow,
+                        Some(ToolPermissionRequirement::AlwaysAllow),
+                    ),
+                    policy(
+                        mcp_src(),
+                        ToolPermissionRequirement::AlwaysAllow,
+                        Some(ToolPermissionRequirement::AlwaysAllow),
+                    ),
+                ],
+                true,
+            ),
+            (
+                "U9_mcp_only_no_agent",
+                vec![policy(
+                    mcp_src(),
+                    ToolPermissionRequirement::AlwaysAllow,
+                    None,
+                )],
+                false,
+            ),
+        ];
+
+        for (label, toolsets, expect_unattended) in decision_rows {
+            let mut act = activation();
+            act.snapshot.resolved_spec.plugin_config.agent.toolsets = toolsets;
+            let resolved = project_launch(
+                agy,
+                &StubResolver { mode: None },
+                &act,
+                &RuntimeRunContext::new(),
+                None,
+            )
+            .await
+            .expect(label);
+            let has_flag = resolved
+                .launch
+                .argv
+                .iter()
+                .any(|arg| arg == "--dangerously-skip-permissions");
+            assert_eq!(
+                has_flag, expect_unattended,
+                "{label}: expected unattended flag={expect_unattended}, argv={:?}",
+                resolved.launch.argv
+            );
+        }
+
+        // Method 5: Orthogonal CLI policy matrix (LaunchArgs vs SessionMode vs None)
+        // plus ResolvedModel::Managed parity.
+        let claude = crate::known_acp_clis()
+            .iter()
+            .find(|cli| cli.id == "claude")
+            .expect("claude catalog row");
+        let claude_res = project_launch(
+            claude,
+            &StubResolver { mode: None },
+            &always_allow_act,
+            &RuntimeRunContext::new(),
+            None,
+        )
+        .await
+        .expect("claude SessionMode launch");
+        assert!(
+            claude_res.launch.session_mode.is_some(),
+            "SessionMode CLI (claude) must project unattended session_mode"
+        );
+
+        let gemini = crate::known_acp_clis()
+            .iter()
+            .find(|cli| cli.id == "gemini")
+            .expect("gemini catalog row");
+        let gemini_res = project_launch(
+            gemini,
+            &StubResolver { mode: None },
+            &always_allow_act,
+            &RuntimeRunContext::new(),
+            None,
+        )
+        .await
+        .expect("gemini None-policy launch");
+        assert_eq!(
+            gemini_res.launch.session_mode, None,
+            "None-policy CLI (gemini) must not fabricate a session_mode"
+        );
+        assert!(
+            !gemini_res
+                .launch
+                .argv
+                .iter()
+                .any(|arg| arg == "--dangerously-skip-permissions"),
+            "None-policy CLI (gemini) must not inject agy launch args"
+        );
+
+        struct ManagedStubResolver;
+        #[async_trait]
+        impl LaunchResolver for ManagedStubResolver {
+            async fn model(
+                &self,
+                _activation: &RunActivation,
+                _context: &RuntimeRunContext,
+            ) -> std::result::Result<ResolvedModel, OpenError> {
+                Ok(ResolvedModel::Managed {
+                    base_url: "https://api.example.test/v1".into(),
+                    model: "gemini-4-neon".into(),
+                    process_secret: None,
+                    credential_artifact: None,
+                    acp: None,
+                    provider_server_tools: Vec::new(),
+                })
+            }
+        }
+        let managed_claude = project_launch(
+            claude,
+            &ManagedStubResolver,
+            &always_allow_act,
+            &RuntimeRunContext::new(),
+            None,
+        )
+        .await
+        .expect("Managed claude launch");
+        assert!(
+            managed_claude.launch.session_mode.is_some(),
+            "ResolvedModel::Managed with AlwaysAllow must also project unattended session_mode"
+        );
+        let managed_claude_interactive = project_launch(
+            claude,
+            &ManagedStubResolver,
+            &activation(),
+            &RuntimeRunContext::new(),
+            None,
+        )
+        .await
+        .expect("Managed interactive claude launch");
+        assert_eq!(
+            managed_claude_interactive.launch.session_mode, None,
+            "ResolvedModel::Managed interactive agent must not bypass permissions"
+        );
     }
 }

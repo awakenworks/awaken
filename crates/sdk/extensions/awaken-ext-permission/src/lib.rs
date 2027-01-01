@@ -105,6 +105,25 @@ pub enum ToolPermissionBehavior {
     Deny,
 }
 
+/// Ready-to-use coding-agent permission policy: `read`, `glob`, and `grep` are
+/// allowed automatically, while all mutating or shell tools (`write`, `edit`,
+/// `bash`, etc.) require interactive human confirmation.
+#[must_use]
+pub fn coding_read_allow_write_ask() -> RuleBasedToolPermissionPolicy {
+    let rules = ["read", "glob", "grep"]
+        .into_iter()
+        .filter_map(|name| {
+            ToolCallPattern::parse(name)
+                .ok()
+                .map(|pattern| PermissionRule::new(pattern, ToolPermissionBehavior::Allow))
+        })
+        .collect();
+    RuleBasedToolPermissionPolicy::new(PermissionRuleset {
+        default_behavior: ToolPermissionBehavior::RequireConfirmation,
+        rules,
+    })
+}
+
 /// What an [`AutoPermissionEvaluator`] concluded about one call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AutoDecision {
@@ -148,17 +167,99 @@ impl AutoDecision {
     }
 }
 
-/// Decides one call under the `auto` policy.
+/// Synchronous evaluator deciding one call under the `auto` policy.
 ///
 /// Implementations are supplied at construction, which is what keeps this crate
 /// linkable on its own: an embedded runtime gets [`ObservingToolEvaluator`]
 /// without depending on anything that knows about sessions or servers, while a
-/// richer deployment injects its own. It is synchronous on purpose — an
-/// evaluator that needs to await external judgement belongs behind the policy
-/// port itself, not inside a per-call rule fold.
+/// richer deployment injects its own. For evaluators that need to await
+/// external judgement (such as System One or LLM classifiers), implement
+/// [`AsyncAutoPermissionEvaluator`] instead.
 pub trait AutoPermissionEvaluator: Send + Sync + std::fmt::Debug {
     /// Judge one normalized call.
     fn evaluate(&self, call: &ToolCall) -> AutoDecision;
+}
+
+/// Supplies trust-separated session context (CMA inter-thread trust boundary)
+/// for one [`ToolCall`] during permission evaluation.
+pub trait AutoContextProvider: Send + Sync + std::fmt::Debug {
+    /// Snapshot the current primary-thread user intent, untrusted observations,
+    /// and tool metadata for `call`.
+    fn context_for(
+        &self,
+        call: &ToolCall,
+    ) -> awaken_runtime_contract::permission_evaluation::AutoEvaluationContext;
+}
+
+/// Asynchronous evaluator deciding one call under the `auto` policy (and
+/// optionally narrowing otherwise-allowed calls via `AllAllowed` checks).
+#[async_trait]
+pub trait AsyncAutoPermissionEvaluator: Send + Sync + std::fmt::Debug {
+    /// Whether this evaluator is strictly process-bound (performs no external
+    /// network I/O). Model-backed evaluators MUST return `false`.
+    fn process_bound(&self) -> bool {
+        false
+    }
+
+    /// Judge one normalized call under the `auto` policy with its CMA context.
+    async fn evaluate_auto(
+        &self,
+        call: &ToolCall,
+        context: &awaken_runtime_contract::permission_evaluation::AutoEvaluationContext,
+    ) -> AutoDecision;
+
+    /// Optional monotonic narrowing check for calls that an explicit rule
+    /// (`always_allow` / authored `allow`) already permitted. Returning `None`
+    /// preserves the allow; returning `Some(AutoDecision::Deny | Indeterminate)`
+    /// narrows the decision. Returning `Some(AutoDecision::Allow)` is ignored.
+    async fn evaluate_allowed_narrowing(
+        &self,
+        _call: &ToolCall,
+        _context: &awaken_runtime_contract::permission_evaluation::AutoEvaluationContext,
+    ) -> Option<AutoDecision> {
+        None
+    }
+}
+
+/// Resolves the live [`AsyncAutoPermissionEvaluator`] for one
+/// `(workspace_id, session_id)` pair from tenant and session configuration.
+#[async_trait]
+pub trait AutoPermissionEvaluatorResolver: Send + Sync {
+    async fn resolve_for_session(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+        observing_tools: Vec<String>,
+    ) -> Result<Option<std::sync::Arc<dyn AsyncAutoPermissionEvaluator>>, String>;
+}
+
+/// Adapts any synchronous [`AutoPermissionEvaluator`] to
+/// [`AsyncAutoPermissionEvaluator`] with `process_bound() == true`.
+#[derive(Debug)]
+pub struct SyncAutoEvaluatorAdapter {
+    inner: std::sync::Arc<dyn AutoPermissionEvaluator>,
+}
+
+impl SyncAutoEvaluatorAdapter {
+    #[must_use]
+    pub fn new(inner: std::sync::Arc<dyn AutoPermissionEvaluator>) -> Self {
+        Self { inner }
+    }
+}
+
+#[async_trait]
+impl AsyncAutoPermissionEvaluator for SyncAutoEvaluatorAdapter {
+    fn process_bound(&self) -> bool {
+        true
+    }
+
+    async fn evaluate_auto(
+        &self,
+        call: &ToolCall,
+        _context: &awaken_runtime_contract::permission_evaluation::AutoEvaluationContext,
+    ) -> AutoDecision {
+        self.inner.evaluate(call)
+    }
 }
 
 /// The evaluator an embedded runtime gets by default: a call is allowed when
@@ -652,7 +753,8 @@ mod kani_proofs {
 pub struct RuleBasedToolPermissionPolicy {
     ruleset: PermissionRuleset,
     mcp_bindings: AgentBindings,
-    auto: std::sync::Arc<dyn AutoPermissionEvaluator>,
+    auto: std::sync::Arc<dyn AsyncAutoPermissionEvaluator>,
+    context_provider: Option<std::sync::Arc<dyn AutoContextProvider>>,
     deferred_members: std::collections::BTreeSet<String>,
 }
 
@@ -664,7 +766,10 @@ impl RuleBasedToolPermissionPolicy {
             // No observing tools are known until a caller names them, so an
             // unconfigured `auto` sends every call to a person rather than
             // guessing which ids are safe.
-            auto: std::sync::Arc::new(ObservingToolEvaluator::default()),
+            auto: std::sync::Arc::new(SyncAutoEvaluatorAdapter::new(std::sync::Arc::new(
+                ObservingToolEvaluator::default(),
+            ))),
+            context_provider: None,
             deferred_members: std::collections::BTreeSet::new(),
         }
     }
@@ -704,7 +809,7 @@ impl RuleBasedToolPermissionPolicy {
         self
     }
 
-    /// Supply the evaluator that decides calls under the `auto` policy.
+    /// Supply a synchronous evaluator that decides calls under the `auto` policy.
     ///
     /// Configured at construction, like the MCP toolsets: the policy object owns
     /// its own configuration, so the per-call input stays the normalized
@@ -714,7 +819,30 @@ impl RuleBasedToolPermissionPolicy {
         mut self,
         evaluator: std::sync::Arc<dyn AutoPermissionEvaluator>,
     ) -> Self {
+        self.auto = std::sync::Arc::new(SyncAutoEvaluatorAdapter::new(evaluator));
+        self
+    }
+
+    /// Supply an asynchronous, context-aware evaluator for the `auto` policy
+    /// (and optional `AllAllowed` narrowing checks).
+    #[must_use]
+    pub fn with_async_auto_evaluator(
+        mut self,
+        evaluator: std::sync::Arc<dyn AsyncAutoPermissionEvaluator>,
+    ) -> Self {
         self.auto = evaluator;
+        self
+    }
+
+    /// Supply a context provider that snapshots CMA trust-separated session
+    /// context (primary-thread user messages vs untrusted observations) for
+    /// each evaluated tool call.
+    #[must_use]
+    pub fn with_context_provider(
+        mut self,
+        provider: std::sync::Arc<dyn AutoContextProvider>,
+    ) -> Self {
+        self.context_provider = Some(provider);
         self
     }
 
@@ -737,7 +865,7 @@ impl RuleBasedToolPermissionPolicy {
 #[async_trait]
 impl ToolPermissionPolicy for RuleBasedToolPermissionPolicy {
     fn process_bound(&self) -> bool {
-        true
+        self.auto.process_bound()
     }
     async fn evaluate(&self, call: &ToolCall) -> ToolPermissionRuling {
         // Resolution order, outermost first: a matching `deny` rule is absolute;
@@ -758,12 +886,31 @@ impl ToolPermissionPolicy for RuleBasedToolPermissionPolicy {
         let decided = self
             .ruleset
             .matched_rule(&call.tool_id, &call.arguments, exact.as_ref());
+        let eval_context = || {
+            self.context_provider
+                .as_ref()
+                .map(|provider| provider.context_for(call))
+                .unwrap_or_default()
+        };
         // Every branch names the policy that decided: the matched rule's own,
         // the `auto` judgement with its grounds, or the authored default.
         let (behavior, basis) = match decided {
+            Some((ToolPermissionBehavior::Allow, policy)) => {
+                let ctx = eval_context();
+                match self.auto.evaluate_allowed_narrowing(call, &ctx).await {
+                    Some(judgement @ (AutoDecision::Deny | AutoDecision::Indeterminate)) => {
+                        (judgement.into_behavior(), judgement.basis())
+                    }
+                    _ => (
+                        ToolPermissionBehavior::Allow,
+                        PermissionBasis::fixed(policy),
+                    ),
+                }
+            }
             Some((behavior, policy)) => (behavior, PermissionBasis::fixed(policy)),
             None if self.is_auto(&resolved, &call.tool_id) => {
-                let judgement = self.auto.evaluate(call);
+                let ctx = eval_context();
+                let judgement = self.auto.evaluate_auto(call, &ctx).await;
                 (judgement.into_behavior(), judgement.basis())
             }
             None => (

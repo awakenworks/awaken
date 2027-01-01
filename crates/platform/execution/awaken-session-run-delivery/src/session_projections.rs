@@ -104,16 +104,118 @@ impl DispatchProjection {
     }
 }
 
+/// Maximum number of frozen Session dispatch projections retained simultaneously
+/// in `SessionProjections.sessions` before LRU eviction sweeps oldest entries.
+pub(crate) const MAX_CACHED_DISPATCH_PROJECTIONS: usize = 512;
+
+/// Maximum number of auxiliary thread→workspace bindings retained before LRU
+/// eviction sweeps oldest entries.
+pub(crate) const MAX_THREAD_WORKSPACES: usize = 2048;
+
+struct CachedDispatchEntry {
+    projection: Arc<DispatchProjection>,
+    last_touch: u64,
+}
+
+struct CachedWorkspaceEntry {
+    workspace: String,
+    session_id: Option<String>,
+    last_touch: u64,
+}
+
+#[derive(Default)]
+struct SessionProjectionTable {
+    touch_clock: u64,
+    entries: HashMap<String, CachedDispatchEntry>,
+}
+
+impl SessionProjectionTable {
+    fn next_tick(&mut self) -> u64 {
+        self.touch_clock = self.touch_clock.saturating_add(1);
+        self.touch_clock
+    }
+
+    fn insert(&mut self, session: String, projection: Arc<DispatchProjection>) {
+        let tick = self.next_tick();
+        self.entries.insert(
+            session.clone(),
+            CachedDispatchEntry {
+                projection,
+                last_touch: tick,
+            },
+        );
+        self.evict_to(MAX_CACHED_DISPATCH_PROJECTIONS, Some(&session));
+    }
+
+    fn evict_to(&mut self, limit: usize, protect: Option<&str>) {
+        while self.entries.len() > limit {
+            let Some(victim) = self
+                .entries
+                .iter()
+                .filter(|(k, _)| protect != Some(k.as_str()))
+                .min_by_key(|(_, e)| e.last_touch)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.entries.remove(&victim);
+        }
+    }
+}
+
+#[derive(Default)]
+struct ThreadWorkspaceTable {
+    touch_clock: u64,
+    entries: HashMap<String, CachedWorkspaceEntry>,
+}
+
+impl ThreadWorkspaceTable {
+    fn next_tick(&mut self) -> u64 {
+        self.touch_clock = self.touch_clock.saturating_add(1);
+        self.touch_clock
+    }
+
+    fn insert(&mut self, thread: String, workspace: String, session_id: Option<String>) {
+        let tick = self.next_tick();
+        self.entries.insert(
+            thread.clone(),
+            CachedWorkspaceEntry {
+                workspace,
+                session_id,
+                last_touch: tick,
+            },
+        );
+        while self.entries.len() > MAX_THREAD_WORKSPACES {
+            let Some(victim) = self
+                .entries
+                .iter()
+                .filter(|(k, _)| k.as_str() != thread.as_str())
+                .min_by_key(|(_, e)| e.last_touch)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.entries.remove(&victim);
+        }
+    }
+
+    fn forget_session(&mut self, session: &str) {
+        self.entries.retain(|thread_id, entry| {
+            thread_id != session && entry.session_id.as_deref() != Some(session)
+        });
+    }
+}
+
 /// The frozen dispatch projections of this process's Sessions. Consumers:
 /// the Session application, which installs each projection before it admits
 /// a Run, and Run admission, which reads them.
 pub struct SessionProjections {
     local_workspace: String,
     publications: Option<Arc<dyn PublishedAgentSnapshotSource>>,
-    sessions: InvariantLock<HashMap<String, Arc<DispatchProjection>>>,
+    sessions: InvariantLock<SessionProjectionTable>,
     /// The Workspace of each auxiliary Thread a Session's work runs on (an
     /// Outcome grader's), bound before its first Run.
-    thread_workspaces: InvariantLock<HashMap<String, String>>,
+    thread_workspaces: InvariantLock<ThreadWorkspaceTable>,
 }
 
 impl SessionProjections {
@@ -224,28 +326,76 @@ impl SessionProjections {
     /// The projection installed for `session`, if any. A poisoned registry is
     /// refused, never read as an absent projection.
     pub fn projection(&self, session: &str) -> Result<Option<Arc<DispatchProjection>>, RunError> {
+        let mut sessions = self
+            .sessions
+            .lock()
+            .map_err(|_| DeliveryLock::SessionProjections)?;
+        let tick = sessions.next_tick();
+        Ok(sessions.entries.get_mut(session).map(|entry| {
+            entry.last_touch = tick;
+            Arc::clone(&entry.projection)
+        }))
+    }
+
+    /// Number of frozen Session projections currently held in memory.
+    pub fn cached_session_count(&self) -> Result<usize, RunError> {
         Ok(self
             .sessions
             .lock()
             .map_err(|_| DeliveryLock::SessionProjections)?
-            .get(session)
-            .cloned())
+            .entries
+            .len())
+    }
+
+    /// Number of auxiliary thread→workspace bindings currently held in memory.
+    pub fn cached_thread_workspace_count(&self) -> Result<usize, RunError> {
+        Ok(self
+            .thread_workspaces
+            .lock()
+            .map_err(|_| DeliveryLock::SessionProjections)?
+            .entries
+            .len())
     }
 
     /// Bind auxiliary `thread` to `workspace`; a Thread already bound to
     /// another Workspace is refused.
     pub fn register_thread_workspace(&self, thread: &str, workspace: &str) -> Result<(), RunError> {
+        self.register_session_thread_workspace(None, thread, workspace)
+    }
+
+    /// Bind auxiliary `thread` (optionally owned by `session_id`) to `workspace`
+    /// so `forget(session_id)` reclaims the auxiliary thread mapping together
+    /// with its parent Session projection.
+    pub fn register_session_thread_workspace(
+        &self,
+        session_id: Option<&str>,
+        thread: &str,
+        workspace: &str,
+    ) -> Result<(), RunError> {
         let mut bound = self
             .thread_workspaces
             .lock()
             .map_err(|_| DeliveryLock::SessionProjections)?;
-        match bound.get(thread) {
-            Some(existing) if existing != workspace => Err(RunError::bad_request(format!(
-                "Thread {thread} is bound to another Workspace"
-            ))),
-            Some(_) => Ok(()),
+        match bound.entries.get(thread) {
+            Some(existing) if existing.workspace != workspace => Err(RunError::bad_request(
+                format!("Thread {thread} is bound to another Workspace"),
+            )),
+            Some(_) => {
+                let tick = bound.next_tick();
+                if let Some(existing) = bound.entries.get_mut(thread) {
+                    existing.last_touch = tick;
+                    if existing.session_id.is_none() {
+                        existing.session_id = session_id.map(str::to_owned);
+                    }
+                }
+                Ok(())
+            }
             None => {
-                bound.insert(thread.to_owned(), workspace.to_owned());
+                bound.insert(
+                    thread.to_owned(),
+                    workspace.to_owned(),
+                    session_id.map(str::to_owned),
+                );
                 Ok(())
             }
         }
@@ -253,12 +403,15 @@ impl SessionProjections {
 
     /// The Workspace auxiliary `thread` is bound to, if any.
     fn bound_thread_workspace(&self, thread: &str) -> Result<Option<String>, RunError> {
-        Ok(self
+        let mut bound = self
             .thread_workspaces
             .lock()
-            .map_err(|_| DeliveryLock::SessionProjections)?
-            .get(thread)
-            .cloned())
+            .map_err(|_| DeliveryLock::SessionProjections)?;
+        let tick = bound.next_tick();
+        Ok(bound.entries.get_mut(thread).map(|entry| {
+            entry.last_touch = tick;
+            entry.workspace.clone()
+        }))
     }
 
     /// Replace the tool configuration of `session`'s held projection; the
@@ -272,20 +425,36 @@ impl SessionProjections {
             .sessions
             .lock()
             .map_err(|_| DeliveryLock::SessionProjections)?;
-        if let Some(held) = sessions.get_mut(session) {
-            let mut replaced = held.as_ref().clone();
+        if let Some(held) = sessions.entries.get_mut(session) {
+            let mut replaced = held.projection.as_ref().clone();
             replaced.tools = tools;
-            *held = Arc::new(replaced);
+            held.projection = Arc::new(replaced);
         }
         Ok(())
     }
 
-    /// Forget `session`'s projection (the Session ended).
+    /// Forget `session`'s projection and any auxiliary thread workspace bindings
+    /// owned by `session` (the Session ended).
     pub fn forget(&self, session: &str) -> Result<(), RunError> {
         self.sessions
             .lock()
             .map_err(|_| DeliveryLock::SessionProjections)?
+            .entries
             .remove(session);
+        self.thread_workspaces
+            .lock()
+            .map_err(|_| DeliveryLock::SessionProjections)?
+            .forget_session(session);
+        Ok(())
+    }
+
+    /// Forget one archived auxiliary child thread's workspace binding.
+    pub fn forget_thread_workspace(&self, thread: &str) -> Result<(), RunError> {
+        self.thread_workspaces
+            .lock()
+            .map_err(|_| DeliveryLock::SessionProjections)?
+            .entries
+            .remove(thread);
         Ok(())
     }
 
@@ -740,6 +909,76 @@ mod publication_failure_tests {
             awaken_session_execution_contract::effect_failure_disposition(&failure),
             awaken_session_execution_contract::SessionRealizationControlDisposition::Retryable,
             "R3"
+        );
+    }
+
+    #[test]
+    fn session_projections_bounds_sessions_and_forgets_owned_auxiliary_threads() {
+        use crate::test_support::projection;
+
+        let projections = SessionProjections::new("local", None);
+
+        // Install a session with two session-owned auxiliary threads and one unrelated thread.
+        projections
+            .install("session-owned", projection(1, "provider/model", None))
+            .unwrap();
+        projections
+            .register_session_thread_workspace(Some("session-owned"), "aux-a", "workspace")
+            .unwrap();
+        projections
+            .register_session_thread_workspace(Some("session-owned"), "aux-b", "workspace")
+            .unwrap();
+        projections
+            .register_thread_workspace("aux-other", "workspace")
+            .unwrap();
+
+        // Terminal forget clears both the Session projection and its owned auxiliary threads.
+        projections.forget("session-owned").unwrap();
+        assert!(projections.projection("session-owned").unwrap().is_none());
+        assert_eq!(projections.cached_thread_workspace_count().unwrap(), 1);
+        assert_eq!(
+            projections.registered_workspace("aux-a").unwrap(),
+            None,
+            "owned auxiliary thread a forgotten"
+        );
+        assert_eq!(
+            projections.registered_workspace("aux-b").unwrap(),
+            None,
+            "owned auxiliary thread b forgotten"
+        );
+        assert_eq!(
+            projections.registered_workspace("aux-other").unwrap(),
+            Some("workspace".to_owned()),
+            "unrelated auxiliary thread preserved"
+        );
+
+        // Forget individual child thread works too.
+        projections.forget_thread_workspace("aux-other").unwrap();
+        assert_eq!(projections.cached_thread_workspace_count().unwrap(), 0);
+
+        // Installing beyond MAX_CACHED_DISPATCH_PROJECTIONS stays strictly bounded via LRU.
+        for i in 0..(MAX_CACHED_DISPATCH_PROJECTIONS + 16) {
+            projections
+                .install(
+                    &format!("sess-{i:04}"),
+                    projection(1, "provider/model", None),
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            projections.cached_session_count().unwrap(),
+            MAX_CACHED_DISPATCH_PROJECTIONS
+        );
+        assert!(
+            projections.projection("sess-0000").unwrap().is_none(),
+            "oldest untouched session evicted"
+        );
+        assert!(
+            projections
+                .projection(&format!("sess-{:04}", MAX_CACHED_DISPATCH_PROJECTIONS + 15))
+                .unwrap()
+                .is_some(),
+            "newest session retained"
         );
     }
 }

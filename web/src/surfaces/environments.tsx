@@ -4,7 +4,7 @@
 import ApiProblemNotice from "../components/app/ApiProblemNotice";
 import { text as uiText, useTranslationUpdates } from "../i18n";
 import { Info, Plus } from "@awaken/ui/icons";
-import { InlineNotice, Button, Card, SegmentedControl as Segmented } from "@awaken/ui";
+import { Button, Card, InlineNotice, SegmentedControl as Segmented } from "@awaken/ui/core";
 // Workspace · Environments: the reusable execution templates sessions run in
 // (Managed Agents `/v1/environments`). A session references one by
 // `environment_id`. cloud = platform-managed; self_hosted = your own worker.
@@ -495,7 +495,7 @@ function EnvironmentsWorkspace() {
                 <td className="mut" data-label={uiText("Networking")}>{networkingLabel(e.config, app.locale)}</td>
                 <td data-label={uiText("Sandbox creation")}><SandboxTiming id={e.id} /></td>
                 <td data-label={uiText("Queue")}>{(e.archived_at || e.config.type !== "self_hosted" ? <span className="mut">—</span> : <EnvQueue id={e.id} />)}</td>
-                <td className="responsive-table-actions" style={{ textAlign: "right" }}>
+                <td className="responsive-table-actions" style={{ textAlign: "end" }}>
                   {e.archived_at ? (
                     <Pill tone="neutral">{uiText("archived")}</Pill>
                   ) : (

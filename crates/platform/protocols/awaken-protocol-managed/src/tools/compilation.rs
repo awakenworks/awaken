@@ -211,6 +211,7 @@ pub fn compile_agent_tools(
                 name,
                 description,
                 input_schema,
+                permission_policy: _,
             } => {
                 client_tools.push(ClientToolDescriptor {
                     name: name.clone(),

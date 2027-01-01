@@ -1,7 +1,7 @@
 // @formal surface requirement=resource.files.resource_lifecycle
 // @formal reason: Session file queries project resource state; storage durability remains external.
 import { text as uiText, useTranslationUpdates } from "../../i18n";
-import { Button, Card } from "@awaken/ui";
+import { Button, Card } from "@awaken/ui/core";
 // Associated inputs belong to the conversation's sole SessionInputs controller.
 // This view projects files the agent PRODUCED under `outputs/`
 // (`GET /v1/files?scope_id=<session>`, downloadable via the content endpoint). Both are

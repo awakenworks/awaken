@@ -41,6 +41,7 @@ pub(super) fn protect(
             context,
         )
     });
+    let delegated_inference_tokens = coordinator.delegated_inference_tokens.clone();
     let coordinator_data = awaken_control::protect_managed_agent_definitions(
         awaken_control::protect_runtime_protocol_routers(
             coordinator.router,
@@ -51,6 +52,13 @@ pub(super) fn protect(
         remote_iam.clone(),
         agent_governance.clone(),
     );
+    let coordinator_data = match delegated_inference_tokens {
+        Some(verifier) => coordinator_data.layer(axum::middleware::from_fn_with_state(
+            verifier,
+            awaken_protocol_llm_gateway::delegated_inference_guard,
+        )),
+        None => coordinator_data,
+    };
     let coordinator_management = awaken_protocol_managed::with_managed_response_context(
         awaken_control::protect_managed_agent_definitions(
             awaken_control::protect_management_router(

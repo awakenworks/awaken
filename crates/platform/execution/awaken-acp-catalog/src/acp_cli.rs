@@ -11,10 +11,10 @@ use crate::discovery_spec::{
     AcpDiscoverySpec, AcpLoginProbe, AcpLoginRule, AcpProbeCommand, AcpProbePredicate, AcpVersion,
 };
 pub use awaken_acp_contract::{
-    AcpBackendDescriptor, AuthArtifactHint, AuthSetupGuide, AuthSetupMode, AuthSetupStep,
-    DeploymentScope, McpWireToolNameStyle, ReasoningEffortChannel, StaticAuthArtifactHint,
-    StaticAuthSetupGuide, StaticAuthSetupStep, StaticUnattendedPermissionPolicy,
-    UnattendedPermissionPolicy,
+    AcpBackendDescriptor, AcpToolRestrictionCapability, AuthArtifactHint, AuthSetupGuide,
+    AuthSetupMode, AuthSetupStep, DeploymentScope, McpWireToolNameStyle, ReasoningEffortChannel,
+    StaticAuthArtifactHint, StaticAuthSetupGuide, StaticAuthSetupStep,
+    StaticUnattendedPermissionPolicy, UnattendedPermissionPolicy,
 };
 use awaken_credential_contract::CredentialObservationState;
 
@@ -199,6 +199,8 @@ pub struct AcpCli {
     pub mcp_wire_tool_name_style: McpWireToolNameStyle,
     /// How this CLI enters unattended execution mode without interactive prompts.
     pub unattended_permission_policy: StaticUnattendedPermissionPolicy,
+    /// Declared tool-restriction capability of this CLI row.
+    pub tool_restriction: AcpToolRestrictionCapability,
     /// Normalized channel for unified semantic `reasoning_effort`, if supported.
     pub reasoning_effort_channel: ReasoningEffortChannel,
     /// Declarative, secret-free onboarding guides for local and cloud deployments.
@@ -208,6 +210,13 @@ pub struct AcpCli {
 }
 
 impl AcpCli {
+    /// Whether this ACP CLI supports injecting an external Awaken-managed
+    /// Provider LLM route (endpoint + model + credential delivery).
+    #[must_use]
+    pub const fn supports_external_llm(&self) -> bool {
+        !self.model_api_dialects.is_empty() && self.model_delivery.is_some()
+    }
+
     /// Project this static catalog row into its secret-free wire descriptor.
     #[must_use]
     pub fn descriptor(self) -> AcpBackendDescriptor {
@@ -225,6 +234,7 @@ impl AcpCli {
             mcp_client_credential_injection: self.mcp_client_credential_injection,
             mcp_wire_tool_name_style: self.mcp_wire_tool_name_style,
             unattended_permission_policy: self.unattended_permission_policy.to_owned_policy(),
+            tool_restriction: self.tool_restriction,
             reasoning_effort_option_id: self
                 .reasoning_effort_channel
                 .option_id()
@@ -489,8 +499,16 @@ mod tests {
         );
         assert_eq!(
             agy.unattended_permission_policy,
-            UnattendedPermissionPolicy::LaunchArgs
+            UnattendedPermissionPolicy::LaunchArgs {
+                args: vec!["--dangerously-skip-permissions".into()]
+            }
         );
+        assert_eq!(
+            agy.tool_restriction,
+            AcpToolRestrictionCapability::ApprovalDenyOnly
+        );
+        assert!(!agy.tool_restriction.supports_deny_all());
+        assert!(agy.tool_restriction.supports_approval_denial());
         assert!(!agy.image_baked);
         let codex = acp_backend_descriptor("acp:codex").unwrap();
         assert_eq!(
@@ -510,6 +528,66 @@ mod tests {
             openclaw.model_api_dialects,
             vec!["open_ai_chat".to_string(), "anthropic_messages".to_string()]
         );
+
+        // Default launches never hardcode their declared unattended bypass
+        // flags (or `--dangerously-skip-permissions`), and descriptor +
+        // publication projections stay in lockstep for every catalog row.
+        let published = known_acp_publication_capabilities();
+        for cli in known_acp_clis() {
+            let descriptor = acp_backend_descriptor(cli.id).expect("descriptor row");
+            assert_eq!(descriptor.tool_restriction, cli.tool_restriction);
+            assert_eq!(
+                descriptor.unattended_permission_policy,
+                cli.unattended_permission_policy.to_owned_policy()
+            );
+            let local_argv = cli.acquisition.local_argv();
+            if let StaticUnattendedPermissionPolicy::LaunchArgs(flags) =
+                cli.unattended_permission_policy
+            {
+                assert!(
+                    !flags.is_empty(),
+                    "{}: LaunchArgs policy must declare at least one flag",
+                    cli.id
+                );
+                for flag in flags {
+                    assert!(
+                        !local_argv.iter().any(|arg| arg == flag),
+                        "{}: default local_argv must not hardcode unattended flag {flag}",
+                        cli.id
+                    );
+                    assert!(
+                        !cli.container_argv.contains(flag),
+                        "{}: default container_argv must not hardcode unattended flag {flag}",
+                        cli.id
+                    );
+                }
+            }
+            assert!(
+                !local_argv
+                    .iter()
+                    .any(|arg| arg == "--dangerously-skip-permissions"),
+                "{} must not hardcode unattended bypass in default local_argv",
+                cli.id
+            );
+            assert!(
+                !cli.container_argv
+                    .contains(&"--dangerously-skip-permissions"),
+                "{} must not hardcode unattended bypass in default container_argv",
+                cli.id
+            );
+            let pub_cap = published
+                .iter()
+                .find(|entry| entry.backend_ref == format!("acp:{}", cli.id))
+                .expect("published capability row");
+            assert_eq!(pub_cap.tool_restriction, cli.tool_restriction);
+            assert_eq!(pub_cap.supports_external_llm(), cli.supports_external_llm());
+            assert_eq!(cli.supports_external_llm(), cli.id != "agy");
+            assert!(
+                !pub_cap.tool_restriction.supports_deny_all(),
+                "{} has no certified native NoTools profile yet",
+                cli.id
+            );
+        }
     }
 }
 

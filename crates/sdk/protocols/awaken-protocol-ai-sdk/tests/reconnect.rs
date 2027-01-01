@@ -324,3 +324,408 @@ async fn r5_a_reconnected_client_hang_up_drops_the_observer_without_interrupting
         "a reconnecting observer never cancels the Run"
     );
 }
+
+/// Decision table DT-CHAT-NATIVE:
+/// C1 `GET /v1/ai-sdk/chat/{tid}/stream` (AI SDK `DefaultChatTransport` default
+/// `${api}/${chatId}/stream` reconnect URL) with idle vs live Run & `after` cursor;
+/// C2 `ResolvedResourceId` extension from `application_guard`.
+/// Effects: E1 idle returns 204 `no-store` forwarding cursor & resolved Session;
+/// E2 live Run streams identical UI Message Stream v1 SSE frames as `/threads/{tid}/stream`.
+#[tokio::test]
+async fn r6_native_chat_stream_alias_matches_default_chat_transport_convention() {
+    let idle = Observer::new(Behavior::Nothing);
+    let idle_res = owner_app(idle.clone())
+        .oneshot(get("/v1/ai-sdk/chat/t1/stream?after=%20m7%20"))
+        .await
+        .unwrap();
+    assert_eq!(idle_res.status(), StatusCode::NO_CONTENT);
+    assert_eq!(idle_res.headers()["cache-control"], "no-store");
+    assert_eq!(
+        idle.calls.lock().unwrap().pop(),
+        Some((OWNER.into(), "t1".into(), Some("m7".into())))
+    );
+
+    // Application guard's ResolvedResourceId takes precedence on /v1/ai-sdk/chat/{tid}/stream
+    let guarded_res = owner_app(idle.clone())
+        .layer(axum::Extension(ResolvedResourceId(
+            "managed-session".into(),
+        )))
+        .oneshot(get("/v1/ai-sdk/chat/customer-thread/stream"))
+        .await
+        .unwrap();
+    assert_eq!(guarded_res.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        idle.calls.lock().unwrap().pop().map(|c| c.1),
+        Some("managed-session".into())
+    );
+
+    // Live Run streams standard UI Message Stream v1 SSE frames
+    let live = Observer::new(Behavior::Attach);
+    let live_res = owner_app(live.clone())
+        .oneshot(get("/v1/ai-sdk/chat/t1/stream?after=u1"))
+        .await
+        .unwrap();
+    assert_eq!(live_res.status(), StatusCode::OK);
+    assert_eq!(live_res.headers()["content-type"], "text/event-stream");
+    assert_eq!(live_res.headers()["x-vercel-ai-ui-message-stream"], "v1");
+    let wire = body(live_res).await;
+    assert!(wire.contains("\"type\":\"start\""), "{wire}");
+    assert!(wire.contains("\"delta\":\"Hel\""), "{wire}");
+    assert!(wire.contains("\"type\":\"finish\""), "{wire}");
+}
+
+/// Decision table DT-CHILD-ROUTES:
+/// C1 `GET /v1/ai-sdk/threads/{tid}/children` returns child thread summaries from `OwnedRuns`;
+/// C2 flat child `GET /v1/ai-sdk/threads/{sthr}/messages` with `ResolvedParentSessionId` routes to
+/// `history_child_thread_for_owner`;
+/// C3 flat child `DELETE /v1/ai-sdk/threads/{sthr}/runs` with `ResolvedParentSessionId` routes to
+/// `stop_child_thread_for_owner` and NEVER interrupts the primary Session.
+#[tokio::test]
+async fn r7_flat_child_thread_list_history_and_isolated_stop() {
+    use awaken_runtime_contract::runs::scope::ResolvedParentSessionId;
+    use awaken_runtime_contract::runs::{ChildThreadSummary, StopReceipt};
+
+    struct ChildProbe {
+        primary_stops: Mutex<Vec<String>>,
+        child_stops: Mutex<Vec<(String, String, String)>>,
+        child_histories: Mutex<Vec<(String, String, String)>>,
+        child_streams: Mutex<Vec<(String, String, String)>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Runs for ChildProbe {
+        async fn run(
+            &self,
+            _: &str,
+            _: &str,
+            _: Option<String>,
+            _: Vec<Message>,
+        ) -> Result<StepOutcome, RunError> {
+            unreachable!()
+        }
+        async fn resume(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: RunResume,
+        ) -> Result<StepOutcome, RunError> {
+            unreachable!()
+        }
+        async fn interrupt(&self, thread: &str) -> Result<(), RunError> {
+            self.primary_stops.lock().unwrap().push(thread.to_owned());
+            Ok(())
+        }
+        async fn pending(&self, _: &str) -> Result<Option<Pending>, RunError> {
+            Ok(None)
+        }
+        async fn history(&self, _: &str) -> Result<Vec<Message>, RunError> {
+            Ok(Vec::new())
+        }
+        fn model(&self) -> String {
+            "child-probe".into()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl OwnedRuns for ChildProbe {
+        async fn run_streaming_for_owner(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: Option<String>,
+            _: Vec<Message>,
+            _: Arc<dyn StreamSink>,
+        ) -> Result<StepOutcome, RunError> {
+            unreachable!()
+        }
+        async fn resume_for_owner(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: RunResume,
+        ) -> Result<StepOutcome, RunError> {
+            unreachable!()
+        }
+        async fn observe_in_flight_for_owner(
+            &self,
+            _: &str,
+            _: &str,
+            _: Option<&str>,
+            _: Arc<EventForwardingSink>,
+        ) -> Result<Option<StepOutcome>, RunError> {
+            Ok(None)
+        }
+        async fn list_child_threads_for_owner(
+            &self,
+            owner_scope: &str,
+            session_id: &str,
+        ) -> Result<Vec<ChildThreadSummary>, RunError> {
+            assert_eq!(owner_scope, OWNER);
+            assert_eq!(session_id, "sesn_parent_1");
+            Ok(vec![ChildThreadSummary {
+                id: "sthr_researcher_1".into(),
+                parent_thread_id: session_id.into(),
+                target_kind: "agent".into(),
+                agent_id: Some("researcher".into()),
+                latest_run_id: Some("run_sub_1".into()),
+            }])
+        }
+        async fn history_child_thread_for_owner(
+            &self,
+            owner_scope: &str,
+            session_id: &str,
+            child_thread_id: &str,
+        ) -> Result<Vec<Message>, RunError> {
+            self.child_histories.lock().unwrap().push((
+                owner_scope.to_owned(),
+                session_id.to_owned(),
+                child_thread_id.to_owned(),
+            ));
+            Ok(vec![Message::text(
+                awaken_agent_contract::agent::message::Id("m_child_1".into()),
+                awaken_agent_contract::agent::message::Role::User,
+                "child prompt",
+            )])
+        }
+        async fn stop_child_thread_for_owner(
+            &self,
+            owner_scope: &str,
+            session_id: &str,
+            child_thread_id: &str,
+        ) -> Result<StopReceipt, RunError> {
+            self.child_stops.lock().unwrap().push((
+                owner_scope.to_owned(),
+                session_id.to_owned(),
+                child_thread_id.to_owned(),
+            ));
+            Ok(StopReceipt::issue(child_thread_id))
+        }
+        async fn observe_in_flight_child_thread_for_owner(
+            &self,
+            owner_scope: &str,
+            session_id: &str,
+            child_thread_id: &str,
+            _: Option<&str>,
+            _: Arc<EventForwardingSink>,
+        ) -> Result<Option<StepOutcome>, RunError> {
+            self.child_streams.lock().unwrap().push((
+                owner_scope.to_owned(),
+                session_id.to_owned(),
+                child_thread_id.to_owned(),
+            ));
+            Ok(None)
+        }
+    }
+
+    let probe = Arc::new(ChildProbe {
+        primary_stops: Mutex::new(Vec::new()),
+        child_stops: Mutex::new(Vec::new()),
+        child_histories: Mutex::new(Vec::new()),
+        child_streams: Mutex::new(Vec::new()),
+    });
+
+    // C1: GET .../children lists subthreads for resolved parent session
+    let list_res = awaken_protocol_ai_sdk::router_with_owner_scope(probe.clone())
+        .layer(axum::Extension(WorkspaceScope(OWNER.into())))
+        .layer(axum::Extension(ResolvedResourceId("sesn_parent_1".into())))
+        .oneshot(get("/v1/ai-sdk/threads/customer-thread/children"))
+        .await
+        .unwrap();
+    assert_eq!(list_res.status(), StatusCode::OK);
+    let list_json: serde_json::Value = serde_json::from_str(&body(list_res).await).unwrap();
+    assert_eq!(list_json["items"][0]["id"], "sthr_researcher_1");
+    assert_eq!(list_json["items"][0]["agent_id"], "researcher");
+
+    // C2: flat child GET .../messages routes through history_child_thread_for_owner
+    let hist_res = awaken_protocol_ai_sdk::router_with_owner_scope(probe.clone())
+        .layer(axum::Extension(WorkspaceScope(OWNER.into())))
+        .layer(axum::Extension(ResolvedResourceId(
+            "sthr_researcher_1".into(),
+        )))
+        .layer(axum::Extension(ResolvedParentSessionId(
+            "sesn_parent_1".into(),
+        )))
+        .oneshot(get("/v1/ai-sdk/threads/sthr_researcher_1/messages"))
+        .await
+        .unwrap();
+    assert_eq!(hist_res.status(), StatusCode::OK);
+    let hist_json: serde_json::Value = serde_json::from_str(&body(hist_res).await).unwrap();
+    assert_eq!(hist_json["items"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        probe.child_histories.lock().unwrap().as_slice(),
+        &[(
+            OWNER.to_owned(),
+            "sesn_parent_1".to_owned(),
+            "sthr_researcher_1".to_owned(),
+        )]
+    );
+
+    // C3: flat child DELETE .../runs routes through stop_child_thread_for_owner (primary untouched!)
+    let stop_req = Request::builder()
+        .method("DELETE")
+        .uri("/v1/ai-sdk/threads/sthr_researcher_1/runs")
+        .body(Body::empty())
+        .unwrap();
+    let stop_res = awaken_protocol_ai_sdk::router_with_owner_scope(probe.clone())
+        .layer(axum::Extension(WorkspaceScope(OWNER.into())))
+        .layer(axum::Extension(ResolvedResourceId(
+            "sthr_researcher_1".into(),
+        )))
+        .layer(axum::Extension(ResolvedParentSessionId(
+            "sesn_parent_1".into(),
+        )))
+        .oneshot(stop_req)
+        .await
+        .unwrap();
+    assert_eq!(stop_res.status(), StatusCode::ACCEPTED);
+    assert!(probe.primary_stops.lock().unwrap().is_empty());
+    assert_eq!(
+        probe.child_stops.lock().unwrap().as_slice(),
+        &[(
+            OWNER.to_owned(),
+            "sesn_parent_1".to_owned(),
+            "sthr_researcher_1".to_owned(),
+        )]
+    );
+
+    // C4: flat child GET .../stream routes through observe_in_flight_child_thread_for_owner
+    let stream_res = awaken_protocol_ai_sdk::router_with_owner_scope(probe.clone())
+        .layer(axum::Extension(WorkspaceScope(OWNER.into())))
+        .layer(axum::Extension(ResolvedResourceId(
+            "sthr_researcher_1".into(),
+        )))
+        .layer(axum::Extension(ResolvedParentSessionId(
+            "sesn_parent_1".into(),
+        )))
+        .oneshot(get("/v1/ai-sdk/chat/sthr_researcher_1/stream"))
+        .await
+        .unwrap();
+    assert_eq!(stream_res.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        probe.child_streams.lock().unwrap().as_slice(),
+        &[(
+            OWNER.to_owned(),
+            "sesn_parent_1".to_owned(),
+            "sthr_researcher_1".to_owned(),
+        )]
+    );
+}
+
+#[tokio::test]
+async fn r8_native_post_chat_routes_id_and_rejects_conflicting_thread_id() {
+    struct ChatProbe {
+        received_threads: Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Runs for ChatProbe {
+        async fn run(
+            &self,
+            _: &str,
+            thread: &str,
+            _: Option<String>,
+            _: Vec<Message>,
+        ) -> Result<StepOutcome, RunError> {
+            self.received_threads
+                .lock()
+                .unwrap()
+                .push(thread.to_owned());
+            Ok(StepOutcome::ended(
+                vec![Message::text(
+                    awaken_agent_contract::agent::message::Id("a1".into()),
+                    awaken_agent_contract::agent::message::Role::Assistant,
+                    "pong",
+                )],
+                EndCause::NaturalEnd,
+            ))
+        }
+        async fn resume(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: RunResume,
+        ) -> Result<StepOutcome, RunError> {
+            unreachable!()
+        }
+        async fn pending(&self, _: &str) -> Result<Option<Pending>, RunError> {
+            Ok(None)
+        }
+        async fn history(&self, _: &str) -> Result<Vec<Message>, RunError> {
+            Ok(Vec::new())
+        }
+        fn model(&self) -> String {
+            "chat-probe".into()
+        }
+    }
+
+    let probe = Arc::new(ChatProbe {
+        received_threads: Mutex::new(Vec::new()),
+    });
+    let app = awaken_protocol_ai_sdk::router(probe.clone(), OWNER.into());
+
+    // 1) Native DefaultChatTransport payload `{ id, messages }` routes to `chat_native_42`
+    let ok_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/ai-sdk/chat")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "id": "chat_native_42",
+                        "messages": [{
+                            "id": "u1",
+                            "role": "user",
+                            "parts": [{ "type": "text", "text": "ping" }]
+                        }]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_res.status(), StatusCode::OK);
+    let sse = body(ok_res).await;
+    assert!(sse.contains("pong"), "expected assistant reply, got {sse}");
+    assert_eq!(
+        probe.received_threads.lock().unwrap().as_slice(),
+        &["chat_native_42".to_owned()]
+    );
+
+    // 2) Conflicting `{ id, threadId }` fails closed before calling runtime
+    let bad_res = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/ai-sdk/chat")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "id": "chat_a",
+                        "threadId": "thr_b",
+                        "messages": [{
+                            "id": "u2",
+                            "role": "user",
+                            "parts": [{ "type": "text", "text": "conflict" }]
+                        }]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let bad_sse = body(bad_res).await;
+    assert!(
+        bad_sse.contains("conflicting threadId and id"),
+        "expected conflict error frame, got {bad_sse}"
+    );
+    assert_eq!(probe.received_threads.lock().unwrap().len(), 1);
+}

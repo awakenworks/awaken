@@ -27,10 +27,6 @@ pub fn session_is_unattempted_profiled_preparation(session: &PersistedSession) -
     session_has_unattempted_profiled_environment(session)
         && !session.has_active_activities()
         && session.running_interval.is_none()
-        && session.mcp.attachments.iter().all(|attachment| {
-            attachment.state
-                == awaken_session_configuration_contract::mcp::McpAttachmentState::Requested
-        })
 }
 
 /// Physical preparation facts shared by archive admission and credential
@@ -395,6 +391,17 @@ pub struct PersistedSession {
     pub execution: SessionExecutionState,
     /// Retention/public-visibility is independent from execution progress.
     pub disposition: SessionDisposition,
+    /// Optional per-Session retention overrides (idle suspend, auto-archive,
+    /// and post-archive deletion). Absent means inherit Environment defaults
+    /// and perform no automatic termination.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) retention_policy: Option<super::SessionRetentionPolicy>,
+    /// Optional per-Session strictly-narrowing permission checks
+    /// (`/v1/awaken/sessions/{id}/permission`). Absent means inherit the
+    /// Workspace baseline with no additional Session-scoped checks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) permission_configuration:
+        Option<awaken_runtime_contract::permission_evaluation::SessionPermissionConfiguration>,
     /// Durable intent/receipt state for terminal Runtime effects. Resource,
     /// Environment, artifact, and process cleanup project from this one fact.
     #[serde(deserialize_with = "crate::state::terminal_cleanup::deserialize_persisted_operation")]
@@ -491,6 +498,8 @@ impl PersistedSession {
             realization_progress: Default::default(),
             execution: SessionExecutionState::Preparing,
             disposition: Default::default(),
+            retention_policy: None,
+            permission_configuration: None,
             terminal_cleanup: Default::default(),
         }
     }

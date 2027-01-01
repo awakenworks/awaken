@@ -1406,6 +1406,7 @@ fn failed(messages: Vec<Message>, code: &str, message: &str) -> StepOutcome {
         EndCause::Error(Failure::Inference {
             code: code.into(),
             message: message.into(),
+            retry_after_secs: None,
         }),
     )
 }

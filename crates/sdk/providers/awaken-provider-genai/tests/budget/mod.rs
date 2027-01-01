@@ -2,6 +2,7 @@
 //!
 //! Adapters own no timeout; a test that needs tighter bounds than the default
 //! budget declares them here, exactly as Runtime or a probe would.
+#![allow(unreachable_pub)]
 use std::time::Duration;
 
 use awaken_runtime_contract::llm::{ModelAttemptTiming, ModelInferenceBudget};

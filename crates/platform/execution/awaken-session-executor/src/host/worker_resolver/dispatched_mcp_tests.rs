@@ -178,7 +178,7 @@ async fn undecodable_dispatched_runtime_projection_is_an_absorbing_resolution_fa
 
     let clock = std::sync::Arc::new(awaken_lease_testkit::ManualClock::new(0));
     let store = Arc::new(
-        awaken_dispatch::open_sqlite_dispatch_store_in_memory(clock)
+        awaken_dispatch_store::open_sqlite_dispatch_store_in_memory(clock)
             .await
             .expect("dispatch store"),
     );

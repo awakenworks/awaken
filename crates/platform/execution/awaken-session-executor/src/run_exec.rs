@@ -1076,11 +1076,14 @@ pub(crate) mod tests {
         // shared `finish` path; enumerating resume+failure would be redundant.
         let thread = "thread-router";
         let storage = tempfile::tempdir().unwrap();
-        let dispatch = Arc::new(
-            awaken_dispatch::open_sqlite_dispatch_store_in_memory(awaken_time::system_clock())
+        let dispatch =
+            Arc::new(
+                awaken_dispatch_store::open_sqlite_dispatch_store_in_memory(
+                    awaken_time::system_clock(),
+                )
                 .await
                 .expect("artifact test dispatch"),
-        );
+            );
         dispatch
             .enqueue(awaken_dispatch_contract::RunDispatch::new(activation(
                 "awaken",

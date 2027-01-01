@@ -4,13 +4,15 @@
 
 use super::plan::ContextPlan;
 use crate::SessionExecutionError;
-use crate::config::effective_tool_authorization;
+use crate::auto_permission::CommittedThreadAutoContextProvider;
+use crate::config::{effective_tool_authorization_with_auto, observing_tool_id_list};
 use crate::host::session::SkillDeliveryEvidence;
 use crate::host::session::input_projection::pre_authorized_tool_ids;
 use crate::host::session_ctx::{
     RuntimeContextPurpose, RuntimeEnvironmentAdmission, runtime_environment_admission,
 };
 use awaken_agent_contract::agent::thread::Id as ThreadId;
+use awaken_runtime::events::CommittedThreadView;
 use std::sync::Arc;
 
 pub(super) struct ContextResources {
@@ -298,8 +300,42 @@ pub(super) async fn acquire(
     };
     let skill_source_roots =
         host.session_skill_source_roots(thread, installed.as_ref(), &authored_skills_subdir)?;
-    let authorization =
-        effective_tool_authorization(&published_configuration, &pre_authorized, &toolsets);
+    let async_evaluator = if let Some(resolver) = &host.capabilities.agent.auto_permission_resolver
+    {
+        let workspace = host.capabilities.thread_workspace(thread)?;
+        resolver
+            .resolve_for_session(&workspace, thread, observing_tool_id_list())
+            .await
+            .map_err(|err| {
+                SessionExecutionError::internal(format!(
+                    "auto permission evaluator resolution failed: {err}"
+                ))
+            })?
+    } else {
+        None
+    };
+    let context_provider = async_evaluator.as_ref().map(|_| {
+        let descriptors = installed
+            .as_ref()
+            .map(|s| s.resolved_spec.tool_descriptors.as_slice())
+            .unwrap_or(&[]);
+        let commit_reader = commit.clone();
+        let provider: Arc<dyn awaken_ext_permission::AutoContextProvider> =
+            Arc::new(CommittedThreadAutoContextProvider::new(
+                Arc::new(move |tid| commit_reader.committed_messages(tid)),
+                thread_id.clone(),
+                false,
+                descriptors,
+            ));
+        provider
+    });
+    let authorization = effective_tool_authorization_with_auto(
+        &published_configuration,
+        &pre_authorized,
+        &toolsets,
+        async_evaluator,
+        context_provider,
+    );
     Ok(ContextResources {
         plan,
         env,

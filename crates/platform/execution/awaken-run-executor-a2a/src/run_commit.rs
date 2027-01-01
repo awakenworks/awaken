@@ -26,6 +26,7 @@ pub(super) async fn finish_missing_remote_operation(
         EndCause::Error(Failure::Inference {
             code: "a2a_durable_state_invalid".to_string(),
             message,
+            retry_after_secs: None,
         }),
     )
     .await

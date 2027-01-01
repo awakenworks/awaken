@@ -655,6 +655,7 @@ mod tests {
                 _ => EndCause::Error(Failure::Inference {
                     code: "binding_rejected".into(),
                     message: "model binding rejected: candidate is outside the frozen set".into(),
+                    retry_after_secs: None,
                 }),
             };
             assert_eq!(

@@ -239,7 +239,41 @@ fn compile_with_models(
             });
         }
         if seen.insert(descriptor.id.clone()) {
-            descriptors.push(descriptor.clone());
+            // Project the compiled target Agent ids into `properties.agent_id.enum`
+            // so Native-mode models (which do not expose `list_agents`) can select
+            // valid targets directly from the tool schema.
+            let projected = if let Some(multiagent) = config.multiagent.as_ref() {
+                let mut parameters = descriptor.model_parameters();
+                if let Some(agent_id_prop) = parameters
+                    .get_mut("properties")
+                    .and_then(|props| props.get_mut("agent_id"))
+                    .and_then(serde_json::Value::as_object_mut)
+                {
+                    let allowed: Vec<serde_json::Value> = multiagent
+                        .agents
+                        .iter()
+                        .filter(|target| target.advisor_model().is_none())
+                        .map(|target| {
+                            serde_json::Value::String(target.resolved_id(&config.id).into())
+                        })
+                        .collect();
+                    if !allowed.is_empty() {
+                        agent_id_prop.insert("enum".into(), serde_json::Value::Array(allowed));
+                    }
+                }
+                ToolDescriptor::pinned(
+                    "builtin:delegation",
+                    descriptor.id.clone(),
+                    descriptor.description.clone(),
+                    parameters,
+                )
+                .with_kind(descriptor.kind)
+                .with_recovery(descriptor.recovery_policy.clone())
+                .with_result_trust(descriptor.result_trust)
+            } else {
+                descriptor.clone()
+            };
+            descriptors.push(projected);
         }
     } else {
         descriptors.retain(|tool| tool.kind != ToolKind::AgentDelegation);
@@ -261,7 +295,7 @@ fn compile_with_models(
             ToolDescriptor::pinned(
                 "managed:advisor",
                 awaken_runtime_contract::resolved::ADVISOR_TOOL_ID,
-                "Consult the configured advisor model for a second opinion before continuing.",
+                "Consult the configured advisor model for a concise, tool-free second opinion on high-stakes decisions, architectural trade-offs, or when stuck. The advisor automatically sees the conversation so far; avoid calling it for routine steps.",
                 serde_json::json!({"type":"object","properties":{},"additionalProperties":false}),
             )
             .with_kind(ToolKind::Advisor)

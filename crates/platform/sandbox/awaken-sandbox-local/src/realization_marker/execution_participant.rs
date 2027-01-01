@@ -39,6 +39,7 @@ pub(crate) fn controlled_process_binding_for(
     }
 }
 
+#[cfg(target_os = "linux")]
 pub(crate) fn binding_from_evidence(
     root: &Path,
     evidence: &RealizationEvidence,
