@@ -102,6 +102,115 @@ pub const ENVIRONMENT_PROVISIONING_CODE: &str = "environment_provisioning";
 /// retry against the same provider cannot succeed.
 pub const ENVIRONMENT_REJECTED_CODE: &str = "environment_rejected";
 
+/// Stable `RunError` code when an Environment's original write-ahead Create,
+/// Rebuild, or source closure has not yet settled (`MaterializationPending`).
+pub const SESSION_ENVIRONMENT_MATERIALIZATION_PENDING_CODE: &str =
+    "session_environment_materialization_pending";
+/// Stable `RunError` code when an Environment receipt observed a stale
+/// realization lease.
+pub const SESSION_REALIZATION_STALE_CODE: &str = "session_realization_stale";
+/// Stable `RunError` code when an Environment receipt observed a stale
+/// projection revision or resource transition.
+pub const SESSION_ENVIRONMENT_RECEIPT_STALE_CODE: &str = "session_environment_receipt_stale";
+/// Stable `RunError` code of a provisioning wait with no provider deadline.
+const SESSION_ENVIRONMENT_PROVISIONING_UNBOUNDED_CODE: &str = "session_environment_provisioning";
+/// Stable `RunError` code of a provisioning wait observed at or after the
+/// provider's deadline.
+const SESSION_ENVIRONMENT_PROVISIONING_DEADLINE_ELAPSED_CODE: &str =
+    "session_environment_provisioning_deadline_elapsed";
+
+/// Default bounded realization retry budget shared across initial preparation,
+/// recovery, and dispatch retry exhaustion. Paired with
+/// [`transient_materialization_retry_backoff`] (15s -> 30s -> 60s -> 120s ->
+/// 240s -> 480s -> 600s = 1,545s / 25m45s across 7 waits before attempt 8
+/// exhausts), this survives real Kubernetes node autoscaling, pod eviction,
+/// and rolling upgrades without dying prematurely while remaining strictly
+/// bounded.
+pub const DEFAULT_REALIZATION_RETRY_BUDGET: u32 = 8;
+
+/// Base exponential backoff delay for transient Environment materialization
+/// and capacity-wait retries (attempt 1 -> 15s).
+pub const TRANSIENT_MATERIALIZATION_BACKOFF_BASE: std::time::Duration =
+    std::time::Duration::from_secs(15);
+
+/// Maximum per-attempt backoff delay for transient Environment materialization
+/// and capacity-wait retries (10 minutes).
+pub const TRANSIENT_MATERIALIZATION_BACKOFF_MAX: std::time::Duration =
+    std::time::Duration::from_secs(600);
+
+/// Whether `code` names a transient Environment materialization or capacity
+/// wait that should use [`transient_materialization_retry_backoff`] instead of
+/// short-burst millisecond retries.
+#[must_use]
+pub fn is_transient_materialization_code(code: &str) -> bool {
+    matches!(
+        code,
+        SESSION_ENVIRONMENT_MATERIALIZATION_PENDING_CODE
+            | ENVIRONMENT_UNAVAILABLE_CODE
+            | SESSION_ENVIRONMENT_PROVISIONING_UNBOUNDED_CODE
+            | SESSION_ENVIRONMENT_PROVISIONING_DEADLINE_ELAPSED_CODE
+            | SESSION_ENVIRONMENT_RECEIPT_STALE_CODE
+            | SESSION_REALIZATION_STALE_CODE
+    )
+}
+
+/// Bounded exponential backoff for transient Environment materialization and
+/// `Unavailable` retries: 15s -> 30s -> 60s -> 120s -> 240s -> 480s -> 600s.
+///
+/// Across [`DEFAULT_REALIZATION_RETRY_BUDGET`] (8 attempts = 7 inter-attempt
+/// waits), cumulative wait is 1,545s (25m45s) — long enough to survive
+/// Kubernetes node autoscaling and rolling upgrades while remaining strictly
+/// bounded and overflow-free for all `attempt: u64`.
+#[must_use]
+pub const fn transient_materialization_retry_backoff(attempt: u64) -> std::time::Duration {
+    let shift = if attempt <= 1 {
+        0
+    } else {
+        let s = attempt - 1;
+        if s > 31 { 31 } else { s as u32 }
+    };
+    let factor = 1_u64 << shift;
+    let base_secs = TRANSIENT_MATERIALIZATION_BACKOFF_BASE.as_secs();
+    let max_secs = TRANSIENT_MATERIALIZATION_BACKOFF_MAX.as_secs();
+    let secs = match base_secs.checked_mul(factor) {
+        Some(value) if value <= max_secs => value,
+        _ => max_secs,
+    };
+    std::time::Duration::from_secs(secs)
+}
+
+/// Durable earliest retry timestamp (Unix ms) for a Session whose latest
+/// realization failure was a transient materialization wait.
+///
+/// Uses the already-persisted `failed_at_unix_ms`, `last_error_code`, and
+/// spent budget on `PersistedSession.realization_progress`, so all Workers
+/// and co-located recovery sweeps obey the exact same bounded backoff schedule
+/// without extra schema or state. Returns `None` when no transient
+/// materialization failure is active or when the spent attempt count is 0
+/// (e.g. a refunded capacity deferral).
+#[must_use]
+pub fn realization_retry_not_before_ms(session: &PersistedSession) -> Option<u64> {
+    let progress = session.realization_progress();
+    let failed_at = progress.failed_at_unix_ms()?;
+    let code = progress.last_error_code()?;
+    if !is_transient_materialization_code(code) {
+        return None;
+    }
+    let spent = spent_realization_budget(session);
+    if spent == 0 {
+        return None;
+    }
+    let delay_ms = transient_materialization_retry_backoff(u64::from(spent)).as_millis() as u64;
+    Some(failed_at.saturating_add(delay_ms))
+}
+
+/// Whether `session` is currently within its bounded transient materialization
+/// retry backoff window at `now_ms`.
+#[must_use]
+pub fn is_realization_retry_deferred(session: &PersistedSession, now_ms: u64) -> bool {
+    realization_retry_not_before_ms(session).is_some_and(|not_before| now_ms < not_before)
+}
+
 /// Stable `RunError` code of a Rebuild whose closed Environment source has
 /// nothing to rebuild from (no live checkpoint, retained volume or
 /// Repository). It is a state conflict (HTTP 409) that no retry can resolve.
@@ -139,7 +248,10 @@ pub fn terminal_realization_failure_code(code: &str, retries_exhausted: bool) ->
 /// is a lost compare-and-swap race that a fresh read may win, so it retries;
 /// a code listed here names a conflict with committed state that no retry can
 /// change, so the Worker fails it once instead of spending its budget.
-const PERMANENT_CONFLICT_CODES: &[&str] = &[SESSION_ENVIRONMENT_REBUILD_SOURCE_UNAVAILABLE_CODE];
+const PERMANENT_CONFLICT_CODES: &[&str] = &[
+    SESSION_ENVIRONMENT_REBUILD_SOURCE_UNAVAILABLE_CODE,
+    "session_terminal",
+];
 
 /// Whether `code` names a permanent state conflict rather than a lost race.
 #[must_use]
@@ -525,6 +637,21 @@ fn capacity_failures_never_consume_or_exhaust_the_realization_budget() {
             assert!(!capacity);
             assert!(!retryable || attempts >= budget);
         }
+    }
+}
+
+#[cfg(kani)]
+/// @obligation session_realization.control_failure_disposition_and_current_owner_loss_are_total_exact_and_terminal_absorbing
+#[kani::proof]
+fn transient_materialization_backoff_is_bounded_monotonic_and_overflow_free() {
+    let attempt: u64 = kani::any();
+    let delay = transient_materialization_retry_backoff(attempt);
+    let next = transient_materialization_retry_backoff(attempt.saturating_add(1));
+    assert!(delay >= TRANSIENT_MATERIALIZATION_BACKOFF_BASE);
+    assert!(delay <= TRANSIENT_MATERIALIZATION_BACKOFF_MAX);
+    assert!(next >= delay);
+    if attempt >= 7 {
+        assert_eq!(delay, TRANSIENT_MATERIALIZATION_BACKOFF_MAX);
     }
 }
 
@@ -1092,6 +1219,238 @@ mod tests {
                 .retry_after()
                 .is_none(),
             "E1 neutral failure has no invented hint"
+        );
+    }
+
+    #[test]
+    fn transient_materialization_retry_backoff_bva_and_total_window() {
+        // BVA on transient materialization backoff schedule:
+        // B1 attempt=0|1 -> base 15s; B2 doubling across attempts 2..=6;
+        // B3 cap at attempt=7 (600s) and saturation at attempt=8, 64, u64::MAX;
+        // B4 cumulative budget across DEFAULT_REALIZATION_RETRY_BUDGET (8 attempts
+        //    = 7 inter-attempt waits) is 1,545s (25m45s >= 20m node-autoscale window)
+        //    and strictly finite/bounded;
+        // B5 code classification distinguishes transient materialization codes from
+        //    permanent/capacity/unknown codes.
+        use std::time::Duration as D;
+        let expected_points = [
+            (0_u64, D::from_secs(15)),
+            (1, D::from_secs(15)),
+            (2, D::from_secs(30)),
+            (3, D::from_secs(60)),
+            (4, D::from_secs(120)),
+            (5, D::from_secs(240)),
+            (6, D::from_secs(480)),
+            (7, D::from_secs(600)),
+            (8, D::from_secs(600)),
+            (32, D::from_secs(600)),
+            (64, D::from_secs(600)),
+            (u64::MAX, D::from_secs(600)),
+        ];
+        for (attempt, expected) in expected_points {
+            assert_eq!(
+                transient_materialization_retry_backoff(attempt),
+                expected,
+                "B1-B3 attempt={attempt}"
+            );
+        }
+        let total_wait_before_exhaustion: D = (1..u64::from(DEFAULT_REALIZATION_RETRY_BUDGET))
+            .map(transient_materialization_retry_backoff)
+            .sum();
+        assert_eq!(
+            total_wait_before_exhaustion,
+            D::from_secs(1_545),
+            "B4 exact cumulative backoff across 7 inter-attempt waits"
+        );
+        assert!(
+            total_wait_before_exhaustion >= D::from_secs(20 * 60),
+            "B4 must cover >= 20m Kubernetes node autoscaling recovery window"
+        );
+        for code in [
+            SESSION_ENVIRONMENT_MATERIALIZATION_PENDING_CODE,
+            ENVIRONMENT_UNAVAILABLE_CODE,
+            SESSION_ENVIRONMENT_PROVISIONING_UNBOUNDED_CODE,
+            SESSION_ENVIRONMENT_PROVISIONING_DEADLINE_ELAPSED_CODE,
+            SESSION_ENVIRONMENT_RECEIPT_STALE_CODE,
+            SESSION_REALIZATION_STALE_CODE,
+        ] {
+            assert!(
+                is_transient_materialization_code(code),
+                "B5 transient {code}"
+            );
+        }
+        for code in [
+            ENVIRONMENT_CAPACITY_UNAVAILABLE_CODE,
+            ENVIRONMENT_PROVISIONING_CODE,
+            ENVIRONMENT_REJECTED_CODE,
+            SESSION_ENVIRONMENT_REBUILD_SOURCE_UNAVAILABLE_CODE,
+            "invalid_request",
+            "",
+        ] {
+            assert!(
+                !is_transient_materialization_code(code),
+                "B5 non-transient {code}"
+            );
+        }
+    }
+
+    #[test]
+    fn realization_retry_not_before_ms_honors_code_attempts_and_saturates() {
+        // Decision table for durable realization retry gating:
+        // R1 no failed_at_unix_ms -> None;
+        // R2 non-transient or absent code -> None;
+        // R3 transient code + spent=0 (e.g. refunded capacity) -> None;
+        // R4 transient code + Preparing attempts=1..=7 -> failed_at + backoff(attempts);
+        // R5 transient code + Running uncounted_failures=1..=7 -> failed_at + backoff(uncounted);
+        // R6 failed_at near u64::MAX saturates without wrap.
+        let base_session = |execution: &str,
+                            attempts: u32,
+                            uncounted: u32,
+                            failed_at: Option<u64>,
+                            code: Option<&str>|
+         -> PersistedSession {
+            let holder = awaken_agent_contract::credential::PlaintextHolder::new(
+                awaken_agent_contract::credential::PlaintextBoundary::Workload,
+                "awaken.workload.acp",
+            );
+            let baseline = awaken_session_configuration_contract::SessionBaseline::compile(
+                awaken_session_configuration_contract::SessionBaselineInputs {
+                    environment: awaken_session_configuration_contract::EnvironmentSnapshot {
+                        environment_id: "env_default".into(),
+                        revision: awaken_environment_contract::EnvironmentRevision(1),
+                        self_hosted: false,
+                        config_fingerprint:
+                            awaken_session_configuration_contract::EnvironmentFingerprint(
+                                "env-1".into(),
+                            ),
+                        sandbox: Default::default(),
+                        sandbox_provisioning: Default::default(),
+                        idle_retention: Default::default(),
+                        packages: Default::default(),
+                        prepared_image: None,
+                        network: awaken_session_configuration_contract::SessionNetworkPolicy::None,
+                        credential_realization:
+                            awaken_credential_contract::CredentialRealizationProfile {
+                                inference_holder: holder.clone(),
+                                mcp_holder: holder.clone(),
+                                resource_holder: holder,
+                            },
+                    },
+                    runtime_placement: awaken_session_types::SessionRuntimePlacement::Worker,
+                    mcp_authoring: Default::default(),
+                    agent_id: "coder".into(),
+                    agent_revision: None,
+                    model_override: None,
+                    model: "model-1".into(),
+                    runtime: Some("native".into()),
+                    delegate_ids: Vec::new(),
+                    toolsets: Vec::new(),
+                    mounts: Vec::new(),
+                    env: Vec::new(),
+                    prompts: Vec::new(),
+                    transcript_prefix: None,
+                },
+            );
+            let mut session = PersistedSession::frozen_with_budget(
+                "sesn_backoff",
+                baseline,
+                Default::default(),
+                Default::default(),
+                None,
+                Default::default(),
+                Default::default(),
+                Default::default(),
+            );
+            session.execution = match execution {
+                "preparing" => SessionExecutionState::Preparing,
+                "running" => SessionExecutionState::Running,
+                "idle" => SessionExecutionState::Idle,
+                other => panic!("unexpected fixture execution {other}"),
+            };
+            let mut value = serde_json::to_value(session).expect("serialize fixture");
+            value["realization_progress"] = serde_json::json!({
+                "attempts": attempts,
+                "uncounted_failures": uncounted,
+                "failed_at_unix_ms": failed_at,
+                "last_error_code": code,
+            });
+            serde_json::from_value(value).expect("valid persisted session fixture")
+        };
+
+        assert_eq!(
+            realization_retry_not_before_ms(&base_session(
+                "preparing",
+                1,
+                0,
+                None,
+                Some(SESSION_ENVIRONMENT_MATERIALIZATION_PENDING_CODE),
+            )),
+            None,
+            "R1"
+        );
+        assert_eq!(
+            realization_retry_not_before_ms(&base_session("preparing", 1, 0, Some(10_000), None)),
+            None,
+            "R2 absent code"
+        );
+        assert_eq!(
+            realization_retry_not_before_ms(&base_session(
+                "preparing",
+                1,
+                0,
+                Some(10_000),
+                Some("mcp_connection_failed"),
+            )),
+            None,
+            "R2 non-materialization code"
+        );
+        assert_eq!(
+            realization_retry_not_before_ms(&base_session(
+                "preparing",
+                0,
+                0,
+                Some(10_000),
+                Some(SESSION_ENVIRONMENT_MATERIALIZATION_PENDING_CODE),
+            )),
+            None,
+            "R3 refunded capacity leaves spent=0"
+        );
+        for attempt in 1_u32..=7 {
+            let expected = 10_000
+                + transient_materialization_retry_backoff(u64::from(attempt)).as_millis() as u64;
+            assert_eq!(
+                realization_retry_not_before_ms(&base_session(
+                    "preparing",
+                    attempt,
+                    0,
+                    Some(10_000),
+                    Some(SESSION_ENVIRONMENT_MATERIALIZATION_PENDING_CODE),
+                )),
+                Some(expected),
+                "R4 Preparing attempt={attempt}"
+            );
+            assert_eq!(
+                realization_retry_not_before_ms(&base_session(
+                    "running",
+                    0,
+                    attempt,
+                    Some(10_000),
+                    Some(ENVIRONMENT_UNAVAILABLE_CODE),
+                )),
+                Some(expected),
+                "R5 Running uncounted={attempt}"
+            );
+        }
+        assert_eq!(
+            realization_retry_not_before_ms(&base_session(
+                "preparing",
+                7,
+                0,
+                Some(u64::MAX - 10),
+                Some(SESSION_ENVIRONMENT_MATERIALIZATION_PENDING_CODE),
+            )),
+            Some(u64::MAX),
+            "R6 saturating add without overflow"
         );
     }
 }

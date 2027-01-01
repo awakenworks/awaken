@@ -185,6 +185,9 @@ impl SessionAggregate {
     pub fn configuration(
         &mut self,
     ) -> Result<SessionConfigurationOperations<'_>, SessionAggregateCommandError> {
+        if self.state.is_terminal() {
+            return Err(SessionAggregateCommandError::ConfigurationTerminal);
+        }
         if !crate::state::session_admits_update(
             &self.state,
             crate::state::SessionUpdateKind::Authoring,
@@ -329,8 +332,10 @@ mod events;
 /// Typed rejection of a controlled root command. Rejection changes no durable state.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum SessionAggregateCommandError {
-    #[error("Session configuration requires a nonterminal Idle root")]
+    #[error("Session configuration requires an idle Session")]
     ConfigurationNotIdle,
+    #[error("terminated or archived Session cannot be updated")]
+    ConfigurationTerminal,
     #[error("Session frozen authoring policy does not permit changing tools")]
     FrozenTools,
     #[error("budgeted Session cannot enable additional metered server tools; create a new Session")]

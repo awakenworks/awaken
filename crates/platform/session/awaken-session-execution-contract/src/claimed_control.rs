@@ -63,6 +63,11 @@ impl ClaimedSessionControlError {
     }
 
     #[must_use]
+    pub const fn failure(&self) -> &SessionRealizationControlFailure {
+        &self.0
+    }
+
+    #[must_use]
     pub const fn disposition(&self) -> SessionRealizationControlDisposition {
         self.0.disposition()
     }

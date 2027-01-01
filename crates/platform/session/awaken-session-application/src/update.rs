@@ -85,8 +85,10 @@ pub struct SessionUpdateOutcome {
 pub enum SessionUpdateError {
     #[error("Session was not found")]
     NotFound,
-    #[error("Session agent updates require an idle Session")]
+    #[error("Session updates require an idle Session")]
     NotIdle,
+    #[error("terminated or archived Session cannot be updated")]
+    Terminal,
     #[error("Session baseline is not frozen")]
     NotFrozen,
     #[error("Session revision conflict")]
@@ -152,9 +154,10 @@ fn claimed_preparation_error(
     use awaken_session_execution_contract::SessionRealizationControlFailure as Failure;
     match error {
         Failure::NotReady => SessionUpdateError::NotIdle,
+        Failure::Terminal => SessionUpdateError::Terminal,
         Failure::Conflict => SessionUpdateError::Conflict,
         Failure::NotFound => SessionUpdateError::NotFound,
-        Failure::Invalid(_) | Failure::Internal(_) | Failure::Retired | Failure::Terminal => {
+        Failure::Invalid(_) | Failure::Internal(_) | Failure::Retired => {
             SessionUpdateError::Rejected(RunError::bad_request(error.to_string()))
         }
         Failure::Unavailable(_) | Failure::StaleOwnership => {
@@ -276,6 +279,9 @@ fn configuration_failure(
         awaken_session_contract::SessionAggregateCommandError::ConfigurationNotIdle => {
             SessionUpdateError::NotIdle
         }
+        awaken_session_contract::SessionAggregateCommandError::ConfigurationTerminal => {
+            SessionUpdateError::Terminal
+        }
         error => SessionUpdateError::Rejected(RunError::bad_request(error.to_string())),
     }
 }
@@ -384,6 +390,9 @@ fn compile_update_tool_settings(
                 &context.activation().run_id,
             )
         });
+    if session.is_terminal() {
+        return Err(SessionUpdateError::Terminal);
+    }
     if !awaken_session_contract::session_admits_update(session, kind) && !claimed_credential {
         return Err(SessionUpdateError::NotIdle);
     }
@@ -1120,9 +1129,10 @@ impl SessionUpdateCommands {
                 SessionFieldUpdate::Clear => None,
                 SessionFieldUpdate::Replace(limit) => Some(*limit),
             };
-            session.budget().update_limit(limit).map_err(|error| {
-                SessionUpdateError::Rejected(RunError::bad_request(error.to_string()))
-            })?;
+            session
+                .budget()
+                .update_limit(limit)
+                .map_err(configuration_failure)?;
         }
 
         let changes =

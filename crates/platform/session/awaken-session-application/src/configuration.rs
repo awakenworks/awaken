@@ -62,7 +62,13 @@ impl Default for SessionApplicationConfiguration {
         Self {
             execution_placement: SessionExecutionPlacement::default(),
             local_realization_owner: "local-runtime".into(),
-            realization_retry_budget: 3,
+            // Paired with the bounded exponential transient materialization
+            // backoff (15s..600s, 1,545s / 25m45s across 7 inter-attempt waits)
+            // so transient node Pod-slot saturation / autoscaling does not
+            // permanently terminate a Session prematurely while remaining
+            // strictly bounded.
+            realization_retry_budget:
+                awaken_session_execution_contract::DEFAULT_REALIZATION_RETRY_BUDGET,
         }
     }
 }

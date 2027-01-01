@@ -108,9 +108,9 @@ pub enum SessionUpdateKind {
 ///
 /// | Rule | kind | Idle | unstarted Preparing | other live (started Preparing, Activating, Running, Rescheduling) | terminal |
 /// |---|---|---|---|---|---|
-/// | U1 | Authoring | admit | admit | NotIdle | NotIdle |
-/// | U2 | BudgetTightening | admit | admit | admit | NotIdle |
-/// | U3 | CredentialLifecycle | admit | admit | admit only for an unattempted Frozen preparation with recorded empty materialization (reserved Runs allowed) | NotIdle |
+/// | U1 | Authoring | admit | admit | NotIdle | Terminal |
+/// | U2 | BudgetTightening | admit | admit | admit | Terminal |
+/// | U3 | CredentialLifecycle | admit | admit | admit only for an unattempted Frozen preparation with recorded empty materialization (reserved Runs allowed) | Terminal |
 ///
 /// An unstarted Session is admitted exactly as an Idle one: no realization
 /// effect, reserved Run or Running interval has read its configuration, so

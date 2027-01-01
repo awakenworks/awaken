@@ -268,6 +268,12 @@ impl SessionCredentialRolloutAdoption {
                 }
                 continue;
             }
+            if claimed.is_none() && session.is_terminal() {
+                tracing::info!(rollout_id = %event.id, session_id = %session.session_id,
+                    phase = "session_adoption", failure = "terminal",
+                    "skipping terminal Session during Managed credential rollout");
+                continue;
+            }
             if claimed.is_none()
                 && !awaken_session_contract::session_can_adopt_mcp_credential_lifecycle(&session)
             {
@@ -338,6 +344,7 @@ impl SessionCredentialRolloutAdoption {
                             ClaimedCredentialPreparationFailure::Unavailable
                         }
                         SessionUpdateError::NotFrozen
+                        | SessionUpdateError::Terminal
                         | SessionUpdateError::IdempotencyMismatch
                         | SessionUpdateError::Rejected(_) => {
                             ClaimedCredentialPreparationFailure::Invalid
@@ -363,12 +370,14 @@ impl SessionCredentialRolloutAdoption {
                     }
                 }
                 Err(error) => {
+                    let is_terminal = matches!(error, SessionUpdateError::Terminal);
                     let (phase, failure) = match error {
                         SessionUpdateError::ProjectionAfterCommit { .. } => {
                             ("projection_after_commit", "projection")
                         }
                         SessionUpdateError::NotFound => ("session_adoption", "not_found"),
                         SessionUpdateError::NotIdle => ("session_adoption", "not_idle"),
+                        SessionUpdateError::Terminal => ("session_adoption", "terminal"),
                         SessionUpdateError::NotFrozen => ("session_adoption", "not_frozen"),
                         SessionUpdateError::Conflict => ("session_adoption", "conflict"),
                         SessionUpdateError::IdempotencyMismatch => {
@@ -378,9 +387,15 @@ impl SessionCredentialRolloutAdoption {
                         SessionUpdateError::Realization(_) => ("session_adoption", "realization"),
                         SessionUpdateError::Unavailable(_) => ("session_adoption", "unavailable"),
                     };
-                    tracing::warn!(rollout_id = %event.id, session_id = %session.session_id,
-                        phase, failure, "Managed credential rollout remains pending");
-                    pending = true;
+                    if is_terminal && claimed.is_none() {
+                        tracing::info!(rollout_id = %event.id, session_id = %session.session_id,
+                            phase, failure,
+                            "skipping terminal Session during Managed credential rollout");
+                    } else {
+                        tracing::warn!(rollout_id = %event.id, session_id = %session.session_id,
+                            phase, failure, "Managed credential rollout remains pending");
+                        pending = true;
+                    }
                 }
             }
         }

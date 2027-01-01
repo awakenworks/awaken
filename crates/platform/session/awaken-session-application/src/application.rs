@@ -797,11 +797,11 @@ impl RepositoryEnvironmentBindingSink {
                             awaken_session_contract::SessionEnvironmentRejection::MaterializationPending
                         )
                 ) {
-                    "session_environment_materialization_pending"
+                    awaken_session_execution_contract::SESSION_ENVIRONMENT_MATERIALIZATION_PENDING_CODE
                 } else if matches!(error, SessionEnvironmentReceiptError::RealizationStale) {
-                    "session_realization_stale"
+                    awaken_session_execution_contract::SESSION_REALIZATION_STALE_CODE
                 } else {
-                    "session_environment_receipt_stale"
+                    awaken_session_execution_contract::SESSION_ENVIRONMENT_RECEIPT_STALE_CODE
                 };
                 RunError::unavailable_classified(code, error.to_string())
             }

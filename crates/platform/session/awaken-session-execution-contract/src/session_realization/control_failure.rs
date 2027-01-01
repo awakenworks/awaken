@@ -110,7 +110,11 @@ impl From<SessionRealizationControlFailure> for awaken_runtime_contract::runs::R
             ),
             C::Conflict => Self::conflict(error.to_string()),
             C::NotFound => Self::bad_request_classified("not_found", error.to_string()),
-            C::Retired | C::Terminal => Self::bad_request(error.to_string()),
+            C::Retired => Self::bad_request(error.to_string()),
+            C::Terminal => Self::conflict_classified(
+                "session_terminal",
+                "terminated or archived session cannot be realized",
+            ),
             C::Invalid(message) => Self::bad_request(message),
             C::Unavailable(_) => Self::unavailable(error.to_string()),
             C::Internal(message) => Self::classified("session_realization_invalid", message),

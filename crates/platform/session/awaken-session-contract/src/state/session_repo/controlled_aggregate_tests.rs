@@ -603,13 +603,58 @@ fn session_update_admission_follows_its_kind_by_execution_decision_table() {
             assert!(!admits(session, kind), "{kind:?} terminal {state}");
         }
     }
-    // The aggregate's configuration capability is the same U1 decision.
-    for (session, admitted) in [(unstarted.clone(), true), (started[0].1.clone(), false)] {
-        let mut aggregate = SessionAggregate::try_from(session).unwrap();
+    // The aggregate's configuration capability separates live non-idle
+    // (`ConfigurationNotIdle`) from terminal/archived (`ConfigurationTerminal`).
+    let mut archived = idle.clone();
+    archived.disposition = crate::state::SessionDisposition::Archived {
+        archived_at: "2026-09-07T00:00:00Z".into(),
+        archived_at_unix_ms: Some(1_000),
+    };
+    assert!(
+        SessionAggregate::try_from(unstarted.clone())
+            .unwrap()
+            .configuration()
+            .is_ok(),
+        "U1 unstarted Preparing admits configuration"
+    );
+    assert!(
+        SessionAggregate::try_from(idle.clone())
+            .unwrap()
+            .configuration()
+            .is_ok(),
+        "U1 Idle admits configuration"
+    );
+    for (label, session) in started.iter().chain(other_live.iter()) {
         assert_eq!(
-            aggregate.configuration().is_ok(),
-            admitted,
-            "U1 aggregate gate"
+            SessionAggregate::try_from(session.clone())
+                .unwrap()
+                .configuration()
+                .err(),
+            Some(SessionAggregateCommandError::ConfigurationNotIdle),
+            "U1 live non-idle {label} returns ConfigurationNotIdle"
+        );
+    }
+    for (label, session) in terminal
+        .iter()
+        .map(|(l, s)| (*l, s))
+        .chain(std::iter::once(("archived", &archived)))
+    {
+        assert_eq!(
+            SessionAggregate::try_from(session.clone())
+                .unwrap()
+                .configuration()
+                .err(),
+            Some(SessionAggregateCommandError::ConfigurationTerminal),
+            "U1 terminal {label} returns ConfigurationTerminal"
+        );
+        assert_eq!(
+            SessionAggregate::try_from(session.clone())
+                .unwrap()
+                .budget()
+                .update_limit(None)
+                .err(),
+            Some(SessionAggregateCommandError::ConfigurationTerminal),
+            "U2 terminal {label} budget update returns ConfigurationTerminal"
         );
     }
 }

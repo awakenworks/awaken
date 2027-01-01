@@ -115,7 +115,9 @@ impl Default for DispatchServiceConfig {
             // Cross-node wake drives prompt work; fallback reads need not hit
             // the durable queue twenty times per second while it is idle.
             poll_interval: awaken_deployment_config::DEFAULT_DISPATCH_POLL_INTERVAL,
-            max_attempts: 5,
+            max_attempts: u64::from(
+                awaken_session_execution_contract::DEFAULT_REALIZATION_RETRY_BUDGET,
+            ),
             dead_letter_ttl: None,
             terminal_reconciliation_interval: Some(Duration::from_secs(30)),
             sample_dispatch_queue_depth: true,

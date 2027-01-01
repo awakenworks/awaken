@@ -5649,17 +5649,23 @@ async fn update_admission_uses_only_durable_session_status() {
         .expect("U1");
     assert_eq!(updated.session.title.as_deref(), Some("accepted"), "U1");
 
-    for (rule, id) in [("U2", "update-running"), ("U3", "update-terminal")] {
+    for (rule, id, expect_terminal) in [
+        ("U2", "update-running", false),
+        ("U3", "update-terminal", true),
+    ] {
         let before = repo.get(&SessionId::from(id)).await.expect(rule);
-        assert!(
-            matches!(
-                app.update_commands
-                    .update_session(&SessionId::from(id), command("rejected"))
-                    .await,
-                Err(SessionUpdateError::NotIdle)
-            ),
-            "{rule}"
-        );
+        let actual = app
+            .update_commands
+            .update_session(&SessionId::from(id), command("rejected"))
+            .await;
+        if expect_terminal {
+            assert!(
+                matches!(actual, Err(SessionUpdateError::Terminal)),
+                "{rule}"
+            );
+        } else {
+            assert!(matches!(actual, Err(SessionUpdateError::NotIdle)), "{rule}");
+        }
         assert_eq!(
             repo.get(&SessionId::from(id)).await.expect(rule),
             before,

@@ -68,12 +68,17 @@ pub use control_failure::{
 };
 mod effect_failure;
 pub use effect_failure::{
-    ENVIRONMENT_CAPACITY_UNAVAILABLE_CODE, ENVIRONMENT_PROVISIONING_CODE,
-    ENVIRONMENT_REJECTED_CODE, ENVIRONMENT_UNAVAILABLE_CODE, MCP_CONNECTION_EXHAUSTED_CODE,
-    RealizationFailureOutcome, SESSION_ENVIRONMENT_REBUILD_SOURCE_UNAVAILABLE_CODE,
-    SessionRealizationEffectFailure, effect_failure_disposition, environment_effect_error,
-    is_environment_effect_code, is_not_ready_code, is_permanent_conflict_code,
-    provisioning_disposition, terminal_realization_failure_code,
+    DEFAULT_REALIZATION_RETRY_BUDGET, ENVIRONMENT_CAPACITY_UNAVAILABLE_CODE,
+    ENVIRONMENT_PROVISIONING_CODE, ENVIRONMENT_REJECTED_CODE, ENVIRONMENT_UNAVAILABLE_CODE,
+    MCP_CONNECTION_EXHAUSTED_CODE, RealizationFailureOutcome,
+    SESSION_ENVIRONMENT_MATERIALIZATION_PENDING_CODE,
+    SESSION_ENVIRONMENT_REBUILD_SOURCE_UNAVAILABLE_CODE, SESSION_ENVIRONMENT_RECEIPT_STALE_CODE,
+    SESSION_REALIZATION_STALE_CODE, SessionRealizationEffectFailure,
+    TRANSIENT_MATERIALIZATION_BACKOFF_BASE, TRANSIENT_MATERIALIZATION_BACKOFF_MAX,
+    effect_failure_disposition, environment_effect_error, is_environment_effect_code,
+    is_not_ready_code, is_permanent_conflict_code, is_realization_retry_deferred,
+    is_transient_materialization_code, provisioning_disposition, realization_retry_not_before_ms,
+    terminal_realization_failure_code, transient_materialization_retry_backoff,
 };
 pub use lease_receipt::{ObservedSessionRealizationLease, SessionRealizationLeaseReceipt};
 mod terminal_cleanup_authorization;

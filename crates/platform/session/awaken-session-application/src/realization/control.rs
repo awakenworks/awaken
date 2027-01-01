@@ -6,14 +6,12 @@
 use super::*;
 use crate::mutation::ROOT_CAS_ATTEMPTS;
 use awaken_session_application_contract::ExecutableProjectionAdmission;
-use awaken_session_execution_contract::SessionRealizationTarget;
 use awaken_session_execution_contract::{
     AcknowledgeSessionRealization, ActivateSessionRealization, FailSessionRealization,
     RenewSessionRealization, SessionRealizationControl, SessionRealizationLeaseReceipt,
+    SessionRealizationTarget,
 };
 use std::collections::BTreeSet;
-
-use std::sync::Arc;
 use tracing::Instrument as _;
 
 /// Apply one validated activation to the candidate root: commit the prepared
@@ -1400,7 +1398,9 @@ impl awaken_session_execution_contract::SessionPreparationControl for SessionRea
                         Err(SessionRepositoryError::NotFound) => continue,
                         Err(error) => return Err(repository_control(error)),
                     };
-                    if !current.is_run_free_preparation_candidate() {
+                    if !current.is_run_free_preparation_candidate()
+                        || is_realization_retry_deferred(&current, self.clock.now_ms())
+                    {
                         continue;
                     }
                     let compiler = self.execution_admission.placement.as_ref();

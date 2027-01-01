@@ -120,13 +120,17 @@ impl ManagedState {
         })
     }
 
-    fn map_resource_manifest_error(
+    pub(super) fn map_resource_manifest_error(
         error: awaken_session_application::SessionResourceManifestError,
     ) -> StateError {
         use awaken_session_application::SessionResourceManifestError as Error;
         match error {
             Error::NotFound => StateError::NotFound,
-            Error::Terminal | Error::Conflict => StateError::Conflict,
+            Error::Terminal => StateError::Run(RunError::conflict_classified(
+                "session_terminal",
+                "terminated or archived session cannot modify resources",
+            )),
+            Error::Conflict => StateError::Conflict,
             Error::IdempotencyMismatch => StateError::IdempotencyMismatch,
             Error::Rejected(error) => StateError::Run(error),
             Error::ProjectionAfterCommit { source, .. } => Self::map_preparation_error(source),

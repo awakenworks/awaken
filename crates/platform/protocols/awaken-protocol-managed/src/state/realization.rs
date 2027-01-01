@@ -14,8 +14,7 @@ impl ManagedState {
         match error {
             SessionRealizationControlFailure::NotFound => StateError::NotFound,
             SessionRealizationControlFailure::Conflict
-            | SessionRealizationControlFailure::Retired
-            | SessionRealizationControlFailure::Terminal => StateError::Conflict,
+            | SessionRealizationControlFailure::Retired => StateError::Conflict,
             error => StateError::Run(error.into()),
         }
     }

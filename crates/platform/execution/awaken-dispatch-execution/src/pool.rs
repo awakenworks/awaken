@@ -1327,9 +1327,29 @@ pub(crate) fn is_stalled_session_realization_error(error: &Error) -> bool {
     )
 }
 
+/// Bounded exponential backoff for transient Environment materialization and
+/// `Unavailable` execution retries (15s -> 30s -> 60s -> 120s -> 240s -> 480s
+/// -> 600s). Across the default 8-attempt budget (7 waits), total elapsed
+/// backoff is 1,545s (25m45s), surviving Kubernetes node autoscaling and
+/// rolling upgrades while staying strictly bounded.
+pub(crate) fn transient_materialization_retry_backoff(attempt: u64) -> Duration {
+    awaken_session_execution_contract::transient_materialization_retry_backoff(attempt)
+}
+
+pub(crate) fn is_transient_materialization_or_unavailable_error(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::Execution(awaken_runtime_contract::execution::Error::Diagnostic(
+            diagnostic,
+        )) if diagnostic.kind() == awaken_runtime_contract::diagnostic::RuntimeErrorKind::Unavailable
+    )
+}
+
 pub(crate) fn claim_retry_backoff(error: &Error, claim: &crate::RunClaim) -> Duration {
     if is_blocked_predecessor_error(error) || is_stalled_session_realization_error(error) {
         blocked_predecessor_retry_backoff(claim.epoch)
+    } else if is_transient_materialization_or_unavailable_error(error) {
+        transient_materialization_retry_backoff(claim.epoch)
     } else {
         claim_failure_backoff(claim.epoch)
     }
@@ -2097,6 +2117,91 @@ mod in_flight_tests {
         assert_eq!(
             claim_retry_backoff(&ordinary_conflict, &high_claim),
             Duration::from_secs(30)
+        );
+    }
+
+    #[test]
+    fn transient_materialization_and_unavailable_retries_span_node_autoscale_window() {
+        // BVA on transient materialization / RuntimeErrorKind::Unavailable
+        // backoff through `claim_retry_backoff`:
+        // T1 MaterializationPending and EnvironmentUnavailable diagnostics at
+        //    epochs 0, 1, 2, 3, 4, 5, 6, 7, 8, u64::MAX follow 15s..600s;
+        // T2 cumulative backoff across DispatchServiceConfig::default().max_attempts
+        //    (8 attempts => 7 inter-attempt waits) is 1,545s (25m45s >= 20m) and
+        //    strictly bounded;
+        // T3 Conflict / Internal / untyped Execution errors retain the prompt
+        //    claim_failure_backoff (250ms..30s).
+        use awaken_runtime_contract::diagnostic::{RuntimeDiagnostic, RuntimeErrorKind};
+        let make_diag = |kind: RuntimeErrorKind, code: &str| {
+            Error::Execution(
+                RuntimeDiagnostic::new(kind, code.to_string(), std::io::Error::other("transient"))
+                    .into(),
+            )
+        };
+        let materialization_pending = make_diag(
+            RuntimeErrorKind::Unavailable,
+            awaken_session_execution_contract::SESSION_ENVIRONMENT_MATERIALIZATION_PENDING_CODE,
+        );
+        let env_unavailable = make_diag(
+            RuntimeErrorKind::Unavailable,
+            awaken_session_execution_contract::ENVIRONMENT_UNAVAILABLE_CODE,
+        );
+        let generic_unavailable = make_diag(RuntimeErrorKind::Unavailable, "unavailable");
+        let conflict_diag = make_diag(RuntimeErrorKind::Conflict, "conflict");
+        let internal_diag = make_diag(RuntimeErrorKind::Internal, "internal");
+        let plain_execution = Error::Execution(
+            awaken_runtime_contract::execution::Error::Execution("boom".into()),
+        );
+
+        let claim_at = |attempt: u64| crate::RunClaim {
+            run_id: RunId("run-mat-pending".into()),
+            owner: "worker-a".into(),
+            epoch: attempt,
+        };
+        for (epoch, expected) in [
+            (0_u64, Duration::from_secs(15)),
+            (1, Duration::from_secs(15)),
+            (2, Duration::from_secs(30)),
+            (3, Duration::from_secs(60)),
+            (4, Duration::from_secs(120)),
+            (5, Duration::from_secs(240)),
+            (6, Duration::from_secs(480)),
+            (7, Duration::from_secs(600)),
+            (8, Duration::from_secs(600)),
+            (u64::MAX, Duration::from_secs(600)),
+        ] {
+            let claim = claim_at(epoch);
+            for error in [
+                &materialization_pending,
+                &env_unavailable,
+                &generic_unavailable,
+            ] {
+                assert_eq!(
+                    claim_retry_backoff(error, &claim),
+                    expected,
+                    "T1 epoch={epoch}"
+                );
+            }
+            for error in [&conflict_diag, &internal_diag, &plain_execution] {
+                assert_eq!(
+                    claim_retry_backoff(error, &claim),
+                    claim_failure_backoff(epoch),
+                    "T3 epoch={epoch}"
+                );
+            }
+        }
+        let default_max = DispatchServiceConfig::default().max_attempts;
+        assert_eq!(
+            default_max, 8,
+            "T2 default max_attempts matches realization budget"
+        );
+        let total_wait: Duration = (1..default_max)
+            .map(|epoch| claim_retry_backoff(&materialization_pending, &claim_at(epoch)))
+            .sum();
+        assert_eq!(total_wait, Duration::from_secs(1_545), "T2 25m45s window");
+        assert!(
+            total_wait >= Duration::from_secs(20 * 60),
+            "T2 covers >= 20m node autoscaling window"
         );
     }
 

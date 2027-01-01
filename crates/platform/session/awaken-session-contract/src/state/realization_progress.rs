@@ -78,7 +78,7 @@ pub struct SessionRealizationProgress {
     /// attempt (Idle Run-free preparation, Running/Rescheduling recovery).
     /// Absent on historical roots and omitted while zero, so their wire shape
     /// is unchanged. A counted claim or published realization readiness resets it.
-    #[serde(default, skip_serializing_if = "is_zero")]
+    #[serde(default, skip_serializing_if = "super::is_zero")]
     pub(crate) uncounted_failures: u32,
 }
 
@@ -101,6 +101,12 @@ impl SessionRealizationProgress {
         self.last_error.as_deref()
     }
 
+    /// Stable class code of `last_error`, when the failure reporter classified it.
+    #[must_use]
+    pub fn last_error_code(&self) -> Option<&str> {
+        self.last_error_code.as_deref()
+    }
+
     /// Historical absence stays unknown; reading never invents a time.
     #[must_use]
     pub const fn failed_at_unix_ms(&self) -> Option<u64> {
@@ -119,11 +125,6 @@ impl SessionRealizationProgress {
     pub fn failure_source_run_id(&self) -> Option<&awaken_agent_contract::agent::run::Id> {
         self.failure_source_run_id.as_deref()
     }
-}
-
-#[allow(clippy::trivially_copy_pass_by_ref)]
-fn is_zero(value: &u32) -> bool {
-    *value == 0
 }
 
 #[cfg(test)]

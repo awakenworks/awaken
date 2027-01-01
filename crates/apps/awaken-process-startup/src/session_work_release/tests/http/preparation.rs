@@ -104,6 +104,7 @@ impl PreparationControl {
 fn update_failure(error: SessionUpdateError) -> Failure {
     match error {
         SessionUpdateError::NotIdle => Failure::NotReady,
+        SessionUpdateError::Terminal => Failure::Terminal,
         SessionUpdateError::Conflict => Failure::Conflict,
         SessionUpdateError::NotFound => Failure::NotFound,
         SessionUpdateError::Unavailable(message) => Failure::Unavailable(message),

@@ -18,11 +18,13 @@ use awaken_session_contract::{
     ManagedLifecycleFact, PersistedSession, SessionEnvironmentEvent, SessionEnvironmentFacts,
     SessionEnvironmentState, SessionExecutionState, SessionRepositoryError, transition_environment,
 };
-use awaken_session_execution_contract::RealizationRuntime;
 use awaken_session_execution_contract::{
-    BeginSessionRealization, SessionContinuationReceipt, SessionRealizationAction,
-    SessionRealizationControlFailure, SessionRealizationDirective, SessionRealizationDriveError,
-    SessionRealizationEffectFailure,
+    BeginSessionRealization, RealizationRuntime, SessionContinuationReceipt,
+    SessionRealizationAction, SessionRealizationControlFailure, SessionRealizationDirective,
+    SessionRealizationDriveError, SessionRealizationEffectFailure, is_realization_retry_deferred,
+    realization_draining_generations as draining_generations,
+    realization_publication_action as publication_action,
+    realization_publication_generations as publication_generations,
 };
 
 use super::SessionMutationError;
@@ -37,12 +39,6 @@ mod publication;
 #[cfg(test)]
 #[path = "tests/realization/mcp_stage_requests.rs"]
 mod stage_requests_tests;
-
-use awaken_session_execution_contract::{
-    realization_draining_generations as draining_generations,
-    realization_publication_action as publication_action,
-    realization_publication_generations as publication_generations,
-};
 
 use authority::exact_generation_key;
 pub(crate) use authority::verify_lease;
@@ -636,7 +632,9 @@ impl SessionRealizations {
             // | R2 | yes | yes | yes | E2 |
             // | R3 | yes | yes | no | E3 |
             // | R4 | no | any | any | E4 |
-            if projection_is_current && !session.mcp.needs_reconciliation() {
+            if (projection_is_current && !session.mcp.needs_reconciliation())
+                || is_realization_retry_deferred(session, now)
+            {
                 continue;
             }
             let session_id = session.session_id.clone();

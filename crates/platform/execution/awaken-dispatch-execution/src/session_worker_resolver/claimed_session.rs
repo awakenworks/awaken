@@ -38,9 +38,24 @@ pub fn map_claimed_session_control_error(
         SessionRealizationWorkerEffect::Defer => crate::Error::ResolutionNotReady(
             format!("run {run_id} is waiting for Session realization: {error}").into(),
         ),
-        SessionRealizationWorkerEffect::Relinquish => execution_error(format!(
-            "run {run_id} frozen Session resume failed: {error}"
-        )),
+        SessionRealizationWorkerEffect::Relinquish => {
+            if matches!(
+                error.failure(),
+                awaken_session_execution_contract::SessionRealizationControlFailure::Unavailable(_)
+            ) {
+                let message = format!("run {run_id} frozen Session resume failed: {error}");
+                let diagnostic = awaken_runtime_contract::diagnostic::RuntimeDiagnostic::new(
+                    awaken_runtime_contract::diagnostic::RuntimeErrorKind::Unavailable,
+                    "session_realization_unavailable".to_string(),
+                    std::io::Error::other(message),
+                );
+                crate::Error::Execution(diagnostic.into())
+            } else {
+                execution_error(format!(
+                    "run {run_id} frozen Session resume failed: {error}"
+                ))
+            }
+        }
         SessionRealizationWorkerEffect::Absorb => terminal_resolution_error(format!(
             "run {run_id} frozen Session cannot resume: {error}"
         )),

@@ -62,6 +62,9 @@ impl SessionBudgetOperations<'_> {
     /// (ADR-0103).
     pub fn update_limit(&mut self, limit: Option<u64>) -> Result<(), SessionAggregateCommandError> {
         let state = &self.aggregate.state;
+        if state.is_terminal() {
+            return Err(SessionAggregateCommandError::ConfigurationTerminal);
+        }
         let kind = if budget_limit_tightens(&state.budget, limit) {
             crate::state::SessionUpdateKind::BudgetTightening
         } else {

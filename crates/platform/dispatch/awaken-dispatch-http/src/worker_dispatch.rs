@@ -687,7 +687,10 @@ pub struct RegisteredDispatchDependencies {
 /// Registry lease the Coordinator grants a Worker per registration/heartbeat.
 pub const WORKER_REGISTRY_TTL_MS: u64 = 30_000;
 /// Crash-retry budget the Coordinator applies before the terminal claim.
-pub const WORKER_DISPATCH_MAX_ATTEMPTS: u64 = 5;
+/// Matches `DEFAULT_REALIZATION_RETRY_BUDGET` (8) so transient materialization
+/// backoff (15s..600s, 25m45s total across 7 waits) survives cluster autoscaling
+/// without exhausting prematurely.
+pub const WORKER_DISPATCH_MAX_ATTEMPTS: u64 = 8;
 
 pub fn registered_dispatch_router(dependencies: RegisteredDispatchDependencies) -> Router {
     dispatch_transport_router_with_service(Arc::new(WorkerDispatchService::new(dependencies)))

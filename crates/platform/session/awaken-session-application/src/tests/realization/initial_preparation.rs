@@ -1718,3 +1718,170 @@ async fn preparation_closes_its_unissued_lease_when_the_worker_starts_draining()
     assert_eq!(lease.expires_at_unix_ms, 0, "R8b explicitly closed");
     assert_eq!(root.execution, SessionExecutionState::Preparing, "R8b");
 }
+
+#[tokio::test]
+async fn transient_materialization_pending_uses_bounded_exponential_backoff_across_autoscale_window()
+ {
+    // End-to-end BVA over real SQLite + ManualClock + default configuration:
+    // Simulates repeated `session_environment_materialization_pending` failures
+    // during Kubernetes node Pod-slot saturation / autoscaling.
+    // - Verifies default `realization_retry_budget == 8`.
+    // - For each failure round k in 1..=7:
+    //     * At `failed_at + delay(k) - 1ms` (BVA lower edge), `claim_next_session_preparation`
+    //       returns None across all Workers without minting a lease or spending attempts.
+    //     * At exact `failed_at + delay(k)` (BVA boundary), attempt k+1 is admitted.
+    // - Verifies total elapsed wall-clock wait before attempt 8 exhausts is
+    //   1,545,000 ms (25m45s >= 20m node-autoscale recovery window).
+    // - On attempt 8 failure, Session deterministically enters `ActivationFailed`
+    //   (strictly bounded, never infinite) and `terminal_state_never_reopens`
+    //   rejects all subsequent preparation claims and begins.
+    let clock = Arc::new(awaken_lease_testkit::ManualClock::new(1_000_000));
+    let repo = Arc::new(
+        awaken_session_store::SqliteManagedSessionRepository::open_in_memory()
+            .await
+            .unwrap(),
+    );
+    let id = SessionId::from("mat-pending-backoff");
+    create(
+        repo.as_ref(),
+        externally_placed(id.as_str(), "preparing", true),
+    )
+    .await;
+
+    let target = awaken_session_execution_contract::SessionRealizationTarget {
+        owner: "worker".into(),
+        runtime_incarnation: "worker:1:boot".into(),
+        lease_expires_at_unix_ms: u64::MAX,
+        reassign_existing_lease: false,
+    };
+    let observations = Arc::new(RecordingWorkerObservations::default());
+    observations.replace(vec![terminal_cleanup_worker(
+        &target,
+        terminal_cleanup_manifest(),
+    )]);
+    let config = SessionApplicationConfiguration::default();
+    assert_eq!(
+        config.realization_retry_budget,
+        awaken_session_execution_contract::DEFAULT_REALIZATION_RETRY_BUDGET
+    );
+    assert_eq!(config.realization_retry_budget, 8);
+
+    let application = configured_application(
+        Arc::new(NoopRuntime),
+        SessionPersistence::new(repo.clone(), clock.clone()),
+        Arc::new(RecordingEnvironmentSource::default()),
+        config,
+        None,
+        crate::SessionExecutionAdmission::new(
+            Arc::new(crate::ExecutionObservationProbe::default()),
+            observations,
+            Arc::new(FixtureSessionPlacement),
+        ),
+    );
+
+    let poll_claim = |target: awaken_session_execution_contract::SessionRealizationTarget| {
+        let application = &application;
+        async move {
+            for _ in 0..3 {
+                if let Some(assignment) = application
+                    .realizations
+                    .claim_next_session_preparation(target.clone())
+                    .await
+                    .unwrap()
+                {
+                    return Some(assignment);
+                }
+            }
+            None
+        }
+    };
+
+    let t_start = clock.now_ms();
+    let expected_waits_ms: [u64; 7] = [15_000, 30_000, 60_000, 120_000, 240_000, 480_000, 600_000];
+
+    for round in 1_u32..=8 {
+        let assignment = poll_claim(target.clone())
+            .await
+            .unwrap_or_else(|| panic!("round {round} must admit preparation"));
+        assert_eq!(assignment.session_id, id);
+        let failure = awaken_session_execution_contract::FailSessionRealization::for_effect(
+            id.clone(),
+            assignment.directive.authority.lease,
+            None,
+            None,
+            &awaken_runtime_contract::runs::RunError::unavailable_classified(
+                awaken_session_execution_contract::SESSION_ENVIRONMENT_MATERIALIZATION_PENDING_CODE,
+                "Session materialization remains pending its exact original effect and source closure",
+            ),
+        );
+        assert!(failure.retryable && !failure.not_ready);
+        application
+            .realizations
+            .fail_session_realization(failure)
+            .await
+            .unwrap();
+
+        let after = repo.get(&id).await.unwrap();
+        assert_eq!(after.realization_progress().attempts(), round);
+        assert_eq!(
+            after.realization_progress().last_error_code(),
+            Some(
+                awaken_session_execution_contract::SESSION_ENVIRONMENT_MATERIALIZATION_PENDING_CODE
+            )
+        );
+
+        if round < 8 {
+            assert_eq!(
+                after.execution,
+                SessionExecutionState::Preparing,
+                "round {round} stays Preparing while within bounded budget"
+            );
+            let wait_ms = expected_waits_ms[(round - 1) as usize];
+            // BVA lower edge: 1ms before deadline must NOT be re-claimed.
+            clock.advance(wait_ms - 1);
+            assert!(
+                poll_claim(target.clone()).await.is_none(),
+                "round {round} blocked at deadline - 1ms"
+            );
+            assert_eq!(
+                repo.get(&id)
+                    .await
+                    .unwrap()
+                    .realization_progress()
+                    .attempts(),
+                round,
+                "round {round} premature poll consumes zero attempts"
+            );
+            // BVA exact boundary: advancing final 1ms admits next attempt.
+            clock.advance(1);
+        } else {
+            assert_eq!(
+                after.execution,
+                SessionExecutionState::ActivationFailed,
+                "round 8 exhausts strictly bounded retry budget"
+            );
+        }
+    }
+
+    let elapsed_ms = clock.now_ms() - t_start;
+    assert_eq!(elapsed_ms, 1_545_000, "exact 25m45s survival window");
+    assert!(
+        elapsed_ms >= 20 * 60 * 1_000,
+        "survives >= 20m node autoscale"
+    );
+
+    // terminal_state_never_reopens: even far in the future, no claim or begin succeeds.
+    clock.advance(3_600_000);
+    assert!(poll_claim(target.clone()).await.is_none());
+    assert!(matches!(
+        application
+            .realizations
+            .begin_session_realization(awaken_session_execution_contract::BeginSessionRealization {
+                session_id: id,
+                expected_resources: None,
+                target,
+            })
+            .await,
+        Err(awaken_session_execution_contract::SessionRealizationControlFailure::Terminal)
+    ));
+}

@@ -100,6 +100,13 @@ pub fn map_session_realization_drive_error(
             let retry_after = error.retry_after();
             claim_runtime_outcome(disposition, classified_run_error(error.into()), retry_after)
         }
+        Drive::Control(
+            control @ awaken_session_execution_contract::SessionRealizationControlFailure::Unavailable(_),
+        ) => claim_runtime_outcome(
+            control.disposition(),
+            classified_run_error(control.into()),
+            None,
+        ),
         Drive::Control(control) => claim_outcome(control.disposition(), control.to_string(), None),
         retryable @ Drive::DidNotConverge => execution_error(retryable.to_string()),
     }
@@ -280,6 +287,51 @@ mod retry_hint_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn control_unavailable_preserves_unavailable_diagnostic_for_materialization_backoff() {
+        // Sibling fix verification: SessionRealizationControlFailure::Unavailable
+        // on both the driver path (`Drive::Control`) and claimed resume path
+        // (`map_claimed_session_control_error`) preserves RuntimeErrorKind::Unavailable
+        // so `claim_retry_backoff` routes it to the bounded 15s..600s schedule
+        // instead of burning attempts in milliseconds.
+        use awaken_agent_contract::agent::run::Id as RunId;
+        use awaken_session_execution_contract::SessionRealizationControlFailure as C;
+
+        let drive_err = map_session_realization_drive_error(SessionRealizationDriveError::Control(
+            C::Unavailable("coordinator overloaded".into()),
+        ));
+        let claimed_err =
+            crate::session_worker_resolver::claimed_session::map_claimed_session_control_error(
+                "run-u",
+                C::Unavailable("coordinator overloaded".into()).into(),
+            );
+        let conflict_err =
+            crate::session_worker_resolver::claimed_session::map_claimed_session_control_error(
+                "run-c",
+                C::Conflict.into(),
+            );
+        let claim = crate::RunClaim {
+            run_id: RunId("run-u".into()),
+            owner: "worker-a".into(),
+            epoch: 1,
+        };
+        assert_eq!(
+            crate::pool::claim_retry_backoff(&drive_err, &claim),
+            Duration::from_secs(15),
+            "Drive::Control(Unavailable) uses transient 15s base backoff"
+        );
+        assert_eq!(
+            crate::pool::claim_retry_backoff(&claimed_err, &claim),
+            Duration::from_secs(15),
+            "claimed Control::Unavailable uses transient 15s base backoff"
+        );
+        assert_eq!(
+            crate::pool::claim_retry_backoff(&conflict_err, &claim),
+            Duration::from_millis(250),
+            "CAS Conflict retains prompt 250ms retry"
+        );
     }
 }
 

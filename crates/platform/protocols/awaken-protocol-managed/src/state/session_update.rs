@@ -41,7 +41,13 @@ impl ManagedState {
             awaken_session_application::SessionUpdateError::NotFound => StateError::NotFound,
             awaken_session_application::SessionUpdateError::NotIdle => {
                 StateError::Run(RunError::bad_request(
-                    "session agent updates require an idle session; interrupt the active run first",
+                    "session updates require an idle session; interrupt the active run first",
+                ))
+            }
+            awaken_session_application::SessionUpdateError::Terminal => {
+                StateError::Run(RunError::bad_request_classified(
+                    "session_terminal",
+                    "terminated or archived session cannot be updated",
                 ))
             }
             awaken_session_application::SessionUpdateError::NotFrozen => {
@@ -109,4 +115,4 @@ impl ManagedState {
 }
 
 #[cfg(test)]
-mod error_classification_tests;
+mod tests;

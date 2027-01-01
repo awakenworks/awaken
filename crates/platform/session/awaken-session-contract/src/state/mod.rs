@@ -151,3 +151,8 @@ pub use terminal_cleanup::{
     terminal_memory_reconciliation_intents_from_materializations,
     validate_continuation_memory_materializations, validate_continuation_memory_reconciliation,
 };
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_zero(value: &u32) -> bool {
+    *value == 0
+}
