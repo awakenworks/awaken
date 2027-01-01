@@ -19,7 +19,7 @@ pub struct SessionUsage {
     pub web_search_requests: u64,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SessionModelUsage {
     pub input_tokens: u64,
     pub output_tokens: u64,

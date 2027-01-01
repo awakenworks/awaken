@@ -43,6 +43,7 @@ AWAKEN_MANAGED_EXTENSION_ROUTES = frozenset(
         ("DELETE", "/v1/awaken/sessions/{}/live-inbox/{}"),
         ("PUT", "/v1/awaken/sessions/{}/resources"),
         ("GET", "/v1/awaken/sessions/{}/resources"),
+        ("GET", "/v1/awaken/sessions/{}/usage-attribution"),
         ("POST", "/v1/awaken/sandbox-execution-policies"),
         ("POST", "/v1/awaken/sandbox-execution-policies/{}/versions"),
         ("GET", "/v1/awaken/sandbox-execution-policies/{}/versions/{}"),

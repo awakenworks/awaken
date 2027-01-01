@@ -79,10 +79,28 @@ impl WorkerControlRequestError {
         }
     }
 
-    fn response(status: reqwest::StatusCode, error: reqwest::Error) -> Self {
+    fn response(status: reqwest::StatusCode, error: impl std::fmt::Display) -> Self {
         Self {
             message: format!("worker control response decode ({status}): {error}"),
             retryable: decode_failure_is_retryable(status),
+        }
+    }
+
+    fn non_json_http(status: reqwest::StatusCode, raw_body: &str) -> Self {
+        let snippet: String = raw_body
+            .trim()
+            .chars()
+            .map(|ch| if ch.is_control() { ' ' } else { ch })
+            .take(160)
+            .collect();
+        let message = if snippet.is_empty() {
+            format!("worker control HTTP {status}")
+        } else {
+            format!("worker control HTTP {status}: {snippet}")
+        };
+        Self {
+            message,
+            retryable: status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error(),
         }
     }
 }
@@ -164,10 +182,17 @@ impl WorkerControlClient {
             .map_err(WorkerControlRequestError::request)?;
         let status = response.status();
         tracing::Span::current().record("http.status_code", status.as_u16());
-        let body: Value = response
-            .json()
+        let raw = response
+            .text()
             .await
             .map_err(|error| WorkerControlRequestError::response(status, error))?;
+        let body: Value = match serde_json::from_str(&raw) {
+            Ok(body) => body,
+            Err(_) if !status.is_success() => {
+                return Err(WorkerControlRequestError::non_json_http(status, &raw));
+            }
+            Err(error) => return Err(WorkerControlRequestError::response(status, error)),
+        };
         Ok((status, body))
     }
 
@@ -1584,6 +1609,63 @@ mod session_realization_retirement_tests {
                     "{rule}: {result:?}"
                 ),
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn non_json_gateway_timeouts_classify_cleanly_without_json_decode_mislabeling() {
+        // Cause/effect matrix for non-JSON HTTP responses (e.g. Envoy 504
+        // `upstream request timeout` on `/v1/worker/environment/warmups`):
+        // - 504/503/429 plaintext -> retryable HTTP error with status & snippet,
+        //   never misclassified as `response decode`.
+        // - 400 plaintext -> non-retryable HTTP error.
+        // - 200 invalid JSON -> decode error (retryable).
+        for (status, body, expected_retryable, expected_substring) in [
+            (
+                axum::http::StatusCode::GATEWAY_TIMEOUT,
+                "upstream request timeout",
+                true,
+                "worker control HTTP 504 Gateway Timeout: upstream request timeout",
+            ),
+            (
+                axum::http::StatusCode::BAD_GATEWAY,
+                "",
+                true,
+                "worker control HTTP 502 Bad Gateway",
+            ),
+            (
+                axum::http::StatusCode::BAD_REQUEST,
+                "bad gateway payload",
+                false,
+                "worker control HTTP 400 Bad Request: bad gateway payload",
+            ),
+            (
+                axum::http::StatusCode::OK,
+                "not-json",
+                true,
+                "worker control response decode (200 OK)",
+            ),
+        ] {
+            let app = Router::new().route(
+                "/v1/worker/environment/warmups",
+                post(move || async move { (status, body) }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let client = WorkerControlClient::new(WorkerUpstream::new(format!("http://{address}")));
+            let err = client
+                .post_response("/v1/worker/environment/warmups", json!({}))
+                .await
+                .unwrap_err();
+            server.abort();
+            let _ = server.await;
+            assert_eq!(err.retryable, expected_retryable, "status={status}");
+            assert!(
+                err.message.contains(expected_substring),
+                "status={status} actual={:?}",
+                err.message
+            );
         }
     }
 }

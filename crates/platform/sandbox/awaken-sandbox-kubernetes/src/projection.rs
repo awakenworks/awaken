@@ -13,6 +13,21 @@ pub(super) const PROJECTION_ROOT: &str = "/run/awaken-projection";
 pub(super) const PROJECTION_FENCE_ENV: &str = "AWAKEN_PROJECTION_FENCE";
 pub(super) const PROJECTOR_UID_ENV: &str = "AWAKEN_PROJECTOR_POD_UID";
 const PROJECTION_MARKER: &str = "/run/awaken-projection/complete";
+/// Distinct non-zero exit code emitted when a delayed or abandoned Sandbox Pod
+/// never receives its initial projection completion marker within the bounded
+/// gate budget. Allows `restartPolicy: Never` Pods to transition cleanly to
+/// `Failed` and release node Pod slots/CPU instead of spinning forever.
+pub(super) const PROJECTION_GATE_EXIT_TIMEOUT: u8 = 72;
+/// Fast initial polling iterations (`50 * 0.1s = 5s`) preserving sub-100ms
+/// wake latency for normal boots before backing off to 1s polls.
+pub(super) const PROJECTION_GATE_FAST_POLLS: usize = 50;
+/// Total monotonic poll iterations (`50 * 0.1s + 295 * 1s = 300s`), immune to
+/// wall-clock jumps (`TimeChaos`) while bounding abandoned Sandbox lifetime.
+pub(super) const PROJECTION_GATE_MAX_POLLS: usize = 345;
+/// Sidecar projector wait budget (`315s = agent 300s + 15s grace`) so
+/// `input-projector` and `memory-projector` also exit on abandoned Pods and
+/// never pin a terminated `agent` Pod in `Running`.
+pub(super) const PROJECTOR_KEEPALIVE_TIMEOUT_SECS: usize = 315;
 
 pub(super) fn projection_fence_value(effect_fence: &SandboxEffectFence) -> String {
     let mut hasher = blake3::Hasher::new();
@@ -29,33 +44,93 @@ pub(super) fn projection_fence_value(effect_fence: &SandboxEffectFence) -> Strin
     hasher.finalize().to_hex().to_string()
 }
 
-pub(super) fn gated_agent_command(
-    command: &[String],
-    effect_fence: &SandboxEffectFence,
-) -> Vec<String> {
+fn agent_launch_tail(command: &[String]) -> &'static str {
     // The official Sandbox image already carries tini, but Kubernetes replaces
     // its ENTRYPOINT with this projection gate. Restore the same PID-1 reaper
     // for the canonical Sandbox role after the fence opens. Arbitrary fixture
     // commands retain their declared executable and need no image capability.
-    let launch = if command
+    if command
         .first()
         .is_some_and(|program| program == "/usr/local/bin/awaken-sandbox")
     {
         "exec /usr/bin/tini -- \"$@\""
     } else {
         "exec \"$@\""
-    };
+    }
+}
+
+pub(super) fn legacy_gated_agent_script(command: &[String]) -> String {
+    let launch = agent_launch_tail(command);
+    format!(
+        "expected=$1; marker={PROJECTION_MARKER}; while [ \"$(cat -- \"$marker\" 2>/dev/null || :)\" != \"$expected\" ]; do sleep 0.1; done; shift; {launch}"
+    )
+}
+
+#[cfg(test)]
+pub(super) fn legacy_gated_agent_command(
+    command: &[String],
+    effect_fence: &SandboxEffectFence,
+) -> Vec<String> {
+    let mut gated = vec![
+        "/bin/sh".into(),
+        "-ec".into(),
+        legacy_gated_agent_script(command),
+        "awaken-projection-gate".into(),
+        projection_fence_value(effect_fence),
+    ];
+    gated.extend(command.iter().cloned());
+    gated
+}
+
+pub(super) fn gated_agent_command_with_budget(
+    command: &[String],
+    effect_fence: &SandboxEffectFence,
+    fast_polls: usize,
+    max_polls: usize,
+) -> Vec<String> {
+    let launch = agent_launch_tail(command);
     let mut gated = vec![
         "/bin/sh".into(),
         "-ec".into(),
         format!(
-            "expected=$1; marker={PROJECTION_MARKER}; while [ \"$(cat -- \"$marker\" 2>/dev/null || :)\" != \"$expected\" ]; do sleep 0.1; done; shift; {launch}"
+            "pid=''; trap 'if [ -n \"$pid\" ]; then kill \"$pid\" 2>/dev/null || :; wait \"$pid\" 2>/dev/null || :; fi; exit 0' TERM INT; expected=$1; marker={PROJECTION_MARKER}; i=0; while [ \"$(cat -- \"$marker\" 2>/dev/null || :)\" != \"$expected\" ]; do if [ \"$i\" -ge {max_polls} ]; then echo \"awaken-projection-gate: timed out waiting for projection marker\" >&2; exit {PROJECTION_GATE_EXIT_TIMEOUT}; fi; if [ \"$i\" -lt {fast_polls} ]; then sleep 0.1; else sleep 1 & pid=$!; wait \"$pid\"; pid=''; fi; i=$((i + 1)); done; trap - TERM INT; shift; {launch}"
         ),
         "awaken-projection-gate".into(),
         projection_fence_value(effect_fence),
     ];
     gated.extend(command.iter().cloned());
     gated
+}
+
+pub(super) fn gated_agent_command(
+    command: &[String],
+    effect_fence: &SandboxEffectFence,
+) -> Vec<String> {
+    gated_agent_command_with_budget(
+        command,
+        effect_fence,
+        PROJECTION_GATE_FAST_POLLS,
+        PROJECTION_GATE_MAX_POLLS,
+    )
+}
+
+pub(super) fn projector_keepalive_command_with_timeout(
+    effect_fence: &SandboxEffectFence,
+    timeout_secs: usize,
+) -> Vec<String> {
+    vec![
+        "/bin/sh".into(),
+        "-ec".into(),
+        format!(
+            "pid=''; trap 'if [ -n \"$pid\" ]; then kill \"$pid\" 2>/dev/null || :; wait \"$pid\" 2>/dev/null || :; fi; exit 0' TERM INT; expected=$1; marker={PROJECTION_MARKER}; i=0; while [ \"$(cat -- \"$marker\" 2>/dev/null || :)\" != \"$expected\" ]; do if [ \"$i\" -ge {timeout_secs} ]; then echo \"awaken-projector: timed out waiting for projection marker\" >&2; exit {PROJECTION_GATE_EXIT_TIMEOUT}; fi; sleep 1 & pid=$!; wait \"$pid\"; pid=''; i=$((i + 1)); done; while :; do sleep 3600 & pid=$!; wait \"$pid\"; pid=''; done"
+        ),
+        "awaken-projector-keepalive".into(),
+        projection_fence_value(effect_fence),
+    ]
+}
+
+pub(super) fn projector_keepalive_command(effect_fence: &SandboxEffectFence) -> Vec<String> {
+    projector_keepalive_command_with_timeout(effect_fence, PROJECTOR_KEEPALIVE_TIMEOUT_SECS)
 }
 
 async fn marker_command(
@@ -194,5 +269,437 @@ mod tests {
         let fixture_gate = gated_agent_command(&fixture, &original);
         assert!(fixture_gate[2].ends_with("shift; exec \"$@\""), "E5");
         assert_eq!(fixture_gate[5..], fixture, "E5");
+        assert!(
+            fixture_gate[2].contains(&format!("exit {PROJECTION_GATE_EXIT_TIMEOUT}")),
+            "bounded projection gate must fail closed with exit {PROJECTION_GATE_EXIT_TIMEOUT}"
+        );
+
+        let proj_cmd = projector_keepalive_command(&original);
+        assert_eq!(proj_cmd[0..2], ["/bin/sh", "-ec"]);
+        assert_eq!(proj_cmd[3], "awaken-projector-keepalive");
+        assert_eq!(proj_cmd[4], expected);
+        assert!(proj_cmd[2].contains(&format!("exit {PROJECTION_GATE_EXIT_TIMEOUT}")));
+    }
+
+    #[test]
+    fn projection_gate_and_projector_shell_scripts_execute_and_timeout_fail_closed() {
+        // Real /bin/sh execution proof (BVA + equivalence partitioning):
+        //   P1: marker absent -> agent gate AND projector keepalive BOTH exit 72 within budget
+        //   P2: marker contains foreign fence -> BOTH reject and exit 72
+        //   P3: marker contains exact expected fence -> agent executes target command (rc=0)
+        //       and projector enters keepalive and exits 0 on SIGTERM.
+        let original = fence("op-exec-1", "owner-exec", "runtime-exec", 9, 500);
+        let expected = projection_fence_value(&original);
+        let foreign =
+            projection_fence_value(&fence("op-other", "owner-exec", "runtime-exec", 9, 500));
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let marker_path = tmp.path().join("complete");
+        let marker_str = marker_path.to_str().expect("utf8 path");
+
+        // Helper rewriting PROJECTION_MARKER to our isolated temp file path
+        let rewrite_marker = |mut argv: Vec<String>| -> Vec<String> {
+            argv[2] = argv[2].replace(PROJECTION_MARKER, marker_str);
+            argv
+        };
+
+        // P1: marker missing -> bounded timeout -> exit 72
+        let agent_cmd = rewrite_marker(gated_agent_command_with_budget(
+            &["sh".into(), "-c".into(), "echo SHOULD_NOT_RUN".into()],
+            &original,
+            2,
+            2,
+        ));
+        let out = std::process::Command::new(&agent_cmd[0])
+            .args(&agent_cmd[1..])
+            .output()
+            .expect("run agent gate timeout");
+        assert_eq!(
+            out.status.code(),
+            Some(i32::from(PROJECTION_GATE_EXIT_TIMEOUT)),
+            "missing marker must exit 72: stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            out.stdout.is_empty(),
+            "target command must never run on timeout"
+        );
+
+        let proj_cmd = rewrite_marker(projector_keepalive_command_with_timeout(&original, 1));
+        let out = std::process::Command::new(&proj_cmd[0])
+            .args(&proj_cmd[1..])
+            .output()
+            .expect("run projector timeout");
+        assert_eq!(
+            out.status.code(),
+            Some(i32::from(PROJECTION_GATE_EXIT_TIMEOUT)),
+            "projector without marker must exit 72: stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        // P2: marker contains foreign fence -> reject and exit 72
+        std::fs::write(&marker_path, &foreign).expect("write foreign fence");
+        let out = std::process::Command::new(&agent_cmd[0])
+            .args(&agent_cmd[1..])
+            .output()
+            .expect("run agent gate foreign fence");
+        assert_eq!(
+            out.status.code(),
+            Some(i32::from(PROJECTION_GATE_EXIT_TIMEOUT))
+        );
+        assert!(out.stdout.is_empty());
+
+        // P3: marker contains exact expected fence -> agent launches target command immediately
+        std::fs::write(&marker_path, &expected).expect("write expected fence");
+        let agent_ok = rewrite_marker(gated_agent_command_with_budget(
+            &["sh".into(), "-c".into(), "printf GATE_OPENED".into()],
+            &original,
+            5,
+            10,
+        ));
+        let out = std::process::Command::new(&agent_ok[0])
+            .args(&agent_ok[1..])
+            .output()
+            .expect("run agent gate happy path");
+        assert!(
+            out.status.success(),
+            "stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "GATE_OPENED");
+    }
+
+    #[test]
+    fn projection_gate_constants_and_budget_invariants() {
+        // BVA & invariant check: fast polls strictly precede slow polls, total
+        // agent gate budget is strictly bounded (< 10m alert threshold), and
+        // projector keepalive budget strictly exceeds agent budget so sidecars
+        // never terminate while the agent is still waiting on projection.
+        const { assert!(PROJECTION_GATE_FAST_POLLS > 0) };
+        const { assert!(PROJECTION_GATE_MAX_POLLS > PROJECTION_GATE_FAST_POLLS) };
+        let slow_polls = PROJECTION_GATE_MAX_POLLS - PROJECTION_GATE_FAST_POLLS;
+        let agent_budget_secs = (PROJECTION_GATE_FAST_POLLS / 10) + slow_polls;
+        assert_eq!(agent_budget_secs, 300);
+        assert!(
+            PROJECTOR_KEEPALIVE_TIMEOUT_SECS > agent_budget_secs,
+            "projector timeout ({PROJECTOR_KEEPALIVE_TIMEOUT_SECS}s) must exceed agent gate ({agent_budget_secs}s)"
+        );
+        assert_eq!(PROJECTION_GATE_EXIT_TIMEOUT, 72);
+    }
+
+    #[test]
+    fn agent_launch_tail_decision_table_is_total() {
+        // Decision table for PID-1 tini restoration vs arbitrary fixture command:
+        assert_eq!(
+            agent_launch_tail(&["/usr/local/bin/awaken-sandbox".into(), "hand".into()]),
+            "exec /usr/bin/tini -- \"$@\""
+        );
+        assert_eq!(
+            agent_launch_tail(&["/usr/bin/env".into(), "sh".into()]),
+            "exec \"$@\""
+        );
+        assert_eq!(agent_launch_tail(&[]), "exec \"$@\"");
+    }
+
+    #[test]
+    fn projection_gate_marker_equivalence_partitions_fail_closed() {
+        // Equivalence Partitioning over invalid marker file states (EP1-EP7):
+        // every partition MUST fail closed with exit 72 and ZERO target execution.
+        let original = fence("op-ep", "owner-ep", "runtime-ep", 4, 999);
+        let expected = projection_fence_value(&original);
+        let foreign =
+            projection_fence_value(&fence("op-ep-other", "owner-ep", "runtime-ep", 4, 999));
+
+        enum MarkerCase {
+            Missing,
+            File(Vec<u8>),
+            Directory,
+        }
+
+        let cases: Vec<(&str, MarkerCase)> = vec![
+            ("EP1_missing", MarkerCase::Missing),
+            ("EP2_empty_zero_bytes", MarkerCase::File(Vec::new())),
+            (
+                "EP3_truncated_prefix",
+                MarkerCase::File(expected.as_bytes()[..32].to_vec()),
+            ),
+            (
+                "EP4_leading_space",
+                MarkerCase::File(format!(" {expected}").into_bytes()),
+            ),
+            (
+                "EP4b_trailing_space",
+                MarkerCase::File(format!("{expected} ").into_bytes()),
+            ),
+            (
+                "EP5_uppercase_hex",
+                MarkerCase::File(expected.to_uppercase().into_bytes()),
+            ),
+            ("EP6_foreign_fence", MarkerCase::File(foreign.into_bytes())),
+            ("EP7_directory_at_marker_path", MarkerCase::Directory),
+        ];
+
+        for (label, case) in cases {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let marker_path = tmp.path().join("complete");
+            match case {
+                MarkerCase::Missing => {}
+                MarkerCase::File(bytes) => std::fs::write(&marker_path, bytes).expect("write"),
+                MarkerCase::Directory => std::fs::create_dir(&marker_path).expect("mkdir"),
+            }
+            let marker_str = marker_path.to_str().expect("utf8");
+            let mut argv = gated_agent_command_with_budget(
+                &["sh".into(), "-c".into(), "printf BREACH".into()],
+                &original,
+                1,
+                1,
+            );
+            argv[2] = argv[2].replace(PROJECTION_MARKER, marker_str);
+            let out = std::process::Command::new(&argv[0])
+                .args(&argv[1..])
+                .output()
+                .expect("run sh");
+            assert_eq!(
+                out.status.code(),
+                Some(i32::from(PROJECTION_GATE_EXIT_TIMEOUT)),
+                "{label}: expected exit 72, got {:?}, stderr={}",
+                out.status.code(),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(out.stdout.is_empty(), "{label}: target must not execute");
+        }
+    }
+
+    #[test]
+    fn projection_gate_bva_boundaries_and_atomic_rename_argv_preservation() {
+        // BVA on max_polls=0, slow-backoff branch (fast_polls=0, max_polls=1),
+        // async atomic rename mid-poll, and shell-metacharacter argv injection defense.
+        let original = fence("op-bva", "owner-bva", "runtime-bva", 11, 999);
+        let expected = projection_fence_value(&original);
+
+        // BVA-1: max_polls=0 & marker absent -> exits 72 immediately on iteration 0
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let marker_path = tmp.path().join("complete");
+        let marker_str = marker_path.to_str().expect("utf8");
+        let rewrite = |mut argv: Vec<String>| -> Vec<String> {
+            argv[2] = argv[2].replace(PROJECTION_MARKER, marker_str);
+            argv
+        };
+
+        let zero_absent = rewrite(gated_agent_command_with_budget(
+            &["sh".into(), "-c".into(), "printf NO".into()],
+            &original,
+            0,
+            0,
+        ));
+        let out = std::process::Command::new(&zero_absent[0])
+            .args(&zero_absent[1..])
+            .output()
+            .expect("bva max_polls=0 absent");
+        assert_eq!(
+            out.status.code(),
+            Some(i32::from(PROJECTION_GATE_EXIT_TIMEOUT))
+        );
+        assert!(out.stdout.is_empty());
+
+        // BVA-2: slow backoff path (fast_polls=0, max_polls=1) executes `sleep 1 & wait $!` then exits 72
+        let slow_only = rewrite(gated_agent_command_with_budget(
+            &["sh".into(), "-c".into(), "printf NO".into()],
+            &original,
+            0,
+            1,
+        ));
+        let out = std::process::Command::new(&slow_only[0])
+            .args(&slow_only[1..])
+            .output()
+            .expect("bva slow backoff");
+        assert_eq!(
+            out.status.code(),
+            Some(i32::from(PROJECTION_GATE_EXIT_TIMEOUT))
+        );
+        assert!(out.stdout.is_empty());
+
+        // BVA-3: max_polls=0 & marker ALREADY valid -> executes immediately without looping
+        std::fs::write(&marker_path, &expected).expect("write marker");
+        let zero_present = rewrite(gated_agent_command_with_budget(
+            &[
+                "sh".into(),
+                "-c".into(),
+                "printf '%s|%s' \"$1\" \"$2\"".into(),
+                "arg0".into(),
+                "hello world; echo INJECTED".into(),
+                "$(id)".into(),
+            ],
+            &original,
+            0,
+            0,
+        ));
+        let out = std::process::Command::new(&zero_present[0])
+            .args(&zero_present[1..])
+            .output()
+            .expect("bva max_polls=0 present");
+        assert!(
+            out.status.success(),
+            "stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "hello world; echo INJECTED|$(id)",
+            "exec \"$@\" must preserve literal shell metacharacters without re-evaluation"
+        );
+
+        // State-Transition: absent -> foreign temp file ignored -> atomic rename to complete mid-poll
+        std::fs::remove_file(&marker_path).expect("remove marker");
+        let writer_marker = marker_path.clone();
+        let writer_expected = expected.clone();
+        let writer = std::thread::spawn(move || {
+            let tmp_file = writer_marker.with_extension("tmp.999");
+            std::fs::write(&tmp_file, &writer_expected).expect("write tmp");
+            // awaken-allow(wait): real POSIX /bin/sh polling-loop test delays atomic marker rename so the gate observes the absent->present transition mid-poll
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            std::fs::rename(&tmp_file, &writer_marker).expect("atomic rename");
+        });
+        let async_gate = rewrite(gated_agent_command_with_budget(
+            &["sh".into(), "-c".into(), "printf ATOMIC_OK".into()],
+            &original,
+            25,
+            30,
+        ));
+        let out = std::process::Command::new(&async_gate[0])
+            .args(&async_gate[1..])
+            .output()
+            .expect("async rename wake");
+        writer.join().expect("writer thread");
+        assert!(
+            out.status.success(),
+            "stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "ATOMIC_OK");
+    }
+
+    #[test]
+    fn projection_gate_and_projector_state_transition_sigterm_lifecycle() {
+        // State-transition & signal-handling matrix (ST1-ST4):
+        //   ST1: agent gate waiting (slow branch) + SIGTERM -> exits 0 promptly (no 30s SIGKILL stall)
+        //   ST2: projector waiting + SIGTERM -> exits 0 promptly
+        //   ST3: projector waiting -> valid marker appears -> enters steady keepalive past timeout ->
+        //        SIGTERM -> exits 0 promptly
+        //   ST4: projector waiting + foreign fence -> never enters keepalive, exits 72 at timeout
+        let original = fence("op-st", "owner-st", "runtime-st", 5, 999);
+        let expected = projection_fence_value(&original);
+        let foreign = projection_fence_value(&fence("op-st-bad", "owner-st", "runtime-st", 5, 999));
+
+        let send_sigterm = |pid: u32| {
+            let status = std::process::Command::new("kill")
+                .args(["-TERM", &pid.to_string()])
+                .status()
+                .expect("send SIGTERM");
+            assert!(status.success(), "kill -TERM {pid} failed");
+        };
+
+        // ST1: agent gate waiting + SIGTERM -> clean exit 0
+        {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let marker_str = tmp
+                .path()
+                .join("complete")
+                .to_str()
+                .expect("utf8")
+                .to_owned();
+            let mut argv = gated_agent_command_with_budget(
+                &["sh".into(), "-c".into(), "printf NO".into()],
+                &original,
+                0,
+                30,
+            );
+            argv[2] = argv[2].replace(PROJECTION_MARKER, &marker_str);
+            let mut child = std::process::Command::new(&argv[0])
+                .args(&argv[1..])
+                .spawn()
+                .expect("spawn agent gate");
+            // awaken-allow(wait): real /bin/sh child needs time to register its TERM trap and enter the blocking wait before SIGTERM delivery
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            send_sigterm(child.id());
+            let status = child.wait().expect("wait agent gate");
+            assert_eq!(
+                status.code(),
+                Some(0),
+                "ST1 agent gate SIGTERM must exit 0 cleanly"
+            );
+        }
+
+        // ST2: projector waiting + SIGTERM -> clean exit 0
+        {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let marker_str = tmp
+                .path()
+                .join("complete")
+                .to_str()
+                .expect("utf8")
+                .to_owned();
+            let mut argv = projector_keepalive_command_with_timeout(&original, 30);
+            argv[2] = argv[2].replace(PROJECTION_MARKER, &marker_str);
+            let mut child = std::process::Command::new(&argv[0])
+                .args(&argv[1..])
+                .spawn()
+                .expect("spawn projector");
+            // awaken-allow(wait): real /bin/sh projector child needs time to register its TERM trap and enter wait before SIGTERM delivery
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            send_sigterm(child.id());
+            let status = child.wait().expect("wait projector");
+            assert_eq!(
+                status.code(),
+                Some(0),
+                "ST2 projector waiting SIGTERM must exit 0"
+            );
+        }
+
+        // ST3: projector waiting -> valid marker appears -> survives past timeout -> SIGTERM exits 0
+        {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let marker_path = tmp.path().join("complete");
+            let marker_str = marker_path.to_str().expect("utf8").to_owned();
+            std::fs::write(&marker_path, &expected).expect("write marker");
+            let mut argv = projector_keepalive_command_with_timeout(&original, 1);
+            argv[2] = argv[2].replace(PROJECTION_MARKER, &marker_str);
+            let mut child = std::process::Command::new(&argv[0])
+                .args(&argv[1..])
+                .spawn()
+                .expect("spawn projector keepalive");
+            // awaken-allow(wait): real timeout survival test verifies keepalive outlives the 1s wait budget before sending SIGTERM
+            std::thread::sleep(std::time::Duration::from_millis(1400));
+            assert!(
+                child.try_wait().expect("try_wait").is_none(),
+                "ST3 projector must stay alive in keepalive after marker matches"
+            );
+            send_sigterm(child.id());
+            let status = child.wait().expect("wait projector keepalive");
+            assert_eq!(
+                status.code(),
+                Some(0),
+                "ST3 projector keepalive SIGTERM must exit 0"
+            );
+        }
+
+        // ST4: projector waiting + foreign fence -> exits 72 at timeout
+        {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let marker_path = tmp.path().join("complete");
+            let marker_str = marker_path.to_str().expect("utf8").to_owned();
+            std::fs::write(&marker_path, &foreign).expect("write foreign");
+            let mut argv = projector_keepalive_command_with_timeout(&original, 1);
+            argv[2] = argv[2].replace(PROJECTION_MARKER, &marker_str);
+            let out = std::process::Command::new(&argv[0])
+                .args(&argv[1..])
+                .output()
+                .expect("run projector foreign");
+            assert_eq!(
+                out.status.code(),
+                Some(i32::from(PROJECTION_GATE_EXIT_TIMEOUT)),
+                "ST4 projector foreign fence must exit 72"
+            );
+        }
     }
 }

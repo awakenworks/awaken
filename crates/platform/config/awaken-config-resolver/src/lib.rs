@@ -28,10 +28,12 @@ pub use awaken_resource_contract::{
     BindingId, FileId, InputBinding, InputResourceId, MemoryStoreId, RepositoryId, ResourceAccess,
 };
 
+mod budget_fallback;
 mod credential_selection;
 mod executable_models;
 #[cfg(any(test, feature = "test-support"))]
 mod reference_stores;
+pub use budget_fallback::{BudgetFallbackDecision, CandidateCostOwner, select_budget_fallback};
 pub use credential_selection::{
     CredentialCandidateSet, CredentialSelectionContext, can_consume, credential_can_supply,
     credential_candidates, credential_is_executable_supply, derive_vendor_pool,

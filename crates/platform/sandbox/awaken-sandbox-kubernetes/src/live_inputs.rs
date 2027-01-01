@@ -88,10 +88,14 @@ pub(super) fn append_projection(
             ..Default::default()
         }),
     });
+    let projector_command = effect_fence.map_or_else(
+        awaken_sandbox_container::engine::environment_keepalive_command,
+        super::projection::projector_keepalive_command,
+    );
     sidecars.push(Container {
         name: PROJECTOR.into(),
         image: Some(plan.image.clone()),
-        command: Some(awaken_sandbox_container::engine::environment_keepalive_command()),
+        command: Some(projector_command),
         env: Some(projector_env),
         volume_mounts: Some(projector_mounts),
         security_context: Some(hardened_security_context()),

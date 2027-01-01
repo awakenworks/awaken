@@ -15,6 +15,7 @@ mod profiled_sessions;
 mod repositories;
 mod resource_manifests;
 mod transcript_history;
+mod usage_attribution;
 
 pub use content_capture::session_content_capture_router;
 pub use event_admissions::{
@@ -47,4 +48,9 @@ pub use resource_manifests::session_resource_manifest_router;
 pub use transcript_history::{
     ThreadHistoryAttachment, ThreadHistoryMessage, ThreadMessagePageQuery,
     session_thread_history_router,
+};
+pub use usage_attribution::{
+    AttributedModelUsageDto, AttributedMoneyDto, AttributedTokensDto, CostBucketDto,
+    PhysicalUsageTotalsDto, SessionResourceAttributionDto, SessionUsageAttributionResponse,
+    UsageCoverageDto, session_usage_attribution_router,
 };

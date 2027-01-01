@@ -5,7 +5,7 @@ use super::{RemoteManagementAuthz, build_current_gate, unix_seconds_at};
 use awaken_iam_client::IamDecisionError;
 use awaken_iam_contract::{
     AccountId, AuthorizationEvaluation, RegisteredResourceAuthorizationEvaluation,
-    RegisteredResourceAuthorizationRequest, ResourceAuthorizationRequest,
+    RegisteredResourceAuthorizationRequest, ResourceAuthorizationRequest, WorkspaceId,
 };
 use awaken_iam_host::{AuthReject, IamGate};
 
@@ -46,10 +46,19 @@ impl RemoteManagementAuthz {
     /// Canonical runtime readers may be a direct verified Service. This is
     /// identity only: exact current definition and runtime PDP remain required.
     /// Human-owned directory/preferences and definition writes never use it.
+    /// Any `workspace:<id>` JWT scope is projected so callers MUST fence the
+    /// target workspace before invoking current native PDP.
     pub(crate) fn current_agent_definition_identity(
         &self,
         token: &str,
-    ) -> Result<(String, awaken_iam_contract::PrincipalRef), AuthReject> {
+    ) -> Result<
+        (
+            String,
+            awaken_iam_contract::PrincipalRef,
+            Option<WorkspaceId>,
+        ),
+        AuthReject,
+    > {
         let gate = self
             .current_governance_gate()
             .map_err(|_| AuthReject::Unavailable)?;
@@ -62,6 +71,7 @@ impl RemoteManagementAuthz {
         if verified.actor.is_some() {
             return Err(AuthReject::Invalid);
         }
+        let bound_workspace = super::bound_workspace_for_credential(&verified)?;
         let issuer = gate
             .expected_issuer()
             .filter(|s| !s.is_empty())
@@ -74,6 +84,7 @@ impl RemoteManagementAuthz {
                     (
                         issuer,
                         awaken_iam_contract::PrincipalRef::Account { account_id },
+                        bound_workspace,
                     )
                 }),
             principal @ awaken_iam_contract::PrincipalRef::Service { .. } => {
@@ -83,7 +94,7 @@ impl RemoteManagementAuthz {
                 if verified.access_token.is_none_or(|claims| claims.iat > now) {
                     return Err(AuthReject::Invalid);
                 }
-                Ok((issuer, principal))
+                Ok((issuer, principal, bound_workspace))
             }
             awaken_iam_contract::PrincipalRef::ApiToken { .. } => Err(AuthReject::Invalid),
         }

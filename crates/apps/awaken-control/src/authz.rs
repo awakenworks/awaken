@@ -1320,6 +1320,9 @@ pub async fn cloud_management_guard(
             "Tunnel API requires a WIF service token with workspace:manage_tunnels scope",
         );
     }
+    if !tunnel_route && is_managed_tunnel_workload(&authenticated) {
+        return forbidden("Tunnel WIF service token is restricted to the Tunnel API");
+    }
     if legacy_tunnel_route && authenticated.access_token.is_some() {
         return forbidden("legacy Tunnel API requires an Admin API key");
     }
@@ -1327,18 +1330,44 @@ pub async fn cloud_management_guard(
         .extensions()
         .get::<CurrentManagedDefinitionRequest>()
         .cloned();
+    let bound_workspace = authenticated
+        .workspace
+        .as_ref()
+        .map(|bound| bound.0.as_str());
     let principal = authenticated.principal;
-    let workspace = match awaken_authz_enforce::request_workspace_scope(
-        &req,
-        authenticated
-            .workspace
-            .as_ref()
-            .map(|bound| bound.0.as_str()),
-    ) {
+    let workspace = match awaken_authz_enforce::request_workspace_scope(&req, bound_workspace) {
         Ok(Some(workspace)) => workspace,
         Ok(None) => return forbidden("no trusted workspace context was resolved"),
-        Err(error) => return workspace_selection_rejection(error),
+        Err(error) => {
+            if error == awaken_authz_enforce::WorkspaceSelectionError::ConflictingSelector {
+                tracing::warn!(
+                    target: "awaken_control::authz::security",
+                    bound_workspace = bound_workspace.unwrap_or("<unbound>"),
+                    path = req.uri().path(),
+                    method = %req.method(),
+                    "rejected cross-workspace selector conflict before PDP"
+                );
+            }
+            return workspace_selection_rejection(error);
+        }
     };
+    if let Some(bound) = bound_workspace
+        && let Some(named) = query_workspace_id(req.uri().query())
+        && named != bound
+    {
+        tracing::warn!(
+            target: "awaken_control::authz::security",
+            bound_workspace = bound,
+            query_workspace = named,
+            path = req.uri().path(),
+            method = %req.method(),
+            "rejected cross-workspace query parameter before PDP"
+        );
+        return awaken_protocol_managed::with_managed_workspace_header(
+            forbidden("workspace_id does not match the credential's bound workspace"),
+            bound,
+        );
+    }
 
     if current_definition
         .as_ref()

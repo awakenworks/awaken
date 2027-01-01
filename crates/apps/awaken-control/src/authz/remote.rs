@@ -7,7 +7,7 @@ use std::sync::Arc;
 use awaken_agent_contract::{RedactedString, RedactedStringSource};
 use awaken_iam_client::IamDecisionError;
 use awaken_iam_contract::{
-    AuthorizationDecision, AuthorizationRequest, PrincipalRef, ScopeRef, Timestamp,
+    AuthorizationDecision, AuthorizationRequest, PrincipalRef, ScopeRef, Timestamp, WorkspaceId,
 };
 use awaken_iam_host::{AuthReject, HostConfig, IamClient, IamGate, VerifiedBearer, connect_remote};
 use awaken_sync::InvariantRwLock;
@@ -83,14 +83,62 @@ pub(super) async fn authenticate_off_event_loop(
     }
 }
 
+pub(super) const MANAGED_TUNNEL_SCOPE: &str = "workspace:manage_tunnels";
+
 pub(super) fn is_managed_tunnel_workload(credential: &VerifiedBearer) -> bool {
     credential.access_token.as_ref().is_some_and(|claims| {
         claims.subject_kind == awaken_iam_host::AccessTokenSubjectKind::Service
             && claims
                 .scope
                 .iter()
-                .any(|scope| scope == "workspace:manage_tunnels")
+                .any(|scope| scope == MANAGED_TUNNEL_SCOPE)
     })
+}
+
+/// Extract the authoritative workspace fence carried by a verified bearer
+/// credential.
+///
+/// Fail-closed invariant (cross-tenant IDOR prevention):
+/// - Introspected API keys carry their home workspace in `verified.workspace`.
+/// - JWT access tokens (e.g. `FlowRuntime` service tokens or workspace-scoped
+///   credentials) carry `workspace:<workspace_id>` in `claims.scope`. The
+///   capability scope `workspace:manage_tunnels` is excluded because it names
+///   a route capability rather than a workspace coordinate.
+/// - Malformed (`workspace:` empty, whitespace, comma, or control characters),
+///   conflicting multiple `workspace:<id>` claims, or any disagreement between
+///   `verified.workspace` and a JWT `workspace:<id>` claim fail closed.
+pub(super) fn bound_workspace_for_credential(
+    verified: &VerifiedBearer,
+) -> Result<Option<WorkspaceId>, AuthReject> {
+    let mut jwt_workspace: Option<WorkspaceId> = None;
+    if let Some(claims) = verified.access_token.as_ref() {
+        for entry in &claims.scope {
+            if entry == MANAGED_TUNNEL_SCOPE {
+                continue;
+            }
+            let Some(workspace) = entry.strip_prefix("workspace:") else {
+                continue;
+            };
+            if workspace.is_empty()
+                || workspace
+                    .chars()
+                    .any(|ch| ch.is_whitespace() || ch == ',' || ch.is_control())
+            {
+                return Err(AuthReject::Invalid);
+            }
+            match &jwt_workspace {
+                Some(existing) if existing.0 != workspace => return Err(AuthReject::Invalid),
+                Some(_) => {}
+                None => jwt_workspace = Some(WorkspaceId(workspace.to_owned())),
+            }
+        }
+    }
+    match (&verified.workspace, jwt_workspace) {
+        (Some(api_ws), Some(jwt_ws)) if *api_ws != jwt_ws => Err(AuthReject::Invalid),
+        (Some(ws), _) => Ok(Some(ws.clone())),
+        (None, Some(ws)) => Ok(Some(ws)),
+        (None, None) => Ok(None),
+    }
 }
 
 impl RemoteManagementAuthz {
@@ -186,7 +234,7 @@ impl RemoteManagementAuthz {
                 sourced.expose_secret()
             }
         };
-        let verified = self
+        let mut verified = self
             .gate
             .read()
             .map_err(|_| AuthReject::Unavailable)?
@@ -201,6 +249,10 @@ impl RemoteManagementAuthz {
         if verified.actor.is_some() {
             return Err(AuthReject::Invalid);
         }
+        // Project any JWT `workspace:<id>` scope onto `verified.workspace` at
+        // the single authentication boundary so no downstream PEP can treat a
+        // workspace-scoped Service/Account JWT as an unbound credential.
+        verified.workspace = bound_workspace_for_credential(&verified)?;
         Ok(verified)
     }
 

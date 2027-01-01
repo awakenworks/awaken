@@ -101,6 +101,7 @@ ROUTE_OWNER_FILES = (
     "crates/platform/protocols/awaken-protocol-managed/src/awaken_extensions/repositories.rs",
     "crates/platform/protocols/awaken-protocol-managed/src/awaken_extensions/resource_manifests.rs",
     "crates/platform/protocols/awaken-protocol-managed/src/awaken_extensions/transcript_history.rs",
+    "crates/platform/protocols/awaken-protocol-managed/src/awaken_extensions/usage_attribution.rs",
     "crates/platform/protocols/awaken-protocol-awaken/src/sandbox_policies.rs",
     "crates/platform/protocols/awaken-protocol-managed/src/rate_limit.rs",
     "crates/platform/protocols/awaken-protocol-managed/src/routes/agents_registry.rs",

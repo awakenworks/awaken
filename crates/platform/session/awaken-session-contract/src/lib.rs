@@ -62,6 +62,7 @@ mod budget;
 mod event;
 mod repository;
 mod state;
+mod usage_attribution;
 
 pub use budget::{
     BudgetReachTransition, ManagedBudgetUsageCursor, ManagedListPriceError, ManagedListPriceModel,
@@ -173,4 +174,13 @@ pub use state::{
     terminal_memory_reconciliation_intents_from_materializations, transition_environment,
     validate_complete_run_activity, validate_continuation_memory_materializations,
     validate_continuation_memory_reconciliation,
+};
+pub use usage_attribution::{
+    AttributedModelUsage, AttributedMoney, AttributionCurrency, BudgetEvaluationVerdict,
+    BudgetPreflightDiagnostic, CostBucket, CostOwner, ModelAttributionSpec, ModelLimitAction,
+    ModelUsageLimit, MultiDimensionalBudgetPolicy, PhysicalUsageTotals, PricingStatus,
+    ReferenceModelRates, ReferencePriceCard, SessionResourceAttribution, SessionUsageAttribution,
+    UsageCoverage, UsageRole, evaluate_budget_policy, merge_usage_attributions,
+    model_non_cached_tokens, model_total_tokens, project_session_usage_attribution,
+    validate_budget_increase, validate_budget_preflight,
 };

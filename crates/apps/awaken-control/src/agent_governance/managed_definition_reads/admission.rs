@@ -17,8 +17,9 @@ pub(in crate::agent_governance) struct DefinitionAdmission {
 async fn subject(
     iam: Arc<RemoteManagementAuthz>,
     token: awaken_agent_contract::RedactedString,
+    target_workspace: &str,
 ) -> Result<(String, PrincipalRef), Failure> {
-    crate::authz::off_event_loop::run(move || {
+    let (issuer, principal, bound_workspace) = crate::authz::off_event_loop::run(move || {
         iam.current_agent_definition_identity(token.expose_secret())
     })
     .await
@@ -26,7 +27,14 @@ async fn subject(
     .map_err(|error| match error {
         awaken_iam_host::AuthReject::Unavailable => Failure::Unavailable,
         _ => Failure::Unauthorized,
-    })
+    })?;
+    if bound_workspace
+        .as_ref()
+        .is_some_and(|bound| bound.0 != target_workspace)
+    {
+        return Err(Failure::Denied);
+    }
+    Ok((issuer, principal))
 }
 impl DefinitionAdmission {
     pub(in crate::agent_governance) async fn begin(
@@ -35,7 +43,8 @@ impl DefinitionAdmission {
         context: &RequestContext,
     ) -> Result<Self, Failure> {
         let product = config.ok_or(Failure::NotConfigured)?.product_id.clone();
-        let (issuer, principal) = subject(iam.clone(), context.token.clone()).await?;
+        let (issuer, principal) =
+            subject(iam.clone(), context.token.clone(), &context.workspace).await?;
         ordinary(context, &context.workspace).await?;
         let (current, who, workspace) = (iam.clone(), principal.clone(), context.workspace.clone());
         let fence = crate::authz::off_event_loop::run(move || {
@@ -96,7 +105,8 @@ impl DefinitionAdmission {
         context: &RequestContext,
     ) -> Result<(), Failure> {
         ordinary(context, &self.workspace).await?;
-        let (issuer, principal) = subject(self.iam.clone(), self.token.clone()).await?;
+        let (issuer, principal) =
+            subject(self.iam.clone(), self.token.clone(), &self.workspace).await?;
         if issuer != self.issuer || principal != self.principal {
             return Err(Failure::Unauthorized);
         }

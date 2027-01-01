@@ -236,6 +236,41 @@ pub struct DreamPolicyConfig {
     pub max_sessions: usize,
     pub model: DreamModelConfig,
     pub instructions: Option<String>,
+    /// Optional per-run USD minor-unit list-cost cap forwarded to the Dream's
+    /// linked Session budget when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_list_cost_minor: Option<u64>,
+    /// Optional per-run total token ceiling for unpriced/BYOK/self-hosted models.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens_per_run: Option<u64>,
+    /// Optional rolling 24-hour maximum automatic Dream invocations per store.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_runs_per_day: Option<u32>,
+}
+
+impl DreamPolicyConfig {
+    /// Validate optional quota fields (fail-closed on zero limits).
+    pub fn validate_quotas(&self) -> Result<(), String> {
+        if self.max_list_cost_minor == Some(0) {
+            return Err("dream policy max_list_cost_minor must be greater than zero".into());
+        }
+        if self.max_tokens_per_run == Some(0) {
+            return Err("dream policy max_tokens_per_run must be greater than zero".into());
+        }
+        if self.max_runs_per_day == Some(0) {
+            return Err("dream policy max_runs_per_day must be greater than zero".into());
+        }
+        Ok(())
+    }
+
+    /// Check whether one additional automatic Dream run is admitted within the
+    /// rolling 24-hour quota window.
+    pub fn admits_additional_daily_run(&self, runs_in_last_24h: u32) -> bool {
+        match self.max_runs_per_day {
+            Some(cap) => runs_in_last_24h < cap,
+            None => true,
+        }
+    }
 }
 
 /// Awaken extension projection for the opt-in automatic policy of one
@@ -297,6 +332,9 @@ impl Default for DreamPolicyConfig {
                 speed: None,
             },
             instructions: None,
+            max_list_cost_minor: None,
+            max_tokens_per_run: None,
+            max_runs_per_day: None,
         }
     }
 }
@@ -834,5 +872,46 @@ mod tests {
             assert_eq!(status.public_projection(true), status, "R3");
             assert_eq!(status.public_projection(false), status, "R3");
         }
+    }
+
+    #[test]
+    fn dream_policy_quotas_validate_enforce_daily_cap_and_decode_legacy_json() {
+        // Legacy JSON without optional quota fields decodes cleanly.
+        let legacy = r#"{"enabled":true,"interval_seconds":3600,"min_new_sessions":2,"max_sessions":20,"model":{"id":"claude-sonnet-5"},"instructions":null}"#;
+        let decoded: DreamPolicyConfig = serde_json::from_str(legacy).unwrap();
+        assert_eq!(decoded.max_list_cost_minor, None);
+        assert_eq!(decoded.max_tokens_per_run, None);
+        assert_eq!(decoded.max_runs_per_day, None);
+        assert!(decoded.validate_quotas().is_ok());
+        assert!(decoded.admits_additional_daily_run(100));
+
+        // Zero quotas fail closed.
+        let zero_cost = DreamPolicyConfig {
+            max_list_cost_minor: Some(0),
+            ..decoded.clone()
+        };
+        assert!(zero_cost.validate_quotas().is_err());
+        let zero_tokens = DreamPolicyConfig {
+            max_tokens_per_run: Some(0),
+            ..decoded.clone()
+        };
+        assert!(zero_tokens.validate_quotas().is_err());
+        let zero_runs = DreamPolicyConfig {
+            max_runs_per_day: Some(0),
+            ..decoded.clone()
+        };
+        assert!(zero_runs.validate_quotas().is_err());
+
+        // Daily run cap boundary: 0,1 admitted; 2 denied when max_runs_per_day=2.
+        let capped = DreamPolicyConfig {
+            max_list_cost_minor: Some(250),
+            max_tokens_per_run: Some(500_000),
+            max_runs_per_day: Some(2),
+            ..decoded
+        };
+        assert!(capped.validate_quotas().is_ok());
+        assert!(capped.admits_additional_daily_run(0));
+        assert!(capped.admits_additional_daily_run(1));
+        assert!(!capped.admits_additional_daily_run(2));
     }
 }

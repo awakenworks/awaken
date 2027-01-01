@@ -1054,6 +1054,119 @@ pub(crate) fn spawn_session_realization_reconciliation(
     })
 }
 
+const SESSION_PREP_POISON_BASE_BACKOFF: std::time::Duration = std::time::Duration::from_secs(30);
+const SESSION_PREP_POISON_MAX_BACKOFF: std::time::Duration = std::time::Duration::from_secs(86_400);
+const SESSION_PREP_POISON_THRESHOLD: u32 = 3;
+const SESSION_PREP_POISON_MAX_ENTRIES: usize = 4_096;
+const SESSION_PREP_PRUNED_LEDGER_MARKER: &str = "old Worker Create ledger ConfigMap was not found";
+
+#[derive(Debug, Clone)]
+pub(crate) struct SessionPrepPoisonEntry {
+    pub(crate) consecutive_failures: u32,
+    pub(crate) next_retry_at: tokio::time::Instant,
+    pub(crate) suppressed_skips: u64,
+}
+
+/// Bounded process-local poison-session quarantine tracker for Run-free
+/// Session preparation reconciliation. Prevents permanently unpreparable
+/// historical sessions (e.g. `MaterializationPending` with absent source Pods)
+/// from causing continuous `POST /v1/worker/session/environment/authorize -> 503`
+/// storms while preserving immediate retry on transient (<3) failures and prompt
+/// self-healing once the quarantine window elapses.
+#[derive(Debug, Default)]
+pub(crate) struct SessionPrepPoisonBackoff {
+    entries: std::collections::HashMap<String, SessionPrepPoisonEntry>,
+}
+
+impl SessionPrepPoisonBackoff {
+    pub(crate) fn is_quarantined(&mut self, session_id: &str, now: tokio::time::Instant) -> bool {
+        let Some(entry) = self.entries.get_mut(session_id) else {
+            return false;
+        };
+        if entry.consecutive_failures >= SESSION_PREP_POISON_THRESHOLD && now < entry.next_retry_at
+        {
+            entry.suppressed_skips = entry.suppressed_skips.saturating_add(1);
+            return true;
+        }
+        false
+    }
+
+    /// Records a preparation failure and returns `(next_delay_secs, suppressed_skips)`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn record_failure(
+        &mut self,
+        session_id: &str,
+        now: tokio::time::Instant,
+    ) -> (u64, u64) {
+        self.record_failure_with_detail(session_id, now, "")
+    }
+
+    /// Records a preparation failure with error context, jumping directly to
+    /// 24h quarantine for pruned historical Worker Create ledgers while keeping
+    /// immediate retry on transient `< 3` failures.
+    pub(crate) fn record_failure_with_detail(
+        &mut self,
+        session_id: &str,
+        now: tokio::time::Instant,
+        error_detail: &str,
+    ) -> (u64, u64) {
+        if !self.entries.contains_key(session_id)
+            && self.entries.len() >= SESSION_PREP_POISON_MAX_ENTRIES
+        {
+            // Evict the entry whose quarantine expires soonest so memory stays
+            // strictly bounded under arbitrary historical session churn.
+            if let Some(evict_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.next_retry_at)
+                .map(|(k, _)| k.clone())
+            {
+                self.entries.remove(&evict_key);
+            }
+        }
+        let entry = self
+            .entries
+            .entry(session_id.to_owned())
+            .or_insert(SessionPrepPoisonEntry {
+                consecutive_failures: 0,
+                next_retry_at: now,
+                suppressed_skips: 0,
+            });
+        entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+        let suppressed = entry.suppressed_skips;
+        entry.suppressed_skips = 0;
+        let is_pruned_ledger = error_detail.contains(SESSION_PREP_PRUNED_LEDGER_MARKER);
+        let delay = if is_pruned_ledger {
+            if entry.consecutive_failures < SESSION_PREP_POISON_THRESHOLD {
+                entry.consecutive_failures = SESSION_PREP_POISON_THRESHOLD;
+            }
+            SESSION_PREP_POISON_MAX_BACKOFF
+        } else if entry.consecutive_failures < SESSION_PREP_POISON_THRESHOLD {
+            std::time::Duration::ZERO
+        } else {
+            let exp = entry
+                .consecutive_failures
+                .saturating_sub(SESSION_PREP_POISON_THRESHOLD);
+            next_cold_cleanup_delay(
+                SESSION_PREP_POISON_BASE_BACKOFF,
+                SESSION_PREP_POISON_MAX_BACKOFF,
+                exp,
+            )
+        };
+        entry.next_retry_at = now + delay;
+        (delay.as_secs(), suppressed)
+    }
+
+    pub(crate) fn clear(&mut self, session_id: &str) {
+        self.entries.remove(session_id);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
 /// The complete Session root is the only queue for Run-free preparation. The
 /// Worker claims one obligation at a time over its registered Control channel
 /// and drives the existing phase protocol without manufacturing a model Run.
@@ -1064,6 +1177,8 @@ pub(crate) fn spawn_session_preparation_reconciliation(
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut poison_backoff = SessionPrepPoisonBackoff::default();
+        let mut last_claim_error: Option<(String, tokio::time::Instant, u64)> = None;
         loop {
             interval.tick().await;
             // The same absorbing pool drain that stops Run claims also stops
@@ -1087,18 +1202,28 @@ pub(crate) fn spawn_session_preparation_reconciliation(
                 .await
             {
                 Ok(Some(assignment)) => {
+                    last_claim_error = None;
+                    let sid = assignment.session_id.to_string();
+                    let now = mono::now();
+                    if poison_backoff.is_quarantined(&sid, now) {
+                        continue;
+                    }
                     if let Err(error) = lifecycle
                         .roles
                         .run_assembly()
                         .prepare_session_without_run(&assignment)
                         .await
                     {
+                        let err_text = error.to_string();
+                        let (next_retry_s, suppressed) =
+                            poison_backoff.record_failure_with_detail(&sid, mono::now(), &err_text);
                         eprintln!(
-                            "Worker Session preparation remained pending for {}: {error}",
+                            "Worker Session preparation remained pending for {} (next_retry_s={next_retry_s}, suppressed_repeats={suppressed}): {err_text}",
                             assignment.session_id
                         );
                         continue;
                     }
+                    poison_backoff.clear(&sid);
                     // The local drive returned: the preparation's effects are
                     // closed here, so the Session Work it took goes back unless
                     // a Run was admitted meanwhile (that Run releases it).
@@ -1119,9 +1244,36 @@ pub(crate) fn spawn_session_preparation_reconciliation(
                         );
                     }
                 }
-                Ok(None) => {}
+                Ok(None) => {
+                    last_claim_error = None;
+                }
                 Err(error) => {
-                    eprintln!("Worker Session preparation claim remained pending: {error}");
+                    let msg = error.to_string();
+                    let now = mono::now();
+                    let emit = match &mut last_claim_error {
+                        Some((prev, logged_at, suppressed))
+                            if *prev == msg
+                                && now.saturating_duration_since(*logged_at)
+                                    < RECONCILIATION_LOG_REPEAT_INTERVAL =>
+                        {
+                            *suppressed = suppressed.saturating_add(1);
+                            None
+                        }
+                        Some((_, _, suppressed)) => {
+                            let count = *suppressed;
+                            last_claim_error = Some((msg.clone(), now, 0));
+                            Some(count)
+                        }
+                        None => {
+                            last_claim_error = Some((msg.clone(), now, 0));
+                            Some(0)
+                        }
+                    };
+                    if let Some(suppressed) = emit {
+                        eprintln!(
+                            "Worker Session preparation claim remained pending (suppressed_repeats={suppressed}): {msg}"
+                        );
+                    }
                 }
             }
         }
@@ -1142,6 +1294,10 @@ pub(crate) fn source_retention_fact<E>(
     }
 }
 
+const RECONCILIATION_LOG_REPEAT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(300);
+const ENVIRONMENT_WARMUP_BASE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
+const ENVIRONMENT_WARMUP_BACKOFF_MAX: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// Keep the retention report current while this incarnation drains.
 pub(crate) fn spawn_source_retention_reconciliation(
     lifecycle: Arc<WorkerSupervisor>,
@@ -1149,12 +1305,40 @@ pub(crate) fn spawn_source_retention_reconciliation(
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(2));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut last_error: Option<(String, tokio::time::Instant, u64)> = None;
         loop {
             interval.tick().await;
-            if let Err(error) = lifecycle.reconcile_source_retention().await {
-                eprintln!(
-                    "Worker source retention report not refreshed; the previous report stays: {error}"
-                );
+            match lifecycle.reconcile_source_retention().await {
+                Ok(_) => {
+                    last_error = None;
+                }
+                Err(error) => {
+                    let now = mono::now();
+                    let emit = match &mut last_error {
+                        Some((prev, logged_at, suppressed))
+                            if *prev == error
+                                && now.saturating_duration_since(*logged_at)
+                                    < RECONCILIATION_LOG_REPEAT_INTERVAL =>
+                        {
+                            *suppressed += 1;
+                            None
+                        }
+                        Some((_, _, suppressed)) => {
+                            let count = *suppressed;
+                            last_error = Some((error.clone(), now, 0));
+                            Some(count)
+                        }
+                        None => {
+                            last_error = Some((error.clone(), now, 0));
+                            Some(0)
+                        }
+                    };
+                    if let Some(suppressed) = emit {
+                        eprintln!(
+                            "Worker source retention report not refreshed; the previous report stays (suppressed_repeats={suppressed}): {error}"
+                        );
+                    }
+                }
             }
         }
     })
@@ -1164,15 +1348,52 @@ pub(crate) fn spawn_environment_warmup_reconciliation(
     lifecycle: Arc<WorkerSupervisor>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let mut interval = tokio::time::interval(std::time::Duration::from_secs(10));
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut consecutive_failures: u32 = 0;
+        let mut last_error: Option<(String, tokio::time::Instant, u64)> = None;
         loop {
-            interval.tick().await;
-            if let Err(error) = lifecycle.reconcile_environment_warmups().await {
-                eprintln!(
-                    "Environment warmup reconciliation failed; prior receipts retained: {error}"
-                );
-            }
+            let next_sleep = match lifecycle.reconcile_environment_warmups().await {
+                Ok(_) => {
+                    consecutive_failures = 0;
+                    last_error = None;
+                    ENVIRONMENT_WARMUP_BASE_INTERVAL
+                }
+                Err(error) => {
+                    consecutive_failures = consecutive_failures.saturating_add(1);
+                    let delay = next_cold_cleanup_delay(
+                        ENVIRONMENT_WARMUP_BASE_INTERVAL,
+                        ENVIRONMENT_WARMUP_BACKOFF_MAX,
+                        consecutive_failures,
+                    );
+                    let now = mono::now();
+                    let emit = match &mut last_error {
+                        Some((prev, logged_at, suppressed))
+                            if *prev == error
+                                && now.saturating_duration_since(*logged_at)
+                                    < RECONCILIATION_LOG_REPEAT_INTERVAL =>
+                        {
+                            *suppressed += 1;
+                            None
+                        }
+                        Some((_, _, suppressed)) => {
+                            let count = *suppressed;
+                            last_error = Some((error.clone(), now, 0));
+                            Some(count)
+                        }
+                        None => {
+                            last_error = Some((error.clone(), now, 0));
+                            Some(0)
+                        }
+                    };
+                    if let Some(suppressed) = emit {
+                        eprintln!(
+                            "Environment warmup reconciliation failed; prior receipts retained (next_retry_s={}, suppressed_repeats={suppressed}): {error}",
+                            delay.as_secs()
+                        );
+                    }
+                    delay
+                }
+            };
+            tokio::time::sleep(next_sleep).await;
         }
     })
 }
@@ -2615,6 +2836,61 @@ mod tests {
             Duration::from_secs(60),
             "B3-max"
         );
+    }
+
+    #[test]
+    fn session_preparation_poison_backoff_quarantines_caps_and_bounds_memory() {
+        use std::time::Duration;
+        let mut tracker = super::SessionPrepPoisonBackoff::default();
+        let t0 = awaken_time::mono::now();
+
+        // Transient failures 1 and 2 remain unquarantined for prompt retry.
+        assert!(!tracker.is_quarantined("s-poison", t0));
+        assert_eq!(tracker.record_failure("s-poison", t0), (0, 0));
+        assert!(!tracker.is_quarantined("s-poison", t0));
+        assert_eq!(tracker.record_failure("s-poison", t0), (0, 0));
+        assert!(!tracker.is_quarantined("s-poison", t0));
+
+        // Failure 3 triggers base 30s quarantine (BVA: 29s quarantined, 30s due).
+        assert_eq!(tracker.record_failure("s-poison", t0), (30, 0));
+        assert!(tracker.is_quarantined("s-poison", t0 + Duration::from_secs(29)));
+        assert!(!tracker.is_quarantined("s-poison", t0 + Duration::from_secs(30)));
+
+        // Failure 4 doubles to 60s and reports the 1 suppressed skip.
+        assert_eq!(
+            tracker.record_failure("s-poison", t0 + Duration::from_secs(30)),
+            (60, 1)
+        );
+        // Repeated failures cap cleanly at 86400s (24h) without overflow.
+        let mut last_delay = 0;
+        for step in 0..20 {
+            last_delay = tracker
+                .record_failure("s-poison", t0 + Duration::from_secs(100 + step))
+                .0;
+        }
+        assert_eq!(last_delay, 86_400);
+
+        // Pruned-ledger error jumps directly to 24h quarantine on failure #1.
+        assert_eq!(
+            tracker.record_failure_with_detail(
+                "s-pruned",
+                t0,
+                "503 Service Unavailable: old Worker Create ledger ConfigMap was not found (pruned or deleted)"
+            ),
+            (86_400, 0)
+        );
+        assert!(tracker.is_quarantined("s-pruned", t0 + Duration::from_secs(86_399)));
+        assert!(!tracker.is_quarantined("s-pruned", t0 + Duration::from_secs(86_400)));
+
+        // Recovery clears quarantine immediately.
+        tracker.clear("s-poison");
+        assert!(!tracker.is_quarantined("s-poison", t0 + Duration::from_secs(120)));
+
+        // Capacity bound: inserting MAX_ENTRIES + 50 distinct sessions never exceeds MAX_ENTRIES.
+        for i in 0..(super::SESSION_PREP_POISON_MAX_ENTRIES + 50) {
+            tracker.record_failure(&format!("sess-{i}"), t0 + Duration::from_secs(i as u64));
+        }
+        assert!(tracker.len() <= super::SESSION_PREP_POISON_MAX_ENTRIES);
     }
 
     #[tokio::test(start_paused = true)]

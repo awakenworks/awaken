@@ -37,6 +37,9 @@ pub const MAX_POISON_BACKOFF_ENTRIES: usize = 4_096;
 pub const POISON_QUARANTINE_THRESHOLD: u32 = 4;
 const POISON_BASE_BACKOFF_MS: u64 = 60_000;
 const POISON_MAX_BACKOFF_MS: u64 = 3_600_000;
+/// Historical pruned-ledger quarantine duration (24h), aligned with
+/// Coordinator `session_reconciliation::WORKER_EVIDENCE_CONFIG_MISMATCH_BACKOFF_MS`.
+const PRUNED_LEDGER_BACKOFF_MS: u64 = 24 * 60 * 60 * 1_000;
 const PRUNED_LEDGER_MISSING_MARKER: &str = "old Worker Create ledger ConfigMap was not found";
 
 /// Process-local (non-persisted) backoff state for one repeatedly failing
@@ -104,7 +107,7 @@ impl TerminalCleanupSweepState {
         let consecutive_failures = prev.saturating_add(1);
         let is_pruned_ledger = error_detail.contains(PRUNED_LEDGER_MISSING_MARKER);
         let (backoff_ms, quarantined) = if is_pruned_ledger {
-            (POISON_MAX_BACKOFF_MS, true)
+            (PRUNED_LEDGER_BACKOFF_MS, true)
         } else if consecutive_failures >= POISON_QUARANTINE_THRESHOLD {
             let shift = (consecutive_failures - POISON_QUARANTINE_THRESHOLD).min(10);
             let delay = POISON_BASE_BACKOFF_MS

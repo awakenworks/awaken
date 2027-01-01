@@ -578,6 +578,9 @@ impl DreamApplication {
                 "invalid Dream policy interval, session bounds, model, or instructions".into(),
             ));
         }
+        config
+            .validate_quotas()
+            .map_err(DreamApiError::BadRequest)?;
         let current = self.load_policy(workspace_id, memory_store_id).await?;
         let policy = StoredDreamPolicy {
             workspace_id: workspace_id.to_string(),

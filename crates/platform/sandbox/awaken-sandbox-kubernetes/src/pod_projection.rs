@@ -481,10 +481,16 @@ pub(crate) fn build_pod_with_continuation(
             let effect_fence = effect_fence.expect(
                 "canonical Kubernetes Memory projection requires an Environment effect fence",
             );
+            memory_projector_mounts.push(VolumeMount {
+                name: projection::PROJECTION_VOLUME.into(),
+                mount_path: projection::PROJECTION_ROOT.into(),
+                read_only: Some(true),
+                ..Default::default()
+            });
             sidecars.push(Container {
                 name: memory::PROJECTOR.into(),
                 image: Some(plan.image.clone()),
-                command: Some(awaken_sandbox_container::engine::environment_keepalive_command()),
+                command: Some(projection::projector_keepalive_command(effect_fence)),
                 env: Some(vec![EnvVar {
                     name: projection::PROJECTION_FENCE_ENV.into(),
                     value: Some(projection::projection_fence_value(effect_fence)),

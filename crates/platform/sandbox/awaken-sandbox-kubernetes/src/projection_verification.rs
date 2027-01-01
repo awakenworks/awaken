@@ -7,10 +7,90 @@
 
 use k8s_openapi::api::core::v1::{Container, PersistentVolumeClaim, Pod, VolumeMount};
 
-use super::{api_defaults, backend, hardened_security_context, pod_projection, realization};
+use super::{
+    api_defaults, backend, hardened_security_context, memory, pod_projection, projection,
+    realization,
+};
 use awaken_container_contract::RuntimeError;
 use awaken_provisioning_contract as pc;
 use awaken_worker_fleet_kubernetes::has_forbidden_sandbox_namespace_shape;
+
+/// Decode only the historical unbounded projection-gate / keepalive container
+/// commands into the expected immutable projection for N-1 rolling upgrades.
+/// New creation never emits them. Exact fence hash, trailing agent command,
+/// and realization digest still have to match byte-for-byte.
+fn expected_historical_projection_gate(
+    expected: &Pod,
+    observed: &Pod,
+) -> Result<Pod, RuntimeError> {
+    let Some(obs_spec) = observed.spec.as_ref() else {
+        return Ok(expected.clone());
+    };
+    let legacy_keepalive = awaken_sandbox_container::engine::environment_keepalive_command();
+
+    let mut decoded = expected.clone();
+    let Some(dec_spec) = decoded.spec.as_mut() else {
+        return Ok(decoded);
+    };
+    let mut agent_is_legacy = false;
+
+    for (dec_container, obs_container) in dec_spec
+        .containers
+        .iter_mut()
+        .zip(obs_spec.containers.iter())
+    {
+        if dec_container.name != obs_container.name {
+            continue;
+        }
+        if dec_container.name == "agent" {
+            if let (Some(exp_cmd), Some(obs_cmd)) = (&dec_container.command, &obs_container.command)
+                && exp_cmd.len() >= 5
+                && obs_cmd.len() == exp_cmd.len()
+                && exp_cmd[0..2] == ["/bin/sh", "-ec"]
+                && obs_cmd[0..2] == ["/bin/sh", "-ec"]
+                && exp_cmd[3] == "awaken-projection-gate"
+                && obs_cmd[3] == "awaken-projection-gate"
+                && exp_cmd[4] == obs_cmd[4]
+                && exp_cmd[5..] == obs_cmd[5..]
+            {
+                let legacy_script = projection::legacy_gated_agent_script(&exp_cmd[5..]);
+                if obs_cmd[2] == legacy_script && exp_cmd[2] != legacy_script {
+                    dec_container.command = Some(obs_cmd.clone());
+                    agent_is_legacy = true;
+                }
+            }
+        } else if agent_is_legacy
+            && dec_container.name == projection::PROJECTOR
+            && dec_container
+                .command
+                .as_ref()
+                .is_some_and(|c| c.get(3).map(String::as_str) == Some("awaken-projector-keepalive"))
+        {
+            // Canonical historical r50 input-projector always used legacy keepalive;
+            // unconditionally decode so hybrid (legacy agent + bounded projector) fails closed.
+            dec_container.command = Some(legacy_keepalive.clone());
+        } else if agent_is_legacy
+            && dec_container.name == memory::PROJECTOR
+            && dec_container
+                .command
+                .as_ref()
+                .is_some_and(|c| c.get(3).map(String::as_str) == Some("awaken-projector-keepalive"))
+        {
+            // Canonical historical r50 memory-projector always used legacy keepalive
+            // without mounting projection-ready; unconditionally decode so any hybrid
+            // or tampered legacy Pod fails closed.
+            dec_container.command = Some(legacy_keepalive.clone());
+            if let Some(mounts) = dec_container.volume_mounts.as_mut() {
+                mounts.retain(|m| m.name != projection::PROJECTION_VOLUME);
+            }
+        }
+    }
+
+    if agent_is_legacy {
+        realization::stamp_pod_realization(&mut decoded)?;
+    }
+    Ok(decoded)
+}
 
 /// Decode only the historical directory initializer into the expected immutable
 /// projection. New creation never emits it. Full spec and original digest still
@@ -84,6 +164,7 @@ pub(super) fn verify_pod_projection(
     disposal: Option<&pc::SandboxDisposalAuthorization>,
 ) -> Result<(), RuntimeError> {
     let expected = expected_historical_directory_projection(expected, observed)?;
+    let expected = expected_historical_projection_gate(&expected, observed)?;
     let mut expected_spec = expected
         .spec
         .clone()

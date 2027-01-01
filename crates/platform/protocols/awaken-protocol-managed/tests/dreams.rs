@@ -137,6 +137,7 @@ async fn automatic_policy_is_opt_in_thresholded_and_reuses_the_dream_job_path() 
                     speed: None,
                 },
                 instructions: Some("Keep durable facts.".into()),
+                ..Default::default()
             },
         )
         .await
@@ -159,6 +160,7 @@ async fn automatic_policy_is_opt_in_thresholded_and_reuses_the_dream_job_path() 
                     speed: None,
                 },
                 instructions: Some("Keep durable facts.".into()),
+                ..Default::default()
             },
         )
         .await
@@ -234,6 +236,7 @@ async fn dream_policy_application_projects_defaults_validates_and_survives_resta
                         speed: None
                     },
                     instructions: None,
+                    ..Default::default()
                 }
             )
             .await
@@ -254,6 +257,7 @@ async fn dream_policy_application_projects_defaults_validates_and_survives_resta
                     speed: None,
                 },
                 instructions: Some("Keep durable decisions.".into()),
+                ..Default::default()
             },
         )
         .await
@@ -336,6 +340,7 @@ async fn concurrent_policy_ticks_claim_one_dream_across_replicas() {
                     speed: None,
                 },
                 instructions: None,
+                ..Default::default()
             },
         )
         .await

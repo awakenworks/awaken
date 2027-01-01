@@ -865,3 +865,374 @@ fn cloud_tunnel_guard_requires_wif_service_bearer_and_scope() {
         );
     });
 }
+
+#[test]
+fn jwt_workspace_scope_fences_cross_tenant_idor_before_pdp() {
+    // Cause/effect combinatorial matrix for JWT `workspace:<id>` binding
+    // (regression gate for the FlowRuntime shared-principal cross-tenant IDOR):
+    //
+    // A permissive PDP (always Allow) proves the PEP itself enforces tenant
+    // isolation BEFORE any PDP call or protected handler side effect.
+    //
+    // | Subject | JWT Scope | Selector | Expected | PDP / Handler Calls |
+    // | Service | ["tenant:a", "workspace:ws_a"] | path=ws_a | 200 | +1 / +1 |
+    // | Service | ["tenant:a", "workspace:ws_a"] | header=ws_a | 200 | +1 / +1 |
+    // | Service | ["tenant:a", "workspace:ws_a"] | path=ws_b (IDOR) | 403 | 0 / 0 |
+    // | Service | ["tenant:a", "workspace:ws_a"] | header=ws_b (IDOR) | 403 | 0 / 0 |
+    // | Service | ["tenant:a", "workspace:ws_a"] | query=ws_b (IDOR) | 403 | 0 / 0 |
+    // | Service | ["tenant:a", "workspace:ws_a"] | flat+installed=ws_b | 200 (scoped to ws_a!) | +1 / +1 |
+    // | Account | ["tenant:a", "workspace:ws_a"] | path=ws_b (IDOR) | 403 | 0 / 0 |
+    // | Service | ["workspace:ws_a", "workspace:ws_b"] | path=ws_a | 401 (ambiguous) | 0 / 0 |
+    // | Service | ["workspace:"] | path=ws_a | 401 (empty) | 0 / 0 |
+    // | Service | ["workspace:ws a"] | path=ws_a | 401 (whitespace) | 0 / 0 |
+    // | Service | ["workspace:ws_a,ws_b"] | path=ws_a | 401 (comma) | 0 / 0 |
+    // | Service | ["workspace:manage_tunnels"] | non-tunnel /v1/sessions | 403 | 0 / 0 |
+    // | Account | [] (unbound) | path=ws_b | 200 (PDP decides) | +1 / +1 |
+    use awaken_iam_host::AccessTokenSubjectKind::{Account, Service};
+
+    let fixture = cloud_iam_fixture();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let mint = |sub: &'static str,
+                kind: awaken_iam_host::AccessTokenSubjectKind,
+                scope: Vec<&'static str>,
+                jti: &'static str| {
+        runtime.block_on(async move {
+            let now = unix_seconds_at(awaken_time::system_clock().as_ref());
+            let authority = AccessTokenAuthority::new(LocalSeedSigner::new(KID, SEED));
+            authority
+                .mint(&AccessTokenClaims {
+                    iss: ISSUER.into(),
+                    sub: sub.into(),
+                    subject_kind: kind,
+                    aud: AUDIENCE.into(),
+                    exp: now + 3600,
+                    iat: now,
+                    jti: jti.into(),
+                    scope: scope.into_iter().map(str::to_owned).collect(),
+                })
+                .await
+                .unwrap()
+        })
+    };
+
+    let flow_svc_a = mint(
+        "system:serviceaccount:awaken-test:awaken-flow",
+        Service,
+        vec!["tenant:tenant-a", "workspace:ws_a"],
+        "flow-svc-a",
+    );
+    let flow_svc_b = mint(
+        "system:serviceaccount:awaken-test:awaken-flow",
+        Service,
+        vec!["tenant:tenant-b", "workspace:ws_b"],
+        "flow-svc-b",
+    );
+    let acct_scoped_a = mint(
+        "account-alice",
+        Account,
+        vec!["tenant:tenant-a", "workspace:ws_a"],
+        "acct-scoped-a",
+    );
+    let acct_unbound = mint("account-alice", Account, vec![], "acct-unbound");
+    let multi_ws = mint(
+        "system:serviceaccount:awaken-test:awaken-flow",
+        Service,
+        vec!["workspace:ws_a", "workspace:ws_b"],
+        "multi-ws",
+    );
+    let empty_ws = mint(
+        "system:serviceaccount:awaken-test:awaken-flow",
+        Service,
+        vec!["workspace:"],
+        "empty-ws",
+    );
+    let space_ws = mint(
+        "system:serviceaccount:awaken-test:awaken-flow",
+        Service,
+        vec!["workspace:ws a"],
+        "space-ws",
+    );
+    let comma_ws = mint(
+        "system:serviceaccount:awaken-test:awaken-flow",
+        Service,
+        vec!["workspace:ws_a,ws_b"],
+        "comma-ws",
+    );
+    let tunnel_svc = mint(
+        "system:serviceaccount:connectors:tunnel-client",
+        Service,
+        vec!["workspace:manage_tunnels"],
+        "tunnel-non-tunnel",
+    );
+
+    let projected_dir = tempfile::tempdir().unwrap();
+    let projected_token = projected_dir.path().join("coordinator-token");
+    std::fs::write(&projected_token, "coordinator-carrier\n").unwrap();
+    let authz = RemoteManagementAuthz::connect_with_projected_service_token(
+        fixture.base_url,
+        AUDIENCE.into(),
+        ISSUER.into(),
+        projected_token,
+        awaken_time::system_clock(),
+    )
+    .unwrap();
+
+    let handler_calls = Arc::new(AtomicUsize::new(0));
+    let observed_scopes = Arc::new(Mutex::new(Vec::<String>::new()));
+    let app = {
+        let calls = Arc::clone(&handler_calls);
+        let scopes = Arc::clone(&observed_scopes);
+        let handler = move |req: Request| {
+            let calls = Arc::clone(&calls);
+            let scopes = Arc::clone(&scopes);
+            async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                let ws = req
+                    .extensions()
+                    .get::<awaken_runtime_contract::runs::scope::WorkspaceScope>()
+                    .map(|s| s.0.clone())
+                    .unwrap_or_default();
+                scopes.lock().unwrap().push(ws);
+                StatusCode::OK
+            }
+        };
+        Router::new()
+            .route("/v1/sessions", get(handler.clone()).post(handler.clone()))
+            .route("/v1/sessions/sesn_1", get(handler.clone()).post(handler))
+            .layer(axum::middleware::from_fn_with_state(
+                authz,
+                cloud_management_guard,
+            ))
+    };
+
+    #[derive(Clone, Copy)]
+    struct Case<'a> {
+        name: &'static str,
+        method: &'static str,
+        uri: &'static str,
+        token: &'a str,
+        path_ws: Option<&'static str>,
+        header_ws: Option<&'static str>,
+        installed_ws: Option<&'static str>,
+        expected: StatusCode,
+        expected_scope: Option<&'static str>,
+    }
+
+    let cases = [
+        Case {
+            name: "service-own-path-get",
+            method: "GET",
+            uri: "/v1/sessions/sesn_1",
+            token: &flow_svc_a,
+            path_ws: Some("ws_a"),
+            header_ws: None,
+            installed_ws: Some("ws_default"),
+            expected: StatusCode::OK,
+            expected_scope: Some("ws_a"),
+        },
+        Case {
+            name: "service-own-header-post",
+            method: "POST",
+            uri: "/v1/sessions/sesn_1",
+            token: &flow_svc_a,
+            path_ws: None,
+            header_ws: Some("ws_a"),
+            installed_ws: Some("ws_default"),
+            expected: StatusCode::OK,
+            expected_scope: Some("ws_a"),
+        },
+        Case {
+            name: "idor-tenant-b-get-tenant-a-path",
+            method: "GET",
+            uri: "/v1/sessions/sesn_1",
+            token: &flow_svc_b,
+            path_ws: Some("ws_a"),
+            header_ws: None,
+            installed_ws: Some("ws_default"),
+            expected: StatusCode::FORBIDDEN,
+            expected_scope: None,
+        },
+        Case {
+            name: "idor-tenant-b-post-tenant-a-path",
+            method: "POST",
+            uri: "/v1/sessions/sesn_1",
+            token: &flow_svc_b,
+            path_ws: Some("ws_a"),
+            header_ws: None,
+            installed_ws: Some("ws_default"),
+            expected: StatusCode::FORBIDDEN,
+            expected_scope: None,
+        },
+        Case {
+            name: "idor-tenant-b-header-tenant-a",
+            method: "GET",
+            uri: "/v1/sessions/sesn_1",
+            token: &flow_svc_b,
+            path_ws: None,
+            header_ws: Some("ws_a"),
+            installed_ws: Some("ws_default"),
+            expected: StatusCode::FORBIDDEN,
+            expected_scope: None,
+        },
+        Case {
+            name: "idor-tenant-b-query-smuggling-tenant-a",
+            method: "GET",
+            uri: "/v1/sessions?workspace_id=ws_a",
+            token: &flow_svc_b,
+            path_ws: Some("ws_b"),
+            header_ws: None,
+            installed_ws: Some("ws_default"),
+            expected: StatusCode::FORBIDDEN,
+            expected_scope: None,
+        },
+        Case {
+            name: "flat-route-pins-to-jwt-bound-workspace-not-installed",
+            method: "GET",
+            uri: "/v1/sessions",
+            token: &flow_svc_a,
+            path_ws: None,
+            header_ws: None,
+            installed_ws: Some("ws_b"),
+            expected: StatusCode::OK,
+            expected_scope: Some("ws_a"),
+        },
+        Case {
+            name: "idor-scoped-account-cross-workspace",
+            method: "GET",
+            uri: "/v1/sessions/sesn_1",
+            token: &acct_scoped_a,
+            path_ws: Some("ws_b"),
+            header_ws: None,
+            installed_ws: Some("ws_default"),
+            expected: StatusCode::FORBIDDEN,
+            expected_scope: None,
+        },
+        Case {
+            name: "ambiguous-multiple-workspace-scopes",
+            method: "GET",
+            uri: "/v1/sessions",
+            token: &multi_ws,
+            path_ws: Some("ws_a"),
+            header_ws: None,
+            installed_ws: None,
+            expected: StatusCode::UNAUTHORIZED,
+            expected_scope: None,
+        },
+        Case {
+            name: "empty-workspace-scope",
+            method: "GET",
+            uri: "/v1/sessions",
+            token: &empty_ws,
+            path_ws: Some("ws_a"),
+            header_ws: None,
+            installed_ws: None,
+            expected: StatusCode::UNAUTHORIZED,
+            expected_scope: None,
+        },
+        Case {
+            name: "whitespace-workspace-scope",
+            method: "GET",
+            uri: "/v1/sessions",
+            token: &space_ws,
+            path_ws: Some("ws_a"),
+            header_ws: None,
+            installed_ws: None,
+            expected: StatusCode::UNAUTHORIZED,
+            expected_scope: None,
+        },
+        Case {
+            name: "comma-workspace-scope",
+            method: "GET",
+            uri: "/v1/sessions",
+            token: &comma_ws,
+            path_ws: Some("ws_a"),
+            header_ws: None,
+            installed_ws: None,
+            expected: StatusCode::UNAUTHORIZED,
+            expected_scope: None,
+        },
+        Case {
+            name: "tunnel-wif-token-rejected-on-non-tunnel-route",
+            method: "GET",
+            uri: "/v1/sessions",
+            token: &tunnel_svc,
+            path_ws: Some("ws_a"),
+            header_ws: None,
+            installed_ws: None,
+            expected: StatusCode::FORBIDDEN,
+            expected_scope: None,
+        },
+        Case {
+            name: "unbound-account-jwt-delegates-to-pdp",
+            method: "GET",
+            uri: "/v1/sessions/sesn_1",
+            token: &acct_unbound,
+            path_ws: Some("ws_b"),
+            header_ws: None,
+            installed_ws: Some("ws_default"),
+            expected: StatusCode::OK,
+            expected_scope: Some("ws_b"),
+        },
+    ];
+
+    runtime.block_on(async {
+        for case in cases {
+            let pdp_before = fixture.authorization_bearers.lock().unwrap().len();
+            let handler_before = handler_calls.load(Ordering::SeqCst);
+            let mut builder = Request::builder()
+                .method(case.method)
+                .uri(case.uri)
+                .header("authorization", format!("Bearer {}", case.token));
+            if let Some(header_ws) = case.header_ws {
+                builder = builder.header("anthropic-workspace-id", header_ws);
+            }
+            let mut req = builder.body(Body::empty()).unwrap();
+            if let Some(path_ws) = case.path_ws {
+                req.extensions_mut()
+                    .insert(awaken_authz_enforce::RequestTenancy {
+                        workspace_id: path_ws.into(),
+                    });
+            }
+            if let Some(installed_ws) = case.installed_ws {
+                req.extensions_mut()
+                    .insert(awaken_runtime_contract::runs::scope::WorkspaceScope(
+                        installed_ws.into(),
+                    ));
+            }
+            let response = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(
+                response.status(),
+                case.expected,
+                "case '{}' returned unexpected status",
+                case.name
+            );
+            let admitted = usize::from(case.expected == StatusCode::OK);
+            assert_eq!(
+                fixture.authorization_bearers.lock().unwrap().len(),
+                pdp_before + admitted,
+                "case '{}': rejected cross-tenant/malformed request must NEVER reach PDP",
+                case.name
+            );
+            assert_eq!(
+                handler_calls.load(Ordering::SeqCst),
+                handler_before + admitted,
+                "case '{}': rejected request must NEVER reach handler",
+                case.name
+            );
+            if let Some(expected_scope) = case.expected_scope {
+                assert_eq!(
+                    observed_scopes.lock().unwrap().last().map(String::as_str),
+                    Some(expected_scope),
+                    "case '{}': handler received wrong WorkspaceScope",
+                    case.name
+                );
+                assert_eq!(
+                    response.headers()["anthropic-workspace-id"],
+                    expected_scope,
+                    "case '{}': response workspace header mismatch",
+                    case.name
+                );
+            }
+        }
+    });
+}

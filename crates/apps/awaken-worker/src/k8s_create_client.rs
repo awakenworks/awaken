@@ -133,12 +133,12 @@ impl WorkerK8sCreateClient {
                             broker_error = detail.as_deref().unwrap_or("<empty>"),
                             "k8s create broker returned error"
                         );
-                        return Err((
-                            RuntimeError::MayHaveCommitted(format!(
-                                "Kubernetes broker refused or retained uncertainty: {status}"
-                            )),
-                            retryable,
-                        ));
+                        let message = if retryable {
+                            format!("Kubernetes broker refused or retained uncertainty: {status}")
+                        } else {
+                            format_permanent_broker_refusal(status, &body)
+                        };
+                        return Err((RuntimeError::MayHaveCommitted(message), retryable));
                     }
                     BrokerHttpDisposition::TerminalRefusal => {
                         let detail = response
@@ -278,6 +278,38 @@ fn classify_broker_error_response(status: u16, body: &str) -> BrokerHttpDisposit
             BrokerHttpDisposition::TerminalRefusal
         }
         other => other,
+    }
+}
+
+const BROKER_ERROR_DETAIL_MAX_CHARS: usize = 256;
+
+/// Preserve a bounded single-line diagnostic suffix for permanent broker
+/// refusals (such as pruned Create-ledger 503s) so downstream recovery
+/// quarantine (`terminal_cleanup_recovery` / `session_reconciliation`) can
+/// immediately identify the permanent marker on attempt #1 without losing
+/// fail-closed `RuntimeError::MayHaveCommitted` semantics.
+#[must_use]
+fn format_permanent_broker_refusal(status: axum::http::StatusCode, body: &str) -> String {
+    let raw_detail = serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("error")
+                .or_else(|| value.get("message"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| body.trim().to_owned());
+    let sanitized: String = raw_detail
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .take(BROKER_ERROR_DETAIL_MAX_CHARS)
+        .collect();
+    let trimmed = sanitized.trim();
+    if trimmed.is_empty() {
+        format!("Kubernetes broker refused or retained uncertainty: {status}")
+    } else {
+        format!("Kubernetes broker refused or retained uncertainty: {status}: {trimmed}")
     }
 }
 
@@ -870,8 +902,12 @@ mod tests {
                 .expect_err("pruned/config-changed 503 must remain fail-closed");
             let elapsed = started.elapsed();
             assert!(
-                matches!(error, RuntimeError::MayHaveCommitted(ref msg) if msg.contains("503 Service Unavailable")),
-                "{case} must preserve fail-closed MayHaveCommitted: {error:?}"
+                matches!(
+                    error,
+                    RuntimeError::MayHaveCommitted(ref msg)
+                        if msg.contains("503 Service Unavailable") && msg.contains(message)
+                ),
+                "{case} must preserve fail-closed MayHaveCommitted AND permanent refusal marker for downstream quarantine: {error:?}"
             );
             assert_eq!(
                 calls.load(Ordering::SeqCst),

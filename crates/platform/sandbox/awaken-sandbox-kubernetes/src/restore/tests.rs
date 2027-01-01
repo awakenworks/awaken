@@ -289,6 +289,323 @@ async fn historical_directory_init_keeps_exact_projection_and_digest() {
     }
 }
 
+#[tokio::test]
+async fn historical_unbounded_projection_gate_keeps_exact_fence_and_digest() {
+    // Rolling-upgrade N-1 decision table for bounded projection-gate timeout:
+    // P1 new Pod => bounded `awaken-projection-gate` (exit 72) & `awaken-projector-keepalive`;
+    // P2 exact historical Pod (unbounded 0.1s agent gate + sleep-3600 keepalive on
+    // input-projector & memory-projector without read-only projection-ready mount)
+    // with its original digest => adopt cleanly without recreating Pod/PVC;
+    // P3 any tampered command, swapped fence hash, hybrid mix, or foreign digest => reject.
+    let effect_fence = pc::SandboxEffectFence::new("op-n1", "owner-n1", "rt-n1", 3, 999).unwrap();
+    let plan = crate::tests::plan_with_memory(vec![awaken_sandbox_container::MemoryMount {
+        mount_path: "/mnt/memory/a".into(),
+        store_id: "store-a".into(),
+        access: pc::MountAccess::ReadWrite,
+        snapshot_tar: Vec::new(),
+    }]);
+    let mut current = crate::pod_projection::build_pod_with_continuation(
+        "historical-gate",
+        &plan,
+        &None,
+        None,
+        &[],
+        None,
+        Some(&effect_fence),
+        None,
+        None,
+    );
+    realization::stamp_pod_realization(&mut current).unwrap();
+    let cur_containers = &current.spec.as_ref().unwrap().containers;
+    assert!(
+        cur_containers[0].command.as_ref().unwrap()[2].contains("exit 72"),
+        "P1 agent gate must be bounded"
+    );
+    assert_eq!(
+        cur_containers[1].command.as_ref().unwrap()[3],
+        "awaken-projector-keepalive",
+        "P1 memory-projector must be bounded"
+    );
+    assert_eq!(
+        cur_containers[2].command.as_ref().unwrap()[3],
+        "awaken-projector-keepalive",
+        "P1 input-projector must be bounded"
+    );
+
+    let mut historical = current.clone();
+    let legacy_keepalive = awaken_sandbox_container::engine::environment_keepalive_command();
+    {
+        let containers = &mut historical.spec.as_mut().unwrap().containers;
+        containers[0].command = Some(crate::projection::legacy_gated_agent_command(
+            &plan.command,
+            &effect_fence,
+        ));
+        containers[1].command = Some(legacy_keepalive.clone());
+        containers[1]
+            .volume_mounts
+            .as_mut()
+            .unwrap()
+            .retain(|m| m.name != crate::projection::PROJECTION_VOLUME);
+        containers[2].command = Some(legacy_keepalive);
+    }
+    realization::stamp_pod_realization(&mut historical).unwrap();
+    assert!(
+        verify_pod_projection(&current, &historical, None).is_ok(),
+        "P2 exact N-1 legacy projection-gate Pod must verify cleanly"
+    );
+
+    for cause in [
+        "tampered_agent_script",
+        "foreign_fence",
+        "extra_agent_arg",
+        "hybrid_new_agent_legacy_projector",
+        "tampered_input_projector",
+        "tampered_memory_projector",
+        "copied_current_digest",
+    ] {
+        let mut changed = historical.clone();
+        match cause {
+            "tampered_agent_script" => {
+                changed.spec.as_mut().unwrap().containers[0]
+                    .command
+                    .as_mut()
+                    .unwrap()[2]
+                    .push_str("; true");
+                realization::stamp_pod_realization(&mut changed).unwrap();
+            }
+            "foreign_fence" => {
+                let foreign =
+                    pc::SandboxEffectFence::new("op-other", "owner-n1", "rt-n1", 3, 999).unwrap();
+                changed.spec.as_mut().unwrap().containers[0]
+                    .command
+                    .as_mut()
+                    .unwrap()[4] = crate::projection::projection_fence_value(&foreign);
+                realization::stamp_pod_realization(&mut changed).unwrap();
+            }
+            "extra_agent_arg" => {
+                changed.spec.as_mut().unwrap().containers[0]
+                    .command
+                    .as_mut()
+                    .unwrap()
+                    .push("--extra".into());
+                realization::stamp_pod_realization(&mut changed).unwrap();
+            }
+            "hybrid_new_agent_legacy_projector" => {
+                changed.spec.as_mut().unwrap().containers[0].command =
+                    current.spec.as_ref().unwrap().containers[0].command.clone();
+                realization::stamp_pod_realization(&mut changed).unwrap();
+            }
+            "tampered_input_projector" => {
+                changed.spec.as_mut().unwrap().containers[2].command =
+                    Some(vec!["/bin/sh".into(), "-c".into(), "sleep 9999".into()]);
+                realization::stamp_pod_realization(&mut changed).unwrap();
+            }
+            "tampered_memory_projector" => {
+                changed.spec.as_mut().unwrap().containers[1].command =
+                    Some(vec!["/bin/sh".into(), "-c".into(), "sleep 9999".into()]);
+                realization::stamp_pod_realization(&mut changed).unwrap();
+            }
+            "copied_current_digest" => {
+                changed.metadata.annotations = current.metadata.annotations.clone();
+            }
+            _ => unreachable!(),
+        }
+        assert!(
+            verify_pod_projection(&current, &changed, None).is_err(),
+            "P3 {cause} must fail closed"
+        );
+    }
+
+    // Combinatorial 2x2x2 topology matrix:
+    //   has_memory_mounts in {false, true} x canonical_sandbox_cmd in {false, true}
+    //   x observed_gen in {current_r51, legacy_r50}
+    // All 8 valid combinations MUST pass verify_pod_projection, and every hybrid/tamper
+    // mutation (Hybrid-2..Hybrid-7 + compound continuation-init N-2+N-1) is verified.
+    let legacy_keepalive = awaken_sandbox_container::engine::environment_keepalive_command();
+    for has_memory in [false, true] {
+        for canonical_cmd in [false, true] {
+            let mems = if has_memory {
+                vec![awaken_sandbox_container::MemoryMount {
+                    mount_path: "/mnt/memory/a".into(),
+                    store_id: "store-a".into(),
+                    access: pc::MountAccess::ReadWrite,
+                    snapshot_tar: Vec::new(),
+                }]
+            } else {
+                Vec::new()
+            };
+            let mut topo_plan = crate::tests::plan_with_memory(mems);
+            if canonical_cmd {
+                topo_plan.command = vec!["/usr/local/bin/awaken-sandbox".into(), "hand".into()];
+            }
+            let mut cur = crate::pod_projection::build_pod_with_continuation(
+                "topo-gate",
+                &topo_plan,
+                &None,
+                None,
+                &[],
+                Some("awc-topo"),
+                Some(&effect_fence),
+                None,
+                None,
+            );
+            realization::stamp_pod_realization(&mut cur).unwrap();
+            assert!(
+                verify_pod_projection(&cur, &cur, None).is_ok(),
+                "current topology has_memory={has_memory} canonical={canonical_cmd}"
+            );
+
+            let mut leg = cur.clone();
+            for c in &mut leg.spec.as_mut().unwrap().containers {
+                if c.name == "agent" {
+                    c.command = Some(crate::projection::legacy_gated_agent_command(
+                        &topo_plan.command,
+                        &effect_fence,
+                    ));
+                } else if c.name == crate::projection::PROJECTOR {
+                    c.command = Some(legacy_keepalive.clone());
+                } else if c.name == crate::memory::PROJECTOR {
+                    c.command = Some(legacy_keepalive.clone());
+                    c.volume_mounts
+                        .as_mut()
+                        .unwrap()
+                        .retain(|m| m.name != crate::projection::PROJECTION_VOLUME);
+                }
+            }
+            realization::stamp_pod_realization(&mut leg).unwrap();
+            assert!(
+                verify_pod_projection(&cur, &leg, None).is_ok(),
+                "legacy N-1 topology has_memory={has_memory} canonical={canonical_cmd}"
+            );
+
+            // Compound N-2 + N-1: historical continuation-init + historical projection gate
+            let mut compound = leg.clone();
+            let agent_clone = compound.spec.as_ref().unwrap().containers[0].clone();
+            compound.spec.as_mut().unwrap().init_containers = Some(vec![Container {
+                name: "continuation-init".into(),
+                image: agent_clone.image.clone(),
+                command: Some(vec![
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    "mkdir -p /state/root-0 /state/root-1 /state/root-2".into(),
+                ]),
+                volume_mounts: Some(vec![VolumeMount {
+                    name: "continuation-state".into(),
+                    mount_path: "/state".into(),
+                    ..Default::default()
+                }]),
+                security_context: agent_clone.security_context.clone(),
+                ..Default::default()
+            }]);
+            realization::stamp_pod_realization(&mut compound).unwrap();
+            assert!(
+                verify_pod_projection(&cur, &compound, None).is_ok(),
+                "compound N-2+N-1 has_memory={has_memory} canonical={canonical_cmd}"
+            );
+
+            // Hybrid-2: legacy agent + new bounded input-projector MUST fail closed
+            let mut h2 = leg.clone();
+            let cur_inp_cmd = cur
+                .spec
+                .as_ref()
+                .unwrap()
+                .containers
+                .iter()
+                .find(|c| c.name == crate::projection::PROJECTOR)
+                .unwrap()
+                .command
+                .clone();
+            h2.spec
+                .as_mut()
+                .unwrap()
+                .containers
+                .iter_mut()
+                .find(|c| c.name == crate::projection::PROJECTOR)
+                .unwrap()
+                .command = cur_inp_cmd;
+            realization::stamp_pod_realization(&mut h2).unwrap();
+            assert!(
+                verify_pod_projection(&cur, &h2, None).is_err(),
+                "Hybrid-2 legacy agent + bounded input-projector must fail closed"
+            );
+
+            // Hybrid-3: legacy memory-projector retaining projection-ready mount MUST fail closed
+            if has_memory {
+                let mut h3 = leg.clone();
+                h3.spec
+                    .as_mut()
+                    .unwrap()
+                    .containers
+                    .iter_mut()
+                    .find(|c| c.name == crate::memory::PROJECTOR)
+                    .unwrap()
+                    .volume_mounts
+                    .as_mut()
+                    .unwrap()
+                    .push(VolumeMount {
+                        name: crate::projection::PROJECTION_VOLUME.into(),
+                        mount_path: crate::projection::PROJECTION_ROOT.into(),
+                        read_only: Some(true),
+                        ..Default::default()
+                    });
+                realization::stamp_pod_realization(&mut h3).unwrap();
+                assert!(
+                    verify_pod_projection(&cur, &h3, None).is_err(),
+                    "Hybrid-3 legacy memory-projector carrying projection-ready mount must fail closed"
+                );
+            }
+
+            // Hybrid-4: canonical sandbox command dropping tini in legacy script MUST fail closed
+            if canonical_cmd {
+                let mut h4 = leg.clone();
+                let cmd = h4.spec.as_mut().unwrap().containers[0]
+                    .command
+                    .as_mut()
+                    .unwrap();
+                cmd[2] = cmd[2].replace("exec /usr/bin/tini -- \"$@\"", "exec \"$@\"");
+                realization::stamp_pod_realization(&mut h4).unwrap();
+                assert!(
+                    verify_pod_projection(&cur, &h4, None).is_err(),
+                    "Hybrid-4 canonical sandbox omitting tini in legacy gate must fail closed"
+                );
+            }
+
+            // Hybrid-5: swapped container order MUST fail closed
+            let mut h5 = leg.clone();
+            h5.spec.as_mut().unwrap().containers.reverse();
+            realization::stamp_pod_realization(&mut h5).unwrap();
+            assert!(
+                verify_pod_projection(&cur, &h5, None).is_err(),
+                "Hybrid-5 reordered containers must fail closed"
+            );
+        }
+    }
+
+    // Hybrid-7: Pod built WITHOUT effect_fence MUST reject an injected projection-gate command
+    let plan_no_fence = crate::tests::plan_with_memory(Vec::new());
+    let mut unfenced = crate::pod_projection::build_pod_with_continuation(
+        "unfenced-pod",
+        &plan_no_fence,
+        &None,
+        None,
+        &[],
+        None,
+        None,
+        None,
+        None,
+    );
+    realization::stamp_pod_realization(&mut unfenced).unwrap();
+    let mut injected = unfenced.clone();
+    injected.spec.as_mut().unwrap().containers[0].command = Some(
+        crate::projection::legacy_gated_agent_command(&plan_no_fence.command, &effect_fence),
+    );
+    realization::stamp_pod_realization(&mut injected).unwrap();
+    assert!(
+        verify_pod_projection(&unfenced, &injected, None).is_err(),
+        "Hybrid-7 unfenced Pod injecting projection-gate must fail closed"
+    );
+}
+
 #[test]
 fn claim_projection_preserves_policy_across_api_defaulting() {
     // Cause/effect table CP: C1 class is delegated or explicitly pinned;

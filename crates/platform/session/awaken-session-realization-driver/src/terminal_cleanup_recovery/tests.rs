@@ -914,7 +914,7 @@ async fn poison_session_quarantine_suppresses_503_storms_and_self_heals_after_ba
     assert_eq!(state.entry(&poison), None);
     assert_eq!(state.quarantined_count(), 0);
 
-    // B4: Pruned-ledger marker quarantines immediately on failure #1 for 1h
+    // B4: Pruned-ledger marker quarantines immediately on failure #1 for 24h
     let pruned = SessionId::from("session-pruned");
     let p_entry = state.record_failure(
         &pruned,
@@ -922,7 +922,7 @@ async fn poison_session_quarantine_suppresses_503_storms_and_self_heals_after_ba
         "old Worker Create ledger ConfigMap was not found (pruned or deleted)",
     );
     assert!(p_entry.quarantined);
-    assert_eq!(p_entry.retry_after_ms, t0 + 3_600_000);
+    assert_eq!(p_entry.retry_after_ms, t0 + 86_400_000);
 
     // Bounded capacity invariant: inserting MAX + 10 entries never exceeds cap
     for idx in 0..(MAX_POISON_BACKOFF_ENTRIES + 10) {

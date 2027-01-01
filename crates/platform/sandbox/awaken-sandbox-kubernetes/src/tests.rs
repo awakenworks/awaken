@@ -1522,11 +1522,26 @@ fn build_pod_realizes_memory_mounts_from_one_authoritative_snapshot_path() {
             .iter()
             .all(|container| !container.name.starts_with("memoryd-"))
     );
+    let memory_mounts = spec.containers[1].volume_mounts.as_ref().unwrap();
     assert_eq!(
-        spec.containers[1].volume_mounts.as_ref().unwrap().len(),
-        2,
-        "the Memory projector owns only its two writable snapshots"
+        memory_mounts.len(),
+        3,
+        "the Memory projector owns its two writable snapshots plus read-only projection-ready marker"
     );
+    assert_eq!(
+        memory_mounts
+            .iter()
+            .filter(|mount| mount.read_only != Some(true))
+            .count(),
+        2,
+        "the Memory projector has write access only to its two memory snapshots"
+    );
+    let marker_mount = memory_mounts
+        .iter()
+        .find(|mount| mount.name == projection::PROJECTION_VOLUME)
+        .expect("memory projector mounts read-only projection-ready marker for bounded timeout");
+    assert_eq!(marker_mount.mount_path, projection::PROJECTION_ROOT);
+    assert_eq!(marker_mount.read_only, Some(true));
     assert_eq!(spec.containers[2].name, projection::PROJECTOR);
     assert_eq!(
         spec.containers[2].volume_mounts.as_ref().unwrap().len(),
