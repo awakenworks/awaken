@@ -1,0 +1,20 @@
+.venv/
+**/.venv/
+node_modules/
+**/node_modules/
+**/__pycache__/
+*.pyc
+tmp/
+*.log
+
+# Third-party cloned repos, downloaded binaries, and local runtime state
+deer-flow/
+restate-bench/
+letta-srv/
+.langgraph_api/
+
+# Machine-specific benchmark results and generated reports (never commit)
+results.json
+*-results.json
+REPORT.md
+*_REPORT.md

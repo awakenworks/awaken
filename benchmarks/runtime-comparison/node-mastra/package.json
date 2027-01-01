@@ -1,0 +1,1 @@
+{"name":"bench-mastra","private":true,"type":"module","dependencies":{"@ai-sdk/openai":"^4.0.136","@mastra/core":"^1.89.0","ai":"^7.1.7","zod":"^4.6.7"}}

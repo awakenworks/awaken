@@ -1,0 +1,1 @@
+{"name":"bench-srt","private":true,"type":"module","dependencies":{"@anthropic-ai/sandbox-runtime":"^0.0.83"}}
