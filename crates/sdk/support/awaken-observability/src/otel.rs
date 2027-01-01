@@ -29,10 +29,14 @@ use crate::config::{ObservabilityConfig, OtelConfig, OtelProtocol, TraceSampler}
 /// also the handle [`shutdown`] uses to flush buffered spans on exit.
 static PROVIDER: OnceLock<SdkTracerProvider> = OnceLock::new();
 
-/// Build the OpenTelemetry layer when a trace sink is configured, plus any
-/// startup warnings to emit once the global tracing subscriber is installed.
-/// Generic over the subscriber `S` so the concrete layered type is inferred at
-/// the call site. Returns `None` when no sink is configured (fmt-only path).
+/// Build the OpenTelemetry layer plus any startup warnings to emit once the
+/// global tracing subscriber is installed. Generic over the subscriber `S` so
+/// the concrete layered type is inferred at the call site.
+///
+/// Always installs a layer: when neither `trace_file` nor an OTLP endpoint is
+/// configured (or OTLP init fails), falls back to an export-free local
+/// `SdkTracerProvider` so `trace_id` and W3C `traceparent` propagation remain
+/// intact across service hops without background export threads or I/O.
 pub(crate) fn build_layer<S>(
     observability: &ObservabilityConfig,
 ) -> (
@@ -92,8 +96,18 @@ where
 /// `traceparent` inheritance, log `trace_id` correlation, and outbound
 /// propagation with zero exporter I/O or background threads.
 fn build_propagation_only_tracer(config: &OtelConfig) -> (SdkTracerProvider, SdkTracer) {
+    use opentelemetry_sdk::Resource;
+
+    let mut resource_attrs = vec![];
+    if let Some(name) = &config.service_name {
+        resource_attrs.push(KeyValue::new("service.name", name.clone()));
+    }
+    if let Some(version) = &config.service_version {
+        resource_attrs.push(KeyValue::new("service.version", version.clone()));
+    }
     let provider = SdkTracerProvider::builder()
         .with_sampler(sdk_sampler_for(config.traces_sampler))
+        .with_resource(Resource::builder().with_attributes(resource_attrs).build())
         .build();
     let tracer = provider.tracer("awaken-observability");
     (provider, tracer)

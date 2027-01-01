@@ -557,6 +557,11 @@ fn build_otlp_metric_exporter(
 /// default `ValueMap` pre-allocation.
 pub(crate) const DEFAULT_METRIC_CARDINALITY_LIMIT: usize = 64;
 
+/// Higher cardinality limit for `http.server.request.duration` so services with
+/// 50–100 `(method, route, status_class)` combinations do not hit the default
+/// 64-series overflow cap.
+pub(crate) const HTTP_METRIC_CARDINALITY_LIMIT: usize = 256;
+
 /// Install the process-global meter provider with BOTH a Prometheus *scrape* reader
 /// (always) and an OTLP *push* reader (when an endpoint is configured). One provider,
 /// one meter: every instrument — the business `gen_ai.*`/`awaken.*` metrics AND a
@@ -592,9 +597,14 @@ pub fn init_meters(
     let prom_reader = opentelemetry_prometheus::exporter()
         .with_registry(registry.clone())
         .build()?;
-    let bounded_cardinality_view = |_instrument: &opentelemetry_sdk::metrics::Instrument| {
+    let bounded_cardinality_view = |instrument: &opentelemetry_sdk::metrics::Instrument| {
+        let limit = if instrument.name() == "http.server.request.duration" {
+            HTTP_METRIC_CARDINALITY_LIMIT
+        } else {
+            DEFAULT_METRIC_CARDINALITY_LIMIT
+        };
         opentelemetry_sdk::metrics::Stream::builder()
-            .with_cardinality_limit(DEFAULT_METRIC_CARDINALITY_LIMIT)
+            .with_cardinality_limit(limit)
             .build()
             .ok()
     };
@@ -618,7 +628,113 @@ pub fn init_meters(
     global::set_meter_provider(provider.clone());
     let _ = METER_PROVIDER.set(provider.clone());
     let _ = PROM_REGISTRY.set(registry);
+    register_process_metrics();
     Ok(provider)
+}
+
+#[allow(dead_code)]
+struct ProcessResourceGauges {
+    _rss: ObservableGauge<u64>,
+    _vmsize: ObservableGauge<u64>,
+    _open_fds: ObservableGauge<u64>,
+    _threads: ObservableGauge<u64>,
+}
+
+static PROCESS_METRICS: OnceLock<ProcessResourceGauges> = OnceLock::new();
+
+fn read_proc_self_status_metrics() -> (u64, u64, u64) {
+    let Ok(contents) = std::fs::read_to_string("/proc/self/status") else {
+        return (0, 0, 0);
+    };
+    let mut rss_bytes = 0u64;
+    let mut vm_bytes = 0u64;
+    let mut threads = 0u64;
+    for line in contents.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            if let Some(kb) = rest
+                .split_whitespace()
+                .next()
+                .and_then(|v| v.parse::<u64>().ok())
+            {
+                rss_bytes = kb.saturating_mul(1024);
+            }
+        } else if let Some(rest) = line.strip_prefix("VmSize:") {
+            if let Some(kb) = rest
+                .split_whitespace()
+                .next()
+                .and_then(|v| v.parse::<u64>().ok())
+            {
+                vm_bytes = kb.saturating_mul(1024);
+            }
+        } else if let Some(rest) = line.strip_prefix("Threads:")
+            && let Some(n) = rest
+                .split_whitespace()
+                .next()
+                .and_then(|v| v.parse::<u64>().ok())
+        {
+            threads = n;
+        }
+    }
+    (rss_bytes, vm_bytes, threads)
+}
+
+fn read_proc_open_fds() -> u64 {
+    std::fs::read_dir("/proc/self/fd")
+        .map(|rd| rd.count() as u64)
+        .unwrap_or(0)
+}
+
+/// Register zero-dependency process profiling gauges (RSS, VmSize, open FDs,
+/// OS threads) on the global meter so every `/metrics` scrape carries live
+/// memory/FD telemetry without external sidecars.
+fn register_process_metrics() {
+    let _ = PROCESS_METRICS.get_or_init(|| {
+        let meter = global::meter("awaken-process");
+        ProcessResourceGauges {
+            _rss: meter
+                .u64_observable_gauge("process_resident_memory_bytes")
+                .with_description("Resident memory size in bytes (/proc/self/status VmRSS).")
+                .with_callback(|observer| {
+                    let (rss, _, _) = read_proc_self_status_metrics();
+                    if rss > 0 {
+                        observer.observe(rss, &[]);
+                    }
+                })
+                .build(),
+            _vmsize: meter
+                .u64_observable_gauge("process_virtual_memory_bytes")
+                .with_description("Virtual memory size in bytes (/proc/self/status VmSize).")
+                .with_callback(|observer| {
+                    let (_, vm, _) = read_proc_self_status_metrics();
+                    if vm > 0 {
+                        observer.observe(vm, &[]);
+                    }
+                })
+                .build(),
+            _open_fds: meter
+                .u64_observable_gauge("process_open_fds")
+                .with_description("Number of open file descriptors (/proc/self/fd).")
+                .with_callback(|observer| {
+                    let fds = read_proc_open_fds();
+                    if fds > 0 {
+                        observer.observe(fds, &[]);
+                    }
+                })
+                .build(),
+            _threads: meter
+                .u64_observable_gauge("process_threads")
+                .with_description(
+                    "Number of OS threads in this process (/proc/self/status Threads).",
+                )
+                .with_callback(|observer| {
+                    let (_, _, threads) = read_proc_self_status_metrics();
+                    if threads > 0 {
+                        observer.observe(threads, &[]);
+                    }
+                })
+                .build(),
+        }
+    });
 }
 
 /// Render the whole process's metrics in Prometheus text exposition format — a scrape
@@ -923,6 +1039,39 @@ mod meter_tests {
             assert!(
                 has_subsecond && !leaks_ms_default,
                 "seconds-unit histogram family {family} failed sub-second bucket resolution sweep"
+            );
+        }
+
+        // HTTP duration histogram receives the higher 256-series cardinality cap
+        // so 80+ distinct routes do not overflow the 64-series default limit.
+        for idx in 0..80u32 {
+            record_http_request(
+                "GET",
+                &format!("/v1/cap-test-{idx}"),
+                200,
+                Duration::from_millis(12),
+            );
+        }
+        let http_scrape = render_prometheus();
+        let http_series = http_scrape
+            .lines()
+            .filter(|line| line.starts_with("http_server_request_duration_seconds_count{"))
+            .count();
+        assert!(
+            http_series >= 80,
+            "http.server.request.duration must retain >= 80 distinct routes under HTTP_METRIC_CARDINALITY_LIMIT=256, got {http_series}"
+        );
+
+        // On Linux, process profiling gauges (RSS, open FDs, threads) must render.
+        #[cfg(target_os = "linux")]
+        for proc_metric in [
+            "process_resident_memory_bytes",
+            "process_open_fds",
+            "process_threads",
+        ] {
+            assert!(
+                http_scrape.contains(proc_metric),
+                "process metric `{proc_metric}` must appear in `/metrics`:\n{http_scrape}"
             );
         }
     }
